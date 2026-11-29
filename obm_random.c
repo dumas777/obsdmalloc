@@ -35,6 +35,11 @@
 
 #include "obm_port.h"
 
+#if OBM_SYSTEM_ARC4RANDOM
+/* The C library's arc4random is used instead (obm_port.h). */
+typedef int obm_random_unused;	/* ISO C: no empty translation unit */
+#else
+
 #include <signal.h>
 
 /* ---- ChaCha20, keystream only (chacha_private.h) ---- */
@@ -546,3 +551,5 @@ obm_arc4random_uniform(uint32_t upper_bound)
 
 	return r % upper_bound;
 }
+
+#endif /* !OBM_SYSTEM_ARC4RANDOM */

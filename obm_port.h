@@ -214,13 +214,66 @@ struct {								\
 #define OBM_MAX_POOLS		32
 
 /* ------------------------------------------------------------------ */
-/* Internal arc4random (obm_random.c), hidden                         */
+/* Random numbers                                                     */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The allocator draws its randomness from obm_arc4random() and friends:
+ *   OBM_SYSTEM_ARC4RANDOM=1  the C library's arc4random(3).  It must never
+ *                            call malloc (the allocator calls it with a
+ *                            pool lock held) and must be fork-safe on its
+ *                            own.  The default on FreeBSD, whose libc has
+ *                            OpenBSD's design.  glibc has it from 2.36,
+ *                            but from 2.37 each call is a system call
+ *                            unless the kernel offers vDSO getrandom
+ *                            (glibc 2.41, Linux 6.11).
+ *   OBM_SYSTEM_ARC4RANDOM=0  the embedded copy of OpenBSD's, obm_random.c
+ *                            (hidden).  The default elsewhere; musl has no
+ *                            arc4random.
+ */
+#ifndef OBM_SYSTEM_ARC4RANDOM
+#if defined(__FreeBSD__)
+#define OBM_SYSTEM_ARC4RANDOM	1
+#else
+#define OBM_SYSTEM_ARC4RANDOM	0
+#endif
+#endif
+
+#if OBM_SYSTEM_ARC4RANDOM
+#if defined(__GLIBC__) && \
+    (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 36))
+#error "OBM_SYSTEM_ARC4RANDOM=1 needs glibc 2.36 or later"
+#endif
+
+static inline uint32_t
+obm_arc4random(void)
+{
+	return arc4random();
+}
+
+static inline void
+obm_arc4random_buf(void *buf, size_t n)
+{
+	arc4random_buf(buf, n);
+}
+
+static inline uint32_t
+obm_arc4random_uniform(uint32_t upper_bound)
+{
+	return arc4random_uniform(upper_bound);
+}
+
+/* libc's arc4random handles fork itself */
+static inline void
+obm_random_forked(void)
+{
+}
+#else
 OBM_HIDDEN uint32_t	obm_arc4random(void);
 OBM_HIDDEN void		obm_arc4random_buf(void *, size_t);
 OBM_HIDDEN uint32_t	obm_arc4random_uniform(uint32_t);
 /* called from the allocator's fork handler, in the child */
 OBM_HIDDEN void		obm_random_forked(void);
+#endif
 
 #endif /* OBM_PORT_H */

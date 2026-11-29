@@ -21,6 +21,11 @@
 # size of the kernel it runs on (aarch64 kernels use 4K, 16K or 64K
 # pages).  It is detected on the build machine; when cross-compiling, set
 # it yourself:  make OBM_PAGE_SHIFT=14        # 16 KiB pages
+#
+# Random numbers come from the C library's arc4random(3) on FreeBSD, and
+# from the embedded copy of OpenBSD's (obm_random.c) elsewhere.  Choose:
+#   make OBM_SYSTEM_ARC4RANDOM=1    # the C library's (glibc 2.36+, BSDs)
+#   make OBM_SYSTEM_ARC4RANDOM=0    # the embedded one
 
 CC ?=		cc
 CXX ?=		c++
@@ -37,9 +42,16 @@ PAGE_SHIFT_CMD = (getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE \
 OBM_PAGE_SHIFT != $(PAGE_SHIFT_CMD)
 OBM_WRONG_SHIFT != $(PAGE_SHIFT_CMD) | awk '{ print $$1 == 12 ? 13 : 12 }'
 
+OBM_RANDOM_DEF != [ -n "$(OBM_SYSTEM_ARC4RANDOM)" ] && \
+		echo "-DOBM_SYSTEM_ARC4RANDOM=$(OBM_SYSTEM_ARC4RANDOM)" || true
+
 # The allocator type-puns pointers, hence no strict aliasing.
 OBM_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
-		-fno-builtin -Wall -DOBM_PAGE_SHIFT=$(OBM_PAGE_SHIFT)
+		-fno-builtin -Wall -DOBM_PAGE_SHIFT=$(OBM_PAGE_SHIFT) \
+		$(OBM_RANDOM_DEF)
+# variants built with the other generator forced
+SYSRANDOM =	-UOBM_SYSTEM_ARC4RANDOM -DOBM_SYSTEM_ARC4RANDOM=1
+EMBRANDOM =	-UOBM_SYSTEM_ARC4RANDOM -DOBM_SYSTEM_ARC4RANDOM=0
 HARDEN_LDFLAGS = -Wl,-z,relro -Wl,-z,now
 LIBS =		-lpthread
 
@@ -137,17 +149,38 @@ tests/fuzz_ops: tests/fuzz_ops.c obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/fuzz_ops.c \
 	    $(TEST_LIBS)
 
-# the internal arc4random, linked directly; the _fallback copy forces the
-# fork detection used where the kernel cannot wipe state in fork children
+# The allocator's random numbers, as this build gets them (obm_random.o is
+# empty when they come from libc).  The _fallback copy is the embedded
+# generator with the fork detection used where the kernel cannot wipe
+# state in fork children; the _sys copy is the C library's arc4random.
 tests/random_test: tests/random_test.c obm_random.o
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/random_test.c \
-	    obm_random.o $(TEST_LIBS)
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
+	    tests/random_test.c obm_random.o $(TEST_LIBS)
 
 tests/random_test_fallback: tests/random_test.c $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_RANDOM_FALLBACK \
-	    -c obm_random.c -o tests/obm_random_fallback.o
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/random_test.c \
-	    tests/obm_random_fallback.o $(TEST_LIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(EMBRANDOM) \
+	    -DOBM_RANDOM_FALLBACK -c obm_random.c \
+	    -o tests/obm_random_fallback.o
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(EMBRANDOM) $(LDFLAGS) -o $@ \
+	    tests/random_test.c tests/obm_random_fallback.o $(TEST_LIBS)
+
+tests/random_test_sys: tests/random_test.c $(SRCS)
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(SYSRANDOM) $(LDFLAGS) -o $@ \
+	    tests/random_test.c $(TEST_LIBS)
+
+# which generator obm_port.h picks for this build
+tests/random_mode: tests/random_mode.c obm_port.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
+	    tests/random_mode.c
+
+# the library with the C library's arc4random, where libc has one
+tests/libobm_sysrandom.so: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) \
+	    -c obsdmalloc.c -o tests/obsdmalloc_sysrandom.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) \
+	    -c obm_random.c -o tests/obm_random_sysrandom.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
+	    tests/obsdmalloc_sysrandom.o tests/obm_random_sysrandom.o $(LIBS)
 
 # manual (needs root): see tests/suid.c
 tests/suid: tests/suid.c libobsdmalloc.a
@@ -156,7 +189,8 @@ tests/suid: tests/suid.c libobsdmalloc.a
 
 TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
-		tests/fuzz_ops tests/random_test tests/random_test_fallback
+		tests/fuzz_ops tests/random_test tests/random_test_fallback \
+		tests/random_mode
 TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
 		tests/libobm_pattern.so tests/libobm_hintonly.so
 
@@ -176,7 +210,21 @@ test: all $(TESTS) $(TEST_SOS)
 	    grep -v ' ok$$' || true; \
 	LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest \
 	    >/dev/null || rc=1; \
+	if $(MAKE) tests/libobm_sysrandom.so tests/random_test_sys \
+	    >/dev/null 2>&1; then \
+	    sys=$$(pwd)/tests/libobm_sysrandom.so; \
+	    echo "--- again, with the C library's arc4random"; \
+	    LD_PRELOAD=$$sys ./tests/obmtest | grep -v ' ok$$' || true; \
+	    LD_PRELOAD=$$sys ./tests/obmtest >/dev/null || rc=1; \
+	    NM="$(NM)" sh tests/check_random_source.sh $$sys system \
+	        check_random_system || rc=1; \
+	    OBM_TEST_LABEL="libc: " ./tests/random_test_sys || rc=1; \
+	else \
+	    echo "--- no arc4random in the C library: libc variant skipped"; \
+	fi; \
 	echo "---"; \
+	NM="$(NM)" sh tests/check_random_source.sh libobsdmalloc.so \
+	    $$(./tests/random_mode) || rc=1; \
 	./tests/random_test || rc=1; \
 	OBM_TEST_LABEL="fallback: " ./tests/random_test_fallback || rc=1; \
 	LD_PRELOAD=$$lib ./tests/opts_global || rc=1; \
@@ -262,7 +310,8 @@ clean:
 	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
-	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/*
+	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
+	    tests/random_test_sys tests/libobm_sysrandom.so
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 
 .PHONY: all test gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean

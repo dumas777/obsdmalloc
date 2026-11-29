@@ -26,6 +26,7 @@
 - **In-place realloc** uses `mopts.map_noreplace`: MAP_FIXED|MAP_EXCL on FreeBSD; MAP_FIXED|MAP_FIXED_NOREPLACE on Linux after a probe; 0 elsewhere, which makes the address a hint (pages mapped elsewhere are unmapped: OBM FIX #1).
 - **Canary bytes** are `canary_byte(addr)`, a keyed mix of their address (OBM FIX #2), never 0 or junk.
 - **MAP_CONCEAL** becomes `OBM_MAP_CONCEAL`, which must be non-zero (malloc.c recognises the conceal pool by it): MAP_NOCORE on FreeBSD; on Linux a private bit that obm_mmap() turns into MADV_DONTDUMP.
+- **Random source** is `OBM_SYSTEM_ARC4RANDOM` (obm_port.h): 1 means libc's arc4random through inline wrappers, with obm_random.c compiled empty; 0 means embedded. The default is 1 on FreeBSD only. `make OBM_SYSTEM_ARC4RANDOM=0|1` overrides it. `tests/random_mode` prints the choice; `check_random_source.sh` checks the library's imports against it. `make test` also runs the suite against `libobm_sysrandom.so`, plus `random_test_sys`, wherever libc has arc4random. The owner wants the platform's arc4random used when it is safe.
 - **Page size** is fixed at build time (`OBM_PAGE_SHIFT`, 12 to 16) and checked at startup.
 
 ## Testing

@@ -1,9 +1,12 @@
 /*
- * Tests for the library's internal arc4random (obm_random.c).  Linked
- * with obm_random.o directly: its functions are hidden in the shared
- * library but link statically.  "make test" runs this twice: as built,
- * and built with -DOBM_RANDOM_FALLBACK, which forces the fork detection
- * used where the kernel cannot wipe the state in fork children.
+ * Tests for the random numbers the allocator uses: obm_arc4random() and
+ * friends from obm_port.h.  They are the embedded generator (obm_random.c,
+ * linked in directly: its functions are hidden in the shared library but
+ * link statically), or with OBM_SYSTEM_ARC4RANDOM=1 the C library's own
+ * arc4random, whose fork safety this then checks too.  "make test" runs
+ * this as built; the embedded generator with -DOBM_RANDOM_FALLBACK, which
+ * forces the fork detection used where the kernel cannot wipe the state in
+ * fork children; and, where libc has arc4random, against libc's.
  */
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -18,9 +21,7 @@
 #include <sys/syscall.h>
 #endif
 
-uint32_t	obm_arc4random(void);
-void		obm_arc4random_buf(void *, size_t);
-uint32_t	obm_arc4random_uniform(uint32_t);
+#include "../obm_port.h"
 
 static int failures;
 static const char *label = "";

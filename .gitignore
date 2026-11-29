@@ -24,3 +24,5 @@ core
 /tests/last-*.log
 crash-*
 fuzz-*.log
+/tests/random_test_sys
+/tests/random_mode

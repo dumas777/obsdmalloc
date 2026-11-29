@@ -47,7 +47,7 @@
 - **Fork.** The prepare handler takes every lock, so a child never inherits a lock held by a thread that does not exist in it. While the forking thread holds them all, its own locking becomes a no-op. Fork handlers registered before the library's, which run after its prepare handler, can therefore still allocate (test `fork_handlers_allocate`, under the static build).
 - **Lazy, race-free start-up.** The pools are set up on the first call or in the library's constructor, whichever comes first, under a lock. They are published with release/acquire ordering. Allocating while the pools are being set up aborts instead of deadlocking.
 - **The options are read-only** (`PROT_READ`) once set up, as on OpenBSD. So are the canary key and the mmap flags.
-- **The random generator is internal**, so musl works, and it never allocates. Its state is mapped so that fork children get it zeroed and reseed: `MADV_WIPEONFORK` on Linux, `minherit` with `INHERIT_ZERO` or `MAP_INHERIT_ZERO` on the BSDs. Elsewhere, a getpid check plus the fork handler does the job. The state is kept out of core dumps. A fork child forgets a half set-up state. If no entropy is available, the process is killed.
+- **Random numbers** come from the C library's arc4random on FreeBSD, or with `OBM_SYSTEM_ARC4RANDOM=1`. Such an arc4random must never allocate and must be fork-safe on its own. `make test` checks glibc's for both, by running the whole suite and the fork tests (including a raw `clone`) against it. Everywhere else, the embedded generator is used, so musl works; it never allocates either. Its state is mapped so that fork children get it zeroed and reseed: `MADV_WIPEONFORK` on Linux, `minherit` with `INHERIT_ZERO` or `MAP_INHERIT_ZERO` on the BSDs. Elsewhere, a getpid check plus the fork handler does the job. The state is kept out of core dumps. A fork child forgets a half set-up state. If no entropy is available, the process is killed.
 
 ## Residual risks and limitations
 
@@ -60,4 +60,5 @@
 - **Calling malloc from a signal handler that interrupted malloc aborts** ("recursive call"). That is safer than glibc's silent corruption, but programs that do it will now crash.
 - **Loading the library with `dlopen()` is not supported.** A malloc replacement must be present from the start, and the initial-exec TLS needs it there.
 - **The random generator's fallback fork detection** (systems without wipe-on-fork) misses a child that never ran the fork handlers and whose pid equals the pid the state was created under. That needs a raw `clone`, plus pid reuse.
+- **A C library's arc4random is trusted once chosen.** FreeBSD's is the default but hasn't been run yet. NetBSD's and Cygwin's have not been checked for allocating or for fork safety, so the embedded generator stays the default there until they have.
 - **The fuzzer covers the API, not the option parser or start-up.** Those are covered by unit tests.
