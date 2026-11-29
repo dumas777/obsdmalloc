@@ -15,7 +15,7 @@ The whole library is four files:
 | `obm_port.h` | The portability layer: platform flags, page size, list macros, mmap flags |
 | `obsdmalloc.h` | Declarations of the OpenBSD extensions, for programs that want them |
 
-The OpenBSD copyright notices and the ISC licence are kept in each file. The changes to OpenBSD's code are listed at the top of each file, and each fix is marked in the code (`OTTO FIX (#n)`, `OBM FIX (#n)`). [SECURITY.md](SECURITY.md) describes them.
+The OpenBSD copyright notices and the ISC licence are kept in each file, and collected in [LICENSE](LICENSE). The changes to OpenBSD's code are listed at the top of each file, and each fix is marked in the code (`OTTO FIX (#n)`, `OBM FIX (#n)`). [SECURITY.md](SECURITY.md) describes them.
 
 ## Build
 
@@ -58,7 +58,7 @@ A C library's arc4random must never call malloc (the allocator calls it with a l
 LD_PRELOAD=/usr/local/lib/libobsdmalloc.so program args...
 ```
 
-Or link it in: `cc prog.c -lobsdmalloc` (shared), or `cc prog.c /usr/local/lib/libobsdmalloc.a` (static). C++ `new` and `delete` go through `malloc` and are covered too.
+Or link it in: `cc prog.c -lobsdmalloc` (shared), or `cc prog.c /usr/local/lib/libobsdmalloc.a` (static). Fully static programs (`cc -static`) work too; this is tested with glibc. C++ `new` and `delete` go through `malloc` and are covered too.
 
 The library exports `malloc`, `calloc`, `realloc`, `free`, `reallocarray`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`, `malloc_usable_size`, and C23's `free_sized` and `free_aligned_sized`. It also exports OpenBSD's `freezero`, `recallocarray`, `malloc_conceal` and `calloc_conceal`, which [obsdmalloc.h](obsdmalloc.h) declares.
 
@@ -90,9 +90,10 @@ They are read in this order, later ones adding to earlier ones:
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 108 tests), four or five times:
+- the main suite (`tests/obmtest.c`, 110 tests), five or six times:
   - preloaded;
   - linked in statically;
+  - in a fully static program (`-static`), where the C library can be linked statically;
   - with every uninitialised local filled with a garbage pattern;
   - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the Cygwin code paths);
   - with the C library's arc4random, where it has one;
@@ -101,6 +102,8 @@ They are read in this order, later ones adding to earlier ones:
 - a C++ program;
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
+
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 33 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

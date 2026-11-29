@@ -26,3 +26,5 @@ crash-*
 fuzz-*.log
 /tests/random_test_sys
 /tests/random_mode
+/tests/mutants/
+/tests/obmtest_fullstatic

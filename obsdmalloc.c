@@ -560,11 +560,25 @@ static union obm_mutex obm_mutexes[OBM_MAX_POOLS]
 static OBM_TLS uint32_t obm_held;
 static OBM_TLS int obm_forking;
 
+/*
+ * OBM FIX (#3): the index comes from the pool descriptor (d->mutex),
+ * writable memory; if corruption changed it, don't index obm_mutexes[]
+ * (or the per-pool generators) out of bounds with it.
+ */
+static inline void
+obm_check_index(int n)
+{
+	if ((u_int)n >= OBM_MAX_POOLS)
+		wrterror(NULL, "bad pool index %d", n);
+}
+
 static inline void
 obm_lock(int n)
 {
-	uint32_t bit = (uint32_t)1 << n;
+	uint32_t bit;
 
+	obm_check_index(n);
+	bit = (uint32_t)1 << n;
 	if (obm_forking)
 		return;
 	if (obm_held & bit)
@@ -577,6 +591,7 @@ obm_lock(int n)
 static inline void
 obm_unlock(int n)
 {
+	obm_check_index(n);
 	if (obm_forking)
 		return;
 	pthread_mutex_unlock(&obm_mutexes[n].m);
@@ -630,8 +645,10 @@ obm_reservoir_setup(void)
 static void
 obm_pool_random(int i, void *buf, size_t n)
 {
-	struct obm_reservoir *r = &mopts.reservoir[i];
+	struct obm_reservoir *r;
 
+	obm_check_index(i);		/* OBM FIX (#3) */
+	r = &mopts.reservoir[i];
 	if (!mopts.reservoir_wiped) {
 		pid_t pid = getpid();
 
@@ -673,6 +690,16 @@ obm_test_pool_layout(int i, uintptr_t *out)
 		out[2] = (uintptr_t)&d->canary2 + sizeof(d->canary2);
 	}
 	return (int)mopts.malloc_mutexes;
+}
+
+/* Test hook (hidden): overwrite pool i's lock index, as corruption might. */
+OBM_HIDDEN void	obm_test_set_pool_index(int, int);
+
+void
+obm_test_set_pool_index(int i, int value)
+{
+	if (obm_is_ready() && i >= 0 && (u_int)i < mopts.malloc_mutexes)
+		mopts.malloc_pool[i]->mutex = value;
 }
 
 /* Test hook (hidden): how often the pools drew from the generator. */

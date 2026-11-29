@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Mutation checks for obsdmalloc: break one protection at a time and make
+sure a test notices.
+
+    make mutate                     every mutant
+    make mutate MUTANTS="atfork"    only these (space-separated names)
+
+Each mutant is one or more exact text replacements in obsdmalloc.c or
+obm_random.c (each must match exactly once, so a mutant that no longer
+applies fails loudly instead of silently testing nothing).  The mutated
+library is built in tests/mutants/, and the named check must FAIL against
+it.  Run from the top of the checkout after "make all" and the test
+programs (the Makefile target does that).  CC, CFLAGS and OBM_PAGE_SHIFT
+come from the environment.
+"""
+import os
+import shlex
+import subprocess
+import sys
+
+REPO = os.getcwd()
+OUT = os.path.join(REPO, 'tests', 'mutants')
+CC = shlex.split(os.environ.get('CC', 'cc'))
+PAGE_SHIFT = os.environ.get('OBM_PAGE_SHIFT', '12')
+LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
+             '-fno-strict-aliasing', '-fno-builtin',
+             '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO]
+TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE', '-w']
+HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
+
+# name, file, [(old, new), ...], check, extra compiler flags
+# check: "runner:t1,t2"   tests/obmtest -t ..., library preloaded
+#        "static:t1,t2"   tests/obmtest.c linked with the mutant objects
+#        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
+#        "conf", "pagesize", "opts_global", "exports",
+#        "random", "random_fallback"
+MUTANTS = [
+    ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
+     'runner:message_format', []),
+    ('fmt_p', 'obsdmalloc.c', [("obm_put(buf, &len, sizeof(buf), 'x');\n", '')],
+     'runner:message_format', []),
+    ('unknown_opt', 'obsdmalloc.c',
+     [('''obm_errf("%s: obsdmalloc warning: unknown option '%c'\\n",''',
+       '''obm_errf("%s: obsdmalloc warning: unknown option %c\\n",''')],
+     'runner:unknown_option', []),
+    ('free_sized_nocheck', 'obsdmalloc.c',
+     [('ofree(&d, ptr, 0, 1, sz);', 'ofree(&d, ptr, 0, 0, sz);')],
+     'runner:free_sized_too_big', []),
+    ('align_check', 'obsdmalloc.c',
+     [('((uintptr_t)ptr & (alignment - 1)) != 0))', '0))')],
+     'runner:free_aligned_misaligned', []),
+    ('delayed_check', 'obsdmalloc.c',
+     [('''		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
+			check_delayed(pool, p, "double free");''', '')],
+     'runner:libc_double_free,double_free_immediate', []),
+    ('reallocarray', 'obsdmalloc.c',
+     [('''	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
+	    nmemb > 0 && SIZE_MAX / nmemb < size) {
+		if (mopts.malloc_xmalloc)''', '''	if (0) {
+		if (mopts.malloc_xmalloc)''')],
+     'runner:reallocarray', []),
+    ('memalign_round', 'obsdmalloc.c',
+     [('\twhile (al < alignment) {', '\tal = alignment;\n\twhile (al < alignment) {')],
+     'runner:legacy_aligned', []),
+    ('pvalloc_round', 'obsdmalloc.c',
+     [('size = size == 0 ? MALLOC_PAGESIZE : PAGEROUND(size);', '')],
+     'runner:legacy_aligned_C', []),
+    ('conceal_madvise', 'obsdmalloc.c',
+     [('''	if (p != MAP_FAILED && (flags & OBM_MAP_CONCEAL) &&
+	    madvise(p, len, MADV_DONTDUMP) != 0) {''', '\tif (0) {')],
+     'runner:conceal_nodump', []),
+    ('recursion', 'obsdmalloc.c',
+     [('''	if (obm_held & bit)
+		wrterror(''', '''	if (0)
+		wrterror(''')],
+     'runner:signal_reentry', []),
+    ('atfork', 'obsdmalloc.c',
+     [('''		(void)pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
+		    obm_atfork_child);''', '')],
+     'runner:fork_threads', []),
+    ('fork_nolock', 'obsdmalloc.c',
+     [('''	if (obm_forking)
+		return;
+	if (obm_held & bit)''', '''	if (obm_held & bit)''')],
+     'static:fork_handlers_allocate', []),
+    ('pool_index_check', 'obsdmalloc.c',
+     [('\tif ((u_int)n >= OBM_MAX_POOLS)\n\t\twrterror(NULL, "bad pool index %d", n);',
+       '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
+     'static:static_pool_index_high,static_pool_index_negative', []),
+    ('conf_nonblock', 'obsdmalloc.c',
+     [('O_RDONLY | O_CLOEXEC | O_NONBLOCK |', 'O_RDONLY | O_CLOEXEC |')],
+     'conf', []),
+    ('pagesize', 'obsdmalloc.c',
+     [('if (pg <= 0 || (unsigned long)pg != MALLOC_PAGESIZE) {', 'if (0) {')],
+     'pagesize', []),
+    ('options_global', 'obsdmalloc.c',
+     [('p = OBM_NAME(malloc_options);', 'p = NULL;')], 'opts_global', []),
+    ('export_extra', 'obsdmalloc.c',
+     [('static void\nobm_errf(', 'OBM_EXPORT void\nobm_errf(')], 'exports', []),
+    ('usable_canary', 'obsdmalloc.c',
+     [('''		else if (mopts.chunk_canaries)
+			ret = info->bits[info->offset + chunknum];''', '')],
+     'runner:usable_size_C', []),
+    ('usable_freed', 'obsdmalloc.c',
+     [('''			if (pool->delayed_chunks[i] == p)
+				wrterror(pool, "pointer already freed %p", p);''', '')],
+     'runner:usable_size_freed', []),
+    ('canary_uniform', 'obsdmalloc.c',
+     [('	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;',
+       '	uint64_t x = mopts.canary_key;')],
+     'runner:canary_copy_small,canary_uniform_overwrite', []),
+    ('hint_leak', 'obsdmalloc.c',
+     [('if (q != MAP_FAILED && q != hint)', 'if (0)')],
+     'runner:realloc_hint_no_leak', HINTONLY),
+    ('random_forkdetect', 'obm_random.c',
+     [('''	if (rs_wipeonfork || rs == NULL)
+		return;''', '\treturn;')], 'random_fallback', []),
+    ('random_wipe', 'obm_random.c',
+     [('\trs_wipeonfork = obm_wipe_on_fork(p, sizeof(*p)) == 0;',
+       '\trs_wipeonfork = 1;')], 'random', []),
+    ('pool_rng_nowipe', 'obsdmalloc.c',
+     [('mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;',
+       'mopts.reservoir_wiped = 1;'),
+      ('\tobm_reservoirs_forked();\n', '')],
+     'runner:fork_random_diverges,raw_clone_random_diverges', []),
+    ('pool_rng_nopid', 'obsdmalloc.c',
+     [('\t\tif (r->pid != pid) {\t/* new, or a child the handlers missed */',
+       '\t\tif (r->pid == 0) {')],
+     'runner:raw_clone_random_diverges', HINTONLY),
+    ('pool_rng_shared', 'obsdmalloc.c',
+     [('	if (obm_rng_buf(&r->rng, buf, n))',
+       '	obm_arc4random_buf(buf, n);\n\tif (1)')],
+     'static:random_refills', []),
+    ('no_desc_pad', 'obsdmalloc.c',
+     [('\tchar obm_pad[OBM_CACHELINE];\n', '')], 'static:no_false_sharing', []),
+    ('no_mutex_pad', 'obsdmalloc.c',
+     [('\tchar\t\tpad[OBM_CACHELINE];\n', ''),
+      ('    __attribute__((__aligned__(OBM_CACHELINE))) = {', ' = {')],
+     'static:no_false_sharing', []),
+    # bugs planted for the fuzzer
+    ('fuzz_valloc', 'obsdmalloc.c',
+     [('return OBM_NAME(memalign)(MALLOC_PAGESIZE, size);\n}\n\nOBM_EXPORT void *\n'
+       'OBM_NAME(pvalloc)',
+       'return OBM_NAME(memalign)(16, size);\n}\n\nOBM_EXPORT void *\n'
+       'OBM_NAME(pvalloc)')], 'fuzz', []),
+    ('fuzz_pvalloc', 'obsdmalloc.c',
+     [('size = size == 0 ? MALLOC_PAGESIZE : PAGEROUND(size);', '')], 'fuzz', []),
+    ('fuzz_reallocarray', 'obsdmalloc.c',
+     [('return OBM_NAME(realloc)(optr, size * nmemb);',
+       'return OBM_NAME(realloc)(optr, size);')], 'fuzz', []),
+    ('fuzz_free_sized', 'obsdmalloc.c',
+     [('ofree(&d, ptr, 0, 1, sz);', 'ofree(&d, ptr, 0, 1, sz + 1);')], 'fuzz', []),
+]
+
+
+def sh(cmd, **kw):
+    subprocess.check_call(cmd, cwd=REPO, **kw)
+
+
+def run(cmd, env=None, timeout=180):
+    try:
+        r = subprocess.run(cmd, cwd=REPO, env=dict(os.environ, **(env or {})),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout)
+        return r.returncode
+    except subprocess.TimeoutExpired:
+        return 'timeout'			# a hang also counts as caught
+
+
+def build(name, path, edits, extra, defs=()):
+    """The mutated file and the other one, as objects; returns them."""
+    s = open(os.path.join(REPO, path)).read()
+    for old, new in edits:
+        n = s.count(old)
+        if n != 1:
+            sys.exit('mutant %s: %r matches %d times in %s' % (name, old, n, path))
+        s = s.replace(old, new)
+    mut = os.path.join(OUT, '%s-%s' % (name, path))
+    open(mut, 'w').write(s)
+    objs = []
+    for f in ('obsdmalloc.c', 'obm_random.c'):
+        src = mut if f == path else os.path.join(REPO, f)
+        o = os.path.join(OUT, '%s-%s.o' % (name, f[:-2]))
+        sh(CC + LIB_FLAGS + list(extra) + list(defs) + ['-c', src, '-o', o])
+        objs.append(o)
+    return objs
+
+
+def shared(name, objs, tag=''):
+    so = os.path.join(OUT, 'lib%s%s.so' % (name, tag))
+    sh(CC + ['-shared', '-o', so] + objs + ['-lpthread'])
+    return so
+
+
+def check(name, path, edits, how, extra):
+    if how == 'conf':
+        objs = build(name, path, edits, extra,
+                     ['-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
+        return run(['./tests/conf_test'],
+                   {'LD_PRELOAD': shared(name, objs, '-conf')}) != 0
+    objs = build(name, path, edits, extra)
+    if how.startswith('runner:'):
+        so = shared(name, objs)
+        return any(run(['./tests/obmtest', '-t', t], {'LD_PRELOAD': so}) != 0
+                   for t in how[7:].split(','))
+    if how.startswith('static:'):
+        exe = os.path.join(OUT, name + '-obmtest')
+        sh(CC + TEST_FLAGS + ['-o', exe, 'tests/obmtest.c'] + objs +
+           ['-lpthread'])
+        return any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
+                   for t in how[7:].split(','))
+    if how == 'fuzz':
+        so = shared(name, objs)
+        crash = os.path.join(OUT, name + '-crash.bin')
+        return any(run(['./tests/fuzz_ops', '-j', '2', '-t', '8', '-o', crash],
+                       {'LD_PRELOAD': so, 'OBSDMALLOC_OPTIONS': o}) != 0
+                   for o in ('', 'C'))
+    if how == 'pagesize':
+        return run(['sh', 'tests/check_pagesize.sh', shared(name, objs),
+                    './tests/pagesize_test']) != 0
+    if how == 'opts_global':
+        return run(['./tests/opts_global'],
+                   {'LD_PRELOAD': shared(name, objs)}) != 0
+    if how == 'exports':
+        return run(['sh', 'tests/check_exports.sh', shared(name, objs)]) != 0
+    if how in ('random', 'random_fallback'):
+        flags = ['-DOBM_RANDOM_FALLBACK'] if how == 'random_fallback' else []
+        o = os.path.join(OUT, name + '-random.o')
+        sh(CC + LIB_FLAGS + flags + ['-DOBM_SYSTEM_ARC4RANDOM=0', '-c',
+           os.path.join(OUT, '%s-%s' % (name, path)), '-o', o])
+        exe = os.path.join(OUT, name + '-random_test')
+        sh(CC + TEST_FLAGS + ['-DOBM_SYSTEM_ARC4RANDOM=0', '-o', exe,
+           'tests/random_test.c', o, '-lpthread'])
+        return run([exe]) != 0
+    sys.exit('mutant %s: unknown check %s' % (name, how))
+
+
+def main():
+    only = os.environ.get('MUTANTS', '').split() or sys.argv[1:]
+    os.makedirs(OUT, exist_ok=True)
+    missed = 0
+    for name, path, edits, how, extra in MUTANTS:
+        if only and name not in only:
+            continue
+        caught = check(name, path, edits, how, extra)
+        print('%-24s %s' % ('mutant ' + name, 'caught' if caught else 'NOT CAUGHT'))
+        sys.stdout.flush()
+        missed += not caught
+    print('%d mutant(s) not caught' % missed)
+    return 1 if missed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

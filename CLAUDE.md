@@ -37,6 +37,9 @@
   - random_test runs normally and with the fallback forced;
   - then opts_global, conf_test, check_pagesize, check_exports, cxx_test, a fuzz_ops run with the library preloaded, replays of `tests/regressions/`, and real programs preloaded.
 - `./tests/obmtest -t name ...` runs selected tests, checked against the table; `./tests/obmtest name` runs one test in-process.
+- Tests named `static_*` need the hidden test hooks. The runner skips them unless `OBM_TEST_STATIC=1`, which the Makefile sets for `obmtest_static` and `obmtest_fullstatic`.
+- `make mutate` (`tests/mutate.py`, 33 mutants) must stay all-caught. When adding a protection, add its mutant. Each mutant's text must match exactly once, so code changes that break a mutant fail loudly.
+- The fuzzer's op 15 is split by the seed byte (verify-all, plus reallocarray, memalign, valloc, pvalloc, free_sized, free_aligned_sized), so that older inputs in `tests/regressions/` keep their meaning for every other op.
 - `make fuzz` (ASan+UBSan), `make tsan`, and `make fuzz-libfuzzer CC=clang` all use the OBM_PREFIX build.
 - Alpine (musl), without sudo. The chroot only sees the repo through a private bind mount, and it needs its own /proc (two tests read /proc/self):
   `unshare -r -m -p -f /bin/sh -c 'mount --bind /home/dumas777 /home/dumas777/alpine-chroot/home/dumas777 && mount -t proc proc /home/dumas777/alpine-chroot/proc && chroot /home/dumas777/alpine-chroot /bin/sh -c ". /etc/profile; cd /home/dumas777/dev/obsdmalloc; make gnu-test"'`

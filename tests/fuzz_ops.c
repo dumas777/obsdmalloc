@@ -46,11 +46,20 @@ size_t	malloc_usable_size(const void *);
 #elif !defined(__linux__) && !defined(__CYGWIN__)
 size_t	malloc_usable_size(void *);
 #endif
+#if !defined(__linux__) && !defined(__CYGWIN__)
+void	*memalign(size_t, size_t);
+#endif
+void	*pvalloc(size_t);		/* not in every C library */
+void	 free_sized(void *, size_t);
+void	 free_aligned_sized(void *, size_t, size_t);
 /* resolved at run time from the preloaded library */
 #pragma weak malloc_conceal
 #pragma weak calloc_conceal
 #pragma weak freezero
 #pragma weak recallocarray
+#pragma weak pvalloc
+#pragma weak free_sized
+#pragma weak free_aligned_sized
 #endif
 
 #define SLOTS		64
@@ -60,6 +69,7 @@ size_t	malloc_usable_size(void *);
 struct slot {
 	unsigned char	*p;
 	size_t		 size;
+	size_t		 align;		/* known alignment, 0 if none */
 	unsigned char	 seed;
 };
 
@@ -225,6 +235,91 @@ release(struct slot *s)
 	free(s->p);
 	s->p = NULL;
 	s->size = 0;
+	s->align = 0;
+}
+
+/* The smallest power of two >= x and >= sizeof(void *). */
+static size_t
+pow2_at_least(size_t x)
+{
+	size_t p = sizeof(void *);
+
+	while (p < x)
+		p <<= 1;
+	return p;
+}
+
+/*
+ * reallocarray, memalign, valloc, pvalloc, free_sized and
+ * free_aligned_sized, plus the old "verify everything".
+ */
+static void
+extended(struct input *in, struct slot *s, unsigned seed)
+{
+	size_t n, m, old, pg = (size_t)sysconf(_SC_PAGESIZE);
+
+	switch (seed % 8) {
+	case 2:		/* reallocarray: nmemb * size, any split */
+		old = s->size;
+		n = 1 + get8(in) % 16;
+		m = getsize(in) / n;
+		s->p = reallocarray(s->p, n, m);
+		s->size = n * m;
+		s->align = 0;
+		check_new(s, 0);
+		verify(s, old);
+		fill(s, seed);
+		break;
+	case 3:		/* memalign: any alignment, rounded up to 2^n */
+		release(s);
+		n = get16(in) % 70000;
+		s->size = getsize(in);
+		s->p = memalign(n, s->size);
+		s->align = pow2_at_least(n);
+		check_new(s, s->align);
+		fill(s, seed);
+		break;
+	case 4:		/* valloc: page aligned */
+		release(s);
+		s->size = getsize(in);
+		s->p = valloc(s->size);
+		s->align = pg;
+		check_new(s, pg);
+		fill(s, seed);
+		break;
+	case 5:		/* pvalloc: page aligned, rounded up to whole pages */
+		release(s);
+		n = getsize(in);
+		s->size = n == 0 ? pg : (n + pg - 1) / pg * pg;
+		s->p = pvalloc(n);
+		s->align = pg;
+		check_new(s, pg);
+		if (malloc_usable_size(s->p) < s->size)
+			die("pvalloc did not round up", n);
+		fill(s, seed);		/* all of the rounded size is usable */
+		break;
+	case 6:		/* free_sized, with the size it was asked for */
+		verify(s, s->size);
+		free_sized(s->p, s->size);
+		s->p = NULL;
+		s->size = 0;
+		s->align = 0;
+		break;
+	case 7:		/* free_aligned_sized, with the alignment it got */
+		verify(s, s->size);
+		if (s->align != 0)
+			free_aligned_sized(s->p, s->align, s->size);
+		else
+			free_sized(s->p, s->size);
+		s->p = NULL;
+		s->size = 0;
+		s->align = 0;
+		break;
+	default:	/* 0, 1: verify everything */
+		for (n = 0; n < SLOTS; n++)
+			verify(&slots[n], slots[n].size);
+		break;
+	}
 }
 
 static void
@@ -260,6 +355,7 @@ step(struct input *in)
 		n = getsize(in);
 		s->p = realloc(s->p, n);
 		s->size = n;
+		s->align = 0;		/* realloc keeps no alignment */
 		check_new(s, 0);
 		verify(s, old);		/* prefix kept */
 		fill(s, seed);
@@ -278,6 +374,7 @@ step(struct input *in)
 				die("posix_memalign failed", align);
 			s->p = p;
 		}
+		s->align = align;
 		check_new(s, align);
 		fill(s, seed);
 		break;
@@ -286,6 +383,7 @@ step(struct input *in)
 		align = (size_t)1 << (get8(in) % 16);
 		s->size = getsize(in);	/* any size: OTTO FIX (#9) */
 		s->p = aligned_alloc(align, s->size);
+		s->align = align;
 		check_new(s, align);
 		fill(s, seed);
 		break;
@@ -294,6 +392,7 @@ step(struct input *in)
 		n = getsize(in);
 		s->p = recallocarray(s->p, old, n, 1);
 		s->size = n;
+		s->align = 0;
 		check_new(s, 0);
 		verify(s, old);
 		if (n > old)
@@ -306,6 +405,7 @@ step(struct input *in)
 		    1) : 0);
 		s->p = NULL;
 		s->size = 0;
+		s->align = 0;
 		break;
 	case 10:	/* conceal variants */
 		release(s);
@@ -346,9 +446,13 @@ step(struct input *in)
 		}
 		pthread_mutex_unlock(&shared_lock);
 		break;
-	default:	/* verify everything */
-		for (n = 0; n < SLOTS; n++)
-			verify(&slots[n], slots[n].size);
+	default:
+		/*
+		 * Op 15 was only "verify everything"; the functions added
+		 * since share it, chosen by the seed, so that the other ops
+		 * (and the saved regression inputs) behave as before.
+		 */
+		extended(in, s, seed);
 		break;
 	}
 }

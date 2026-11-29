@@ -14,6 +14,8 @@
 #   make tsan         the threaded fuzzer under ThreadSanitizer
 #   make fuzz-libfuzzer CC=clang     coverage-guided (clang only: gcc has
 #                     no libFuzzer)
+#   make mutate       break each protection in turn (tests/mutate.py) and
+#                     check that a test notices; needs python3
 #   make install      PREFIX=/usr/local, DESTDIR supported
 #   make clean
 #
@@ -134,6 +136,11 @@ tests/obmtest_static: tests/obmtest.c obsdmalloc.h libobsdmalloc.a
 	    libobsdmalloc.a $(TEST_LIBS)
 
 # -rdynamic: export malloc_options although no linked library refers to it
+# ... and in a fully static program (-static), where the toolchain can
+tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h libobsdmalloc.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -static -o $@ \
+	    tests/obmtest.c libobsdmalloc.a $(TEST_LIBS)
+
 tests/opts_global: tests/opts_global.c obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -rdynamic -o $@ \
 	    tests/opts_global.c
@@ -204,6 +211,14 @@ test: all $(TESTS) $(TEST_SOS)
 	echo "--- linked in (static replacement)"; \
 	OBM_TEST_STATIC=1 ./tests/obmtest_static | grep -v ' ok$$' || true; \
 	OBM_TEST_STATIC=1 ./tests/obmtest_static >/dev/null || rc=1; \
+	if $(MAKE) tests/obmtest_fullstatic >/dev/null 2>&1; then \
+	    echo "--- fully static program (-static)"; \
+	    OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic | \
+	        grep -v ' ok$$' || true; \
+	    OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic >/dev/null || rc=1; \
+	else \
+	    echo "--- no static C library: fully static run skipped"; \
+	fi; \
 	echo "--- again, uninitialised locals filled with a pattern"; \
 	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
 	    grep -v ' ok$$' || true; \
@@ -244,6 +259,16 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
 	exit $$rc
+
+# Mutation checks: break one protection at a time (tests/mutate.py lists
+# them) and require a test to fail.  MUTANTS="name ..." picks some.
+PYTHON ?=	python3
+MUTANTS ?=
+
+mutate: all tests/obmtest tests/conf_test tests/opts_global \
+	    tests/pagesize_test tests/fuzz_ops
+	CC="$(CC)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" MUTANTS="$(MUTANTS)" \
+	    $(PYTHON) tests/mutate.py
 
 gnu-test:
 	$(MAKE) clean
@@ -315,7 +340,9 @@ clean:
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
-	    tests/random_test_sys tests/libobm_sysrandom.so
+	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
+	rm -f tests/mutants/*
+	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
-.PHONY: all test gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean
+.PHONY: all test mutate gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean

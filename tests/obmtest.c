@@ -77,6 +77,9 @@ unsigned long	obm_test_random_refills(void);
  */
 int		obm_test_pool_layout(int, uintptr_t *);
 #pragma weak obm_test_pool_layout
+/* Also hidden: overwrite pool i's lock index, as heap corruption might. */
+void		obm_test_set_pool_index(int, int);
+#pragma weak obm_test_set_pool_index
 
 #define TIMEOUT_SECS	60
 
@@ -1459,6 +1462,37 @@ t_no_false_sharing(void)
 	}
 }
 
+/*
+ * Each pool's lock index lives in its writable descriptor and selects
+ * a mutex and a random generator.  If corruption changed it, the next
+ * call must abort cleanly, not index those arrays out of bounds.  Tests
+ * named static_* need the hidden hooks: the runner skips them unless
+ * OBM_TEST_STATIC is set.
+ */
+static void
+corrupt_index_then_allocate(int value)
+{
+	int i, n;
+
+	free(malloc(1));
+	n = obm_test_pool_layout(-1, NULL);
+	for (i = 1; i < n; i++)	/* whichever pool this thread uses */
+		obm_test_set_pool_index(i, value);
+	free(malloc(16));
+}
+
+static void
+t_static_pool_index_high(void)
+{
+	corrupt_index_then_allocate(1000);
+}
+
+static void
+t_static_pool_index_negative(void)
+{
+	corrupt_index_then_allocate(-5);
+}
+
 /* ------------------------------------------------ replacement-only */
 
 /*
@@ -1899,6 +1933,10 @@ static const struct test tests[] = {
 	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
 	{ "no_false_sharing",	t_no_false_sharing,	NULL,	E_OK, NULL },
 	{ "no_false_sharing_32", t_no_false_sharing,	OPT("++++"), E_OK, NULL },
+	{ "static_pool_index_high", t_static_pool_index_high, NULL, E_ABORT,
+	    "bad pool index" },
+	{ "static_pool_index_negative", t_static_pool_index_negative, NULL,
+	    E_ABORT, "bad pool index" },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
 #if defined(__linux__)
 	{ "raw_clone_random_diverges", t_raw_clone_random_diverges, NULL,
@@ -1942,6 +1980,13 @@ run_one(const char *self, const struct test *t)
 	size_t len = 0;
 	ssize_t n;
 	pid_t pid;
+
+	/* static_*: needs the hidden test hooks of the static suite */
+	if (strncmp(t->name, "static_", 7) == 0 &&
+	    getenv("OBM_TEST_STATIC") == NULL) {
+		printf("%-24s skipped (static suite only)\n", t->name);
+		return 1;
+	}
 
 	if (pipe(pfd) != 0)
 		return 0;
