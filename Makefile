@@ -103,12 +103,16 @@ tests/libobm_wrongpage.so: $(SRCS) obm_random.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_wrongpage.o obm_random.o $(LIBS)
 
-# as if the kernel could not refuse to replace a mapping (NetBSD, Cygwin)
-tests/libobm_hintonly.so: $(SRCS) obm_random.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_NO_NOREPLACE \
+# As on a kernel that can neither refuse to replace a mapping nor wipe
+# memory in fork children (Cygwin, older kernels): the fallback paths.
+HINTONLY =	-DOBM_NO_NOREPLACE -DOBM_RANDOM_FALLBACK
+tests/libobm_hintonly.so: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_hintonly.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) \
+	    -c obm_random.c -o tests/obm_random_hintonly.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
-	    tests/obsdmalloc_hintonly.o obm_random.o $(LIBS)
+	    tests/obsdmalloc_hintonly.o tests/obm_random_hintonly.o $(LIBS)
 
 tests/libobm_pattern.so: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
@@ -198,8 +202,8 @@ test: all $(TESTS) $(TEST_SOS)
 	@rc=0; lib=$$(pwd)/libobsdmalloc.so; \
 	LD_PRELOAD=$$lib ./tests/obmtest || rc=1; \
 	echo "--- linked in (static replacement)"; \
-	./tests/obmtest_static | grep -v ' ok$$' || true; \
-	./tests/obmtest_static >/dev/null || rc=1; \
+	OBM_TEST_STATIC=1 ./tests/obmtest_static | grep -v ' ok$$' || true; \
+	OBM_TEST_STATIC=1 ./tests/obmtest_static >/dev/null || rc=1; \
 	echo "--- again, uninitialised locals filled with a pattern"; \
 	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
 	    grep -v ' ok$$' || true; \

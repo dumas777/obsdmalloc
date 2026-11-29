@@ -491,6 +491,8 @@ struct malloc_readonly {
 	int	malloc_xmalloc;		/* xmalloc behaviour? */
 	u_int	chunk_canaries;		/* use canaries after chunks? */
 	uint64_t canary_key;		/* secret for canary bytes, OBM FIX (#2) */
+	struct obm_reservoir *reservoir; /* per-pool random bytes */
+	int	reservoir_wiped;	/* kernel zeroes them in fork children */
 	int	map_noreplace;		/* mmap flags: map here, never replace */
 	u_int	def_maxcache;		/* free pages we cache */
 	u_int	junk_loc;		/* variation in location of junk */
@@ -563,6 +565,85 @@ obm_unlock(int n)
 	obm_held &= ~((uint32_t)1 << n);
 }
 
+/*
+ * Random bytes for the pools.  Upstream refills each pool's 32-byte
+ * d->rbytes straight from arc4random, which has one lock for the whole
+ * process: threads allocating in different pools still queued on it.
+ * Each pool now runs its own ChaCha20 generator (obm_rng_buf(), the
+ * arc4random construction), used only with that pool's lock held.  It
+ * visits the shared generator only to seed itself, after 1 to 2 MiB.
+ *
+ * Fork: a child must not reuse the parent's state, or it would make the
+ * same random choices.  The generators live in one mapping that the
+ * kernel zeroes in fork children (zeroed: reseed), and the fork handler
+ * clears them too.  Where the kernel can't, a child that skipped the
+ * handlers (a raw clone) is caught by the owner's pid.
+ *
+ * The mapping has a guard page on each side, is kept out of core dumps,
+ * and its address lives in the read-only options page.
+ */
+struct obm_reservoir {
+	pid_t		pid;		/* owner, if the kernel can't wipe */
+	struct obm_rng	rng;
+};
+
+#define OBM_RESERVOIRS_SIZE \
+	PAGEROUND(OBM_MAX_POOLS * sizeof(struct obm_reservoir))
+
+static atomic_ulong obm_random_refills;	/* for the tests */
+
+/* From omalloc_init(), before the options page becomes read-only. */
+static void
+obm_reservoir_setup(void)
+{
+	size_t sz = OBM_RESERVOIRS_SIZE;
+	char *p;
+
+	p = MMAPNONE(sz + 2 * MALLOC_PAGESIZE, OBM_MAP_CONCEAL);
+	if (p == MAP_FAILED)
+		wrterror(NULL, "reservoir mmap failed");
+	if (mprotect(p + MALLOC_PAGESIZE, sz, PROT_READ | PROT_WRITE))
+		wrterror(NULL, "reservoir mprotect failed");
+	mopts.reservoir = (struct obm_reservoir *)(p + MALLOC_PAGESIZE);
+	mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;
+}
+
+/* n random bytes for pool i; the caller holds pool i's lock. */
+static void
+obm_pool_random(int i, void *buf, size_t n)
+{
+	struct obm_reservoir *r = &mopts.reservoir[i];
+
+	if (!mopts.reservoir_wiped) {
+		pid_t pid = getpid();
+
+		if (r->pid != pid) {	/* new, or a child the handlers missed */
+			obm_explicit_bzero(&r->rng, sizeof(r->rng));
+			r->pid = pid;
+		}
+	}
+	if (obm_rng_buf(&r->rng, buf, n))
+		atomic_fetch_add_explicit(&obm_random_refills, 1,
+		    memory_order_relaxed);
+}
+
+/* In a fork child, from the fork handler: nothing of the parent's. */
+static void
+obm_reservoirs_forked(void)
+{
+	if (mopts.reservoir != NULL)
+		obm_explicit_bzero(mopts.reservoir, OBM_RESERVOIRS_SIZE);
+}
+
+/* Test hook (hidden): how often the pools drew from the generator. */
+OBM_HIDDEN unsigned long	obm_test_random_refills(void);
+
+unsigned long
+obm_test_random_refills(void)
+{
+	return atomic_load_explicit(&obm_random_refills, memory_order_relaxed);
+}
+
 
 /* low bits of r->p determine size: 0 means >= page size and r->size holding
  * real size, otherwise low bits is the bucket + 1
@@ -633,7 +714,7 @@ wrterror(struct dir_info *d, const char *msg, ...)
 static void
 rbytes_init(struct dir_info *d)
 {
-	obm_arc4random_buf(d->rbytes, sizeof(d->rbytes));
+	obm_pool_random(d->mutex, d->rbytes, sizeof(d->rbytes));
 	/* add 1 to account for using d->rbytes[0] */
 	d->rbytesused = 1 + d->rbytes[0] % (sizeof(d->rbytes) / 2);
 }
@@ -793,6 +874,7 @@ omalloc_init(void)
 		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
 	mopts.canary_key = (uint64_t)obm_arc4random() << 32 | obm_arc4random();
+	obm_reservoir_setup();
 }
 
 static void
@@ -2560,6 +2642,7 @@ static void
 obm_atfork_child(void)
 {
 	obm_random_forked();
+	obm_reservoirs_forked();
 	obm_atfork_parent();
 }
 

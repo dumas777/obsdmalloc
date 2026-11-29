@@ -31,14 +31,17 @@
  * from getentropy() after 1 to 2 MiB (a random interval), with the key
  * replaced after every 1 KiB block for backtracking resistance.  The OS
  * glue below replaces OpenBSD's arc4random.h.
+ *
+ * Two layers:
+ *   obm_rng_buf()       one generator per allocator pool, state passed
+ *                       in, seeded from the process-wide generator; always
+ *                       built.
+ *   obm_arc4random*()   the process-wide generator: this file's, or with
+ *                       OBM_SYSTEM_ARC4RANDOM=1 the C library's (see
+ *                       obm_port.h), in which case that part is not built.
  */
 
 #include "obm_port.h"
-
-#if OBM_SYSTEM_ARC4RANDOM
-/* The C library's arc4random is used instead (obm_port.h). */
-typedef int obm_random_unused;	/* ISO C: no empty translation unit */
-#else
 
 #include <signal.h>
 
@@ -247,6 +250,94 @@ chacha_encrypt_bytes(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
 
 #define REKEY_BASE	(1024*1024) /* NB. should be a power of 2 */
 
+/*
+ * ---- Per-pool generators (obm_rng_buf) ----
+ *
+ * The same generator as arc4random below, with its state passed in
+ * instead of global, and seeded from obm_arc4random_buf() (this file's
+ * generator, or the C library's).  Each allocator pool runs one, used
+ * only with that pool's lock held, so pools never contend on a shared
+ * lock for their random bytes: they visit the shared generator only to
+ * seed, after 1 to 2 MiB (randomised).  As arc4random does, the key is
+ * replaced after every block of keystream (backtracking resistance), and
+ * bytes are handed out once and cleared.  A zeroed state (fresh, or wiped
+ * in a fork child) seeds itself on its next use.
+ */
+_Static_assert(sizeof(((struct obm_rng *)0)->chacha) == sizeof(chacha_ctx),
+    "struct obm_rng: chacha state size");
+_Static_assert(OBM_RNG_BUFSZ == RSBUFSZ, "struct obm_rng: buffer size");
+
+static void
+rng_init(struct obm_rng *g, const unsigned char *seed)
+{
+	chacha_ctx *ctx = (chacha_ctx *)g->chacha;
+
+	chacha_keysetup(ctx, seed, KEYSZ * 8);
+	chacha_ivsetup(ctx, seed + KEYSZ);
+}
+
+static void
+rng_rekey(struct obm_rng *g)
+{
+	/* fill buf with keystream, then take the next key from its start */
+	chacha_encrypt_bytes((chacha_ctx *)g->chacha, g->buf, g->buf,
+	    sizeof(g->buf));
+	rng_init(g, g->buf);
+	memset(g->buf, 0, KEYSZ + IVSZ);
+	g->have = sizeof(g->buf) - KEYSZ - IVSZ;
+}
+
+static void
+rng_stir(struct obm_rng *g)
+{
+	unsigned char rnd[KEYSZ + IVSZ];
+	uint32_t rekey_fuzz = 0;
+
+	obm_arc4random_buf(rnd, sizeof(rnd));
+	rng_init(g, rnd);
+	obm_explicit_bzero(rnd, sizeof(rnd));
+	g->have = 0;
+	memset(g->buf, 0, sizeof(g->buf));
+	/* the reseed interval should not be predictable */
+	chacha_encrypt_bytes((chacha_ctx *)g->chacha, (uint8_t *)&rekey_fuzz,
+	    (uint8_t *)&rekey_fuzz, sizeof(rekey_fuzz));
+	g->count = REKEY_BASE + (rekey_fuzz % REKEY_BASE);
+}
+
+int
+obm_rng_buf(struct obm_rng *g, void *buf, size_t n)
+{
+	unsigned char *out = buf, *keystream;
+	int seeded = 0;
+	size_t m;
+
+	if (g->count <= n) {
+		rng_stir(g);
+		seeded = 1;
+	}
+	if (g->count <= n)
+		g->count = 0;
+	else
+		g->count -= n;
+	while (n > 0) {
+		if (g->have > 0) {
+			m = minimum(n, g->have);
+			keystream = g->buf + sizeof(g->buf) - g->have;
+			memcpy(out, keystream, m);
+			memset(keystream, 0, m);
+			out += m;
+			n -= m;
+			g->have -= m;
+		}
+		if (g->have == 0)
+			rng_rekey(g);
+	}
+	return seeded;
+}
+
+#if !OBM_SYSTEM_ARC4RANDOM
+/* ---- the process-wide generator: used when libc's is not ---- */
+
 /* Marked MAP_INHERIT_ZERO, so zero'd out in fork children. */
 static struct _rs {
 	size_t		rs_have;	/* valid bytes at end of rs_buf */
@@ -278,13 +369,6 @@ static struct _rsx {
  * those across fork(), so no other thread can hold this one then; the
  * child reinitialises it anyway.
  */
-#if defined(__linux__) && !defined(MADV_WIPEONFORK)
-#define MADV_WIPEONFORK		18	/* Linux 4.14 */
-#endif
-#if defined(__linux__) && !defined(MADV_DONTDUMP)
-#define MADV_DONTDUMP		16	/* Linux 3.4 */
-#endif
-
 static pthread_mutex_t arc4random_mtx = PTHREAD_MUTEX_INITIALIZER;
 #define _ARC4_LOCK()		pthread_mutex_lock(&arc4random_mtx)
 #define _ARC4_UNLOCK()		pthread_mutex_unlock(&arc4random_mtx)
@@ -299,27 +383,6 @@ _getentropy_fail(void)
 {
 	raise(SIGKILL);
 	abort();
-}
-
-/* Ask the kernel to zero [p, p+len) in fork children; 0 on success. */
-static int
-_rs_wipe_on_fork(void *p, size_t len)
-{
-#if defined(OBM_RANDOM_FALLBACK)	/* test builds of the fallback */
-	(void)p;
-	(void)len;
-	return -1;
-#elif defined(__linux__)
-	return madvise(p, len, MADV_WIPEONFORK);
-#elif defined(INHERIT_ZERO)		/* FreeBSD */
-	return minherit(p, len, INHERIT_ZERO);
-#elif defined(MAP_INHERIT_ZERO)		/* NetBSD, OpenBSD */
-	return minherit(p, len, MAP_INHERIT_ZERO);
-#else
-	(void)p;
-	(void)len;
-	return -1;
-#endif
 }
 
 static int
@@ -341,7 +404,7 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 	/* keep the key out of core dumps; best effort (Linux 3.4+) */
 	(void)madvise(p, sizeof(*p), MADV_DONTDUMP);
 #endif
-	rs_wipeonfork = _rs_wipe_on_fork(p, sizeof(*p)) == 0;
+	rs_wipeonfork = obm_wipe_on_fork(p, sizeof(*p)) == 0;
 	rs_pid = getpid();
 	rs_forked = 0;
 

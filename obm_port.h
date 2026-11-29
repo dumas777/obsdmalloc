@@ -203,6 +203,42 @@ struct {								\
 #error "define OBM_MAP_CONCEAL: a harmless non-zero mmap(2) flag"
 #endif
 
+/*
+ * Ask the kernel to zero [p, p+len) in fork children, as OpenBSD's
+ * MAP_INHERIT_ZERO does; 0 on success.  This also covers children that
+ * bypass libc's fork (a raw clone system call), which skip fork handlers.
+ *   Linux 4.14+: madvise(MADV_WIPEONFORK)
+ *   FreeBSD 12+: minherit(INHERIT_ZERO)
+ *   NetBSD 8+:   minherit(MAP_INHERIT_ZERO)
+ * -DOBM_RANDOM_FALLBACK pretends it is never available (for testing).
+ */
+#if defined(__linux__) && !defined(MADV_WIPEONFORK)
+#define MADV_WIPEONFORK		18	/* Linux 4.14 */
+#endif
+#if defined(__linux__) && !defined(MADV_DONTDUMP)
+#define MADV_DONTDUMP		16	/* Linux 3.4 */
+#endif
+
+static inline int
+obm_wipe_on_fork(void *p, size_t len)
+{
+#if defined(OBM_RANDOM_FALLBACK)
+	(void)p;
+	(void)len;
+	return -1;
+#elif defined(__linux__)
+	return madvise(p, len, MADV_WIPEONFORK);
+#elif defined(INHERIT_ZERO)		/* FreeBSD */
+	return minherit(p, len, INHERIT_ZERO);
+#elif defined(MAP_INHERIT_ZERO)		/* NetBSD, OpenBSD */
+	return minherit(p, len, MAP_INHERIT_ZERO);
+#else
+	(void)p;
+	(void)len;
+	return -1;
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Locks                                                              */
 /* ------------------------------------------------------------------ */
@@ -238,6 +274,23 @@ struct {								\
 #define OBM_SYSTEM_ARC4RANDOM	0
 #endif
 #endif
+
+/*
+ * A generator of its own for each pool (obm_random.c): arc4random's
+ * ChaCha20 construction with the state here, seeded from
+ * obm_arc4random_buf().  Zeroed means "not seeded yet".  The caller
+ * serialises use (the pool lock).  Returns 1 when it (re)seeded.
+ */
+#define OBM_RNG_BUFSZ		1024
+
+struct obm_rng {
+	size_t		have;		/* unused keystream at the end of buf */
+	size_t		count;		/* bytes until reseed */
+	uint32_t	chacha[16];	/* ChaCha20 state */
+	unsigned char	buf[OBM_RNG_BUFSZ];
+};
+
+OBM_HIDDEN int	obm_rng_buf(struct obm_rng *, void *, size_t);
 
 #if OBM_SYSTEM_ARC4RANDOM
 #if defined(__GLIBC__) && \

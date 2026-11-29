@@ -64,6 +64,14 @@ size_t	 malloc_usable_size(void *);
 #pragma weak free_sized
 #pragma weak free_aligned_sized
 
+/*
+ * Test hook, hidden in the shared library: so only the statically linked
+ * suite (OBM_TEST_STATIC=1) has it.  How many times the pools have drawn
+ * random bytes from the shared generator.
+ */
+unsigned long	obm_test_random_refills(void);
+#pragma weak obm_test_random_refills
+
 #define TIMEOUT_SECS	60
 
 static int failures;
@@ -1308,6 +1316,101 @@ t_realloc_hint_no_leak(void)
 }
 #endif
 
+/* ------------------------------------------------ random bytes */
+
+/*
+ * The allocator randomises (chunk slots, delayed-free slots, cache picks)
+ * with random bytes.  Upstream draws all of them from the shared, locked
+ * arc4random, 32 bytes at a time, so threads in different pools contended
+ * on its one lock.  Each pool now runs its own ChaCha20 generator, seeded
+ * from the shared one and reseeded after 1 to 2 MiB: it visits the shared
+ * generator about once per pool per megabyte.  Only the static suite can
+ * count those visits.
+ */
+static void
+t_random_refills(void)
+{
+	enum { N = 200000 };
+	unsigned long before;
+	int i;
+
+	if (obm_test_random_refills == NULL) {
+		CHECK(getenv("OBM_TEST_STATIC") == NULL);	/* must exist */
+		return;				/* preloaded: hidden, skip */
+	}
+	before = obm_test_random_refills();
+	for (i = 0; i < N; i++)
+		free(malloc(32));
+	/*
+	 * About 4 random bytes per malloc/free pair, 800 KB in all: 32 bytes
+	 * per draw (upstream) would be about 25000 draws, 1 KiB about 800,
+	 * a reseed per megabyte a handful.
+	 */
+	CHECK(obm_test_random_refills() - before < N / 1000);
+}
+
+/*
+ * A fork child must not make the same random choices as its parent: with
+ * identical heaps, the same random bytes would hand out the same
+ * addresses, in the same order.  The reservoirs must not survive fork.
+ */
+static int
+child_layout_differs(pid_t (*make_child)(void))
+{
+	enum { N = 64 };
+	uintptr_t mine[N], theirs[N];
+	int fd[2], i, status;
+	pid_t pid;
+
+	for (i = 0; i < 1000; i++)	/* reservoirs in use */
+		free(malloc(32));
+	CHECK(pipe(fd) == 0);
+	pid = make_child();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		for (i = 0; i < N; i++)
+			theirs[i] = (uintptr_t)malloc(32);
+		(void)!write(fd[1], theirs, sizeof(theirs));
+		_exit(0);
+	}
+	for (i = 0; i < N; i++)
+		mine[i] = (uintptr_t)malloc(32);
+	close(fd[1]);
+	CHECK(read(fd[0], theirs, sizeof(theirs)) == sizeof(theirs));
+	close(fd[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return memcmp(mine, theirs, sizeof(mine)) != 0;
+}
+
+static pid_t
+libc_fork(void)
+{
+	return fork();
+}
+
+static void
+t_fork_random_diverges(void)
+{
+	CHECK(child_layout_differs(libc_fork));
+}
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+
+/* A child that bypasses libc's fork: no fork handler runs. */
+static pid_t
+raw_fork(void)
+{
+	return (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+}
+
+static void
+t_raw_clone_random_diverges(void)
+{
+	CHECK(child_layout_differs(raw_fork));
+}
+#endif
+
 /* ------------------------------------------------ replacement-only */
 
 /*
@@ -1745,6 +1848,12 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 #endif
 	{ "fork_handlers_allocate", t_fork_handlers_allocate, NULL, E_OK, NULL },
+	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
+	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
+#if defined(__linux__)
+	{ "raw_clone_random_diverges", t_raw_clone_random_diverges, NULL,
+	    E_OK, NULL },
+#endif
 	{ "many_pools",		t_options_many_pools,	OPT("++"), E_OK, NULL },
 	{ "few_pools",		t_options_many_pools,	OPT("--"), E_OK, NULL },
 };

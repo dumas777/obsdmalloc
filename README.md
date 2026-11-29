@@ -46,7 +46,9 @@ make OBM_SYSTEM_ARC4RANDOM=1   # the C library's: FreeBSD, NetBSD, Cygwin, glibc
 make OBM_SYSTEM_ARC4RANDOM=0   # the embedded one (musl has no arc4random)
 ```
 
-A C library's arc4random must never call malloc (the allocator calls it with a lock held) and must be safe across fork on its own. `make test` checks both of these for glibc's, by running the whole suite with it where the C library has one. glibc 2.37 to 2.40 makes one system call per arc4random call, unless the kernel offers vDSO `getrandom`, which glibc 2.41 uses with Linux 6.11 and later. On glibc 2.41 in a VM, the two generators were equally fast single-threaded, and glibc's was about 15% faster with 4 threads.
+Either way, that process-wide generator is only used for seeding. Each pool runs its own ChaCha20 generator (arc4random's construction), so threads allocating in different pools never wait on a shared lock for random bytes. A pool reseeds from the process-wide generator after 1 to 2 MiB.
+
+A C library's arc4random must never call malloc (the allocator calls it with a lock held) and must be safe across fork on its own. `make test` checks both of these for glibc's, by running the whole suite with it where the C library has one.
 
 **Page size.** The allocator is compiled for one page size, and that page size must equal the running kernel's. The Makefile uses the build machine's. aarch64 kernels use 4 KiB, 16 KiB (for example Apple hardware and the Raspberry Pi 5) or 64 KiB pages. When cross-compiling, set it yourself: `make OBM_PAGE_SHIFT=14`. A library built for the wrong page size refuses to run and says why.
 
@@ -88,11 +90,11 @@ They are read in this order, later ones adding to earlier ones:
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 103 tests), four or five times:
+- the main suite (`tests/obmtest.c`, 106 tests), four or five times:
   - preloaded;
   - linked in statically;
   - with every uninitialised local filled with a garbage pattern;
-  - as if the kernel could not refuse to replace a mapping (the NetBSD and Cygwin code path);
+  - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the Cygwin code paths);
   - with the C library's arc4random, where it has one;
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
 - the options file, a program-defined `malloc_options`, the page-size check and the export list;
