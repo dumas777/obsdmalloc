@@ -1,0 +1,268 @@
+# obsdmalloc: OpenBSD's malloc(3) as a replacement for the system malloc.
+# Works with BSD make and GNU make 4.0 or later.
+#
+#   make              libobsdmalloc.so and libobsdmalloc.a
+#   make test         build and run the tests (LD_PRELOAD and static)
+#   make gnu-test     clean, then the tests with GNU only: gcc, g++,
+#                     ld.bfd, ar, nm
+#   make llvm-test    clean, then the tests with LLVM only: clang,
+#                     clang++, ld.lld, llvm-ar, llvm-nm
+#   (both toolchains are supported equally; CC, CXX, AR, NM, LDFLAGS
+#    can be overridden)
+#   make fuzz         op-sequence fuzzer under ASan+UBSan, FUZZ_SECS per
+#                     option set (glibc; musl has no ASan)
+#   make tsan         the threaded fuzzer under ThreadSanitizer
+#   make fuzz-libfuzzer CC=clang     coverage-guided (clang only: gcc has
+#                     no libFuzzer)
+#   make install      PREFIX=/usr/local, DESTDIR supported
+#   make clean
+#
+# The allocator is compiled for one page size, which must equal the page
+# size of the kernel it runs on (aarch64 kernels use 4K, 16K or 64K
+# pages).  It is detected on the build machine; when cross-compiling, set
+# it yourself:  make OBM_PAGE_SHIFT=14        # 16 KiB pages
+
+CC ?=		cc
+CXX ?=		c++
+AR ?=		ar
+NM ?=		nm
+CFLAGS ?=	-O2 -g
+CXXFLAGS ?=	-O2 -g
+PREFIX ?=	/usr/local
+SOVERSION =	0
+
+PAGE_SHIFT_CMD = (getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE \
+		2>/dev/null || echo 4096) | awk '{ s = 0; p = $$1; \
+		while (p > 1) { p /= 2; s++ } print s }'
+OBM_PAGE_SHIFT != $(PAGE_SHIFT_CMD)
+OBM_WRONG_SHIFT != $(PAGE_SHIFT_CMD) | awk '{ print $$1 == 12 ? 13 : 12 }'
+
+# The allocator type-puns pointers, hence no strict aliasing.
+OBM_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
+		-fno-builtin -Wall -DOBM_PAGE_SHIFT=$(OBM_PAGE_SHIFT)
+HARDEN_LDFLAGS = -Wl,-z,relro -Wl,-z,now
+LIBS =		-lpthread
+
+SRCS =		obsdmalloc.c obm_random.c obm_port.h obsdmalloc.h
+OBJS =		obsdmalloc.o obm_random.o
+
+all: libobsdmalloc.so libobsdmalloc.a
+
+obsdmalloc.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -c obsdmalloc.c -o $@
+
+obm_random.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -c obm_random.c -o $@
+
+libobsdmalloc.a: $(OBJS)
+	rm -f $@
+	$(AR) rcs $@ $(OBJS)
+
+libobsdmalloc.so.$(SOVERSION): $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) -shared \
+	    -Wl,-soname,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
+
+libobsdmalloc.so: libobsdmalloc.so.$(SOVERSION)
+	ln -sf libobsdmalloc.so.$(SOVERSION) $@
+
+# --- tests ---------------------------------------------------------------
+#
+# The test programs are not linked with the library (except *_static):
+# they run with LD_PRELOAD, the way the library is meant to be used.
+# -fno-builtin stops the compiler from optimising malloc/free pairs away.
+
+TEST_CFLAGS =	-std=gnu11 -fno-builtin -Wall -D_GNU_SOURCE
+TEST_LIBS =	-lpthread
+TEST_CONF =	tests/obmtest.conf
+
+# Variants of the library: another options file, the wrong page size, and
+# every uninitialised local filled with a garbage pattern.
+tests/libobm_conf.so: $(SRCS) obm_random.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -c obsdmalloc.c \
+	    -o tests/obsdmalloc_conf.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_conf.o \
+	    obm_random.o $(LIBS)
+
+tests/libobm_wrongpage.so: $(SRCS) obm_random.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	    -UOBM_PAGE_SHIFT -DOBM_PAGE_SHIFT=$(OBM_WRONG_SHIFT) \
+	    -c obsdmalloc.c -o tests/obsdmalloc_wrongpage.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
+	    tests/obsdmalloc_wrongpage.o obm_random.o $(LIBS)
+
+# as if the kernel could not refuse to replace a mapping (NetBSD, Cygwin)
+tests/libobm_hintonly.so: $(SRCS) obm_random.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_NO_NOREPLACE \
+	    -c obsdmalloc.c -o tests/obsdmalloc_hintonly.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
+	    tests/obsdmalloc_hintonly.o obm_random.o $(LIBS)
+
+tests/libobm_pattern.so: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	    -ftrivial-auto-var-init=pattern -c obsdmalloc.c \
+	    -o tests/obsdmalloc_pattern.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	    -ftrivial-auto-var-init=pattern -c obm_random.c \
+	    -o tests/obm_random_pattern.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_pattern.o \
+	    tests/obm_random_pattern.o $(LIBS)
+
+tests/obmtest: tests/obmtest.c obsdmalloc.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
+	    $(TEST_LIBS)
+
+# the same suite with the library linked in: static replacement
+tests/obmtest_static: tests/obmtest.c obsdmalloc.h libobsdmalloc.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
+	    libobsdmalloc.a $(TEST_LIBS)
+
+# -rdynamic: export malloc_options although no linked library refers to it
+tests/opts_global: tests/opts_global.c obsdmalloc.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -rdynamic -o $@ \
+	    tests/opts_global.c
+
+tests/conf_test: tests/conf_test.c obsdmalloc.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) \
+	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -o $@ tests/conf_test.c
+
+tests/pagesize_test: tests/pagesize_test.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/pagesize_test.c
+
+tests/cxx_test: tests/cxx_test.cc
+	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
+	    tests/cxx_test.cc $(TEST_LIBS)
+
+tests/fuzz_ops: tests/fuzz_ops.c obsdmalloc.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/fuzz_ops.c \
+	    $(TEST_LIBS)
+
+# the internal arc4random, linked directly; the _fallback copy forces the
+# fork detection used where the kernel cannot wipe state in fork children
+tests/random_test: tests/random_test.c obm_random.o
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/random_test.c \
+	    obm_random.o $(TEST_LIBS)
+
+tests/random_test_fallback: tests/random_test.c $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_RANDOM_FALLBACK \
+	    -c obm_random.c -o tests/obm_random_fallback.o
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/random_test.c \
+	    tests/obm_random_fallback.o $(TEST_LIBS)
+
+# manual (needs root): see tests/suid.c
+tests/suid: tests/suid.c libobsdmalloc.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -o $@ tests/suid.c libobsdmalloc.a \
+	    $(TEST_LIBS)
+
+TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
+		tests/conf_test tests/pagesize_test tests/cxx_test \
+		tests/fuzz_ops tests/random_test tests/random_test_fallback
+TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
+		tests/libobm_pattern.so tests/libobm_hintonly.so
+
+test: all $(TESTS) $(TEST_SOS)
+	@rc=0; lib=$$(pwd)/libobsdmalloc.so; \
+	LD_PRELOAD=$$lib ./tests/obmtest || rc=1; \
+	echo "--- linked in (static replacement)"; \
+	./tests/obmtest_static | grep -v ' ok$$' || true; \
+	./tests/obmtest_static >/dev/null || rc=1; \
+	echo "--- again, uninitialised locals filled with a pattern"; \
+	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
+	    grep -v ' ok$$' || true; \
+	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest \
+	    >/dev/null || rc=1; \
+	echo "--- again, as if mmap could not refuse to replace a mapping"; \
+	LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest | \
+	    grep -v ' ok$$' || true; \
+	LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest \
+	    >/dev/null || rc=1; \
+	echo "---"; \
+	./tests/random_test || rc=1; \
+	OBM_TEST_LABEL="fallback: " ./tests/random_test_fallback || rc=1; \
+	LD_PRELOAD=$$lib ./tests/opts_global || rc=1; \
+	LD_PRELOAD=$$(pwd)/tests/libobm_conf.so ./tests/conf_test || rc=1; \
+	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
+	    ./tests/pagesize_test || rc=1; \
+	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
+	LD_PRELOAD=$$lib ./tests/cxx_test || rc=1; \
+	if LD_PRELOAD=$$lib ./tests/fuzz_ops -j 4 -t 3 \
+	    -o tests/fuzz-crash-preload.bin >/dev/null 2>&1; \
+	then printf '%-24s ok\n' fuzz_ops_preload; \
+	else printf '%-24s FAIL\n' fuzz_ops_preload; rc=1; fi; \
+	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
+	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
+	exit $$rc
+
+gnu-test:
+	$(MAKE) clean
+	$(MAKE) test CC=gcc CXX=g++ AR=ar NM=nm \
+	    LDFLAGS="$(LDFLAGS) -fuse-ld=bfd"
+
+llvm-test:
+	$(MAKE) clean
+	$(MAKE) test CC=clang CXX=clang++ AR=llvm-ar NM=llvm-nm \
+	    LDFLAGS="$(LDFLAGS) -fuse-ld=lld"
+
+# --- fuzzing -------------------------------------------------------------
+#
+# Sanitizers bring their own malloc, so these builds compile the library
+# with -DOBM_PREFIX: it then exports obm_malloc() and so on, and the
+# fuzzer calls those (tests/obm_prefix.h).  A failing input is saved as
+# tests/fuzz-crash-<options>-j<threads>.bin; replay it with
+#   OBSDMALLOC_OPTIONS=<options> ./tests/fuzz_ops_san <file>
+# Inputs that ever found a bug go into tests/regressions/.
+
+SAN =		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		-fno-omit-frame-pointer
+FUZZ_SECS =	30
+FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
+PREFIX_SRCS =	obsdmalloc.c obm_random.c
+
+tests/fuzz_ops_san: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_PREFIX -o $@ \
+	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+
+fuzz: tests/fuzz_ops_san
+	@rc=0; for o in $(FUZZ_OPTS); do \
+	    [ "$$o" = none ] && v= || v=$$o; \
+	    for j in 1 4; do \
+	        OBSDMALLOC_OPTIONS="$$v" ./tests/fuzz_ops_san -j $$j \
+	            -t $(FUZZ_SECS) -o "tests/fuzz-crash-$$o-j$$j.bin" \
+	            || { echo "FAILED: options '$$v', $$j thread(s)"; rc=1; }; \
+	    done; \
+	done; exit $$rc
+
+tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
+	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_PREFIX \
+	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+
+tsan: tests/fuzz_ops_tsan
+	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
+
+tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
+	    $(OBM_CFLAGS) -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
+	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+
+fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
+	mkdir -p tests/corpus
+	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
+
+# --- install -------------------------------------------------------------
+
+install: all
+	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
+	cp obsdmalloc.h $(DESTDIR)$(PREFIX)/include/
+	cp libobsdmalloc.a libobsdmalloc.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/
+	ln -sf libobsdmalloc.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so
+
+clean:
+	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
+	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) \
+	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
+	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/*
+	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
+
+.PHONY: all test gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean

@@ -1,0 +1,108 @@
+# obsdmalloc
+
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator on Linux (glibc and musl), FreeBSD, NetBSD and Cygwin. Load it into any program with `LD_PRELOAD`, or link it in.
+
+Security comes first and speed second, in that order, as in OpenBSD. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set. Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
+
+## Files
+
+The whole library is four files:
+
+| File | What it is |
+|------|------------|
+| `obsdmalloc.c` | The allocator: OpenBSD `lib/libc/stdlib/malloc.c` rev 1.303, adapted in place, plus the porting layer, and the standard functions OpenBSD keeps elsewhere or lacks |
+| `obm_random.c` | OpenBSD's `arc4random` (ChaCha20), `arc4random_uniform` and `chacha_private.h`, merged; internal and hidden, so it works the same everywhere and never calls malloc |
+| `obm_port.h` | The portability layer: platform flags, page size, list macros, mmap flags |
+| `obsdmalloc.h` | Declarations of the OpenBSD extensions, for programs that want them |
+
+The OpenBSD copyright notices and the ISC licence are kept in each file. The changes to OpenBSD's code are listed at the top of each file, and each fix is marked in the code (`OTTO FIX (#n)`, `OBM FIX (#n)`). [SECURITY.md](SECURITY.md) describes them.
+
+## Build
+
+```sh
+make                 # libobsdmalloc.so (and .so.0), libobsdmalloc.a
+make test            # the test suite
+make install PREFIX=/usr/local      # library and header; DESTDIR works
+```
+
+GCC and Clang are supported equally, and so are the GNU and LLVM binutils. `CC`, `CXX`, `AR`, `NM` and `LDFLAGS` can be overridden. Two targets build and test with one toolchain only:
+
+```sh
+make gnu-test        # gcc, g++, ld.bfd, ar, nm
+make llvm-test       # clang, clang++, ld.lld, llvm-ar, llvm-nm
+```
+
+You need:
+- a C11 compiler with GNU attributes (GCC or Clang);
+- `make` (BSD make, or GNU make 4.0 or later);
+- POSIX threads, `mmap` and `getentropy()` (glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Cygwin 3+).
+
+musl works out of the box: the library brings its own `arc4random` and list macros.
+
+**Page size.** The allocator is compiled for one page size, and that page size must equal the running kernel's. The Makefile uses the build machine's. aarch64 kernels use 4 KiB, 16 KiB (for example Apple hardware and the Raspberry Pi 5) or 64 KiB pages. When cross-compiling, set it yourself: `make OBM_PAGE_SHIFT=14`. A library built for the wrong page size refuses to run and says why.
+
+## Use
+
+```sh
+LD_PRELOAD=/usr/local/lib/libobsdmalloc.so program args...
+```
+
+Or link it in: `cc prog.c -lobsdmalloc` (shared), or `cc prog.c /usr/local/lib/libobsdmalloc.a` (static). C++ `new` and `delete` go through `malloc` and are covered too.
+
+The library exports `malloc`, `calloc`, `realloc`, `free`, `reallocarray`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`, `malloc_usable_size`, and C23's `free_sized` and `free_aligned_sized`. It also exports OpenBSD's `freezero`, `recallocarray`, `malloc_conceal` and `calloc_conceal`, which [obsdmalloc.h](obsdmalloc.h) declares.
+
+Behaviour differs from glibc's allocator in a few places, as on OpenBSD:
+- `malloc(0)` returns a unique pointer to zero bytes, and touching it faults.
+- `realloc(p, 0)` frees `p` and returns such a pointer.
+- `malloc_usable_size()` returns the requested size when canaries (`C`) are on.
+- A pointer that is not a live allocation makes `free`, `realloc` and `malloc_usable_size` abort, and so does a double free.
+- Calling malloc from a signal handler that interrupted malloc aborts ("recursive call") instead of corrupting the heap or deadlocking.
+- `mallopt`, `malloc_trim` and `mallinfo` are not provided. In glibc programs, those calls go to glibc's unused allocator and have no effect.
+
+## Options
+
+The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3)), for example:
+- `S`: all security checks (`CFGJ`, no cache);
+- `C`: canaries after each chunk;
+- `F`: thorough free checks, and freed pages unmapped;
+- `G`: guard pages;
+- `J`/`j`: more or less junk filling;
+- `X`: abort when out of memory;
+- `<` and `>`: a smaller or larger page cache;
+- `+` and `-`: more or fewer pools.
+
+They are read in this order, later ones adding to earlier ones:
+1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
+2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs;
+3. `const char *const malloc_options = "...";` defined in the program. A program that is not linked with `-lobsdmalloc` must be linked with `-rdynamic` for this to work, because otherwise it does not export the variable.
+
+## Tests
+
+`make test` runs these, all with the library preloaded unless noted:
+- the main suite (`tests/obmtest.c`, 103 tests), four times:
+  - preloaded;
+  - linked in statically;
+  - with every uninitialised local filled with a garbage pattern;
+  - as if the kernel could not refuse to replace a mapping (the NetBSD and Cygwin code path);
+- the internal `arc4random` tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run twice, the second time with the fallback fork detection forced;
+- the options file, a program-defined `malloc_options`, the page-size check and the export list;
+- a C++ program;
+- a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
+- ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
+
+Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
+
+```sh
+make fuzz            # the fuzzer under ASan+UBSan, every option set (glibc)
+make tsan            # the threaded fuzzer under ThreadSanitizer
+make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFuzzer)
+```
+
+## Status
+
+- Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
+- Not yet run on FreeBSD, NetBSD, Cygwin or aarch64. Their code paths are written, but untested.
+
+## Acknowledgements
+
+The allocator is Otto Moerbeek's, with the other authors named in `obsdmalloc.c`: Matthew Dempsky, Damien Miller, and Poul-Henning Kamp, whose phkmalloc it grew out of. The random number generator is by David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt, around D. J. Bernstein's ChaCha. The fixes marked `OTTO FIX` were made in [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc), the earlier side-by-side port of the same malloc.c.

@@ -1,9 +1,9 @@
-/*	$OpenBSD: malloc.c,v 1.303 2026/11/13 07:13:50 otto Exp $	*/
 /*
  * Copyright (c) 2008, 2010, 2011, 2016, 2023 Otto Moerbeek <otto@drijf.net>
  * Copyright (c) 2012 Matthew Dempsky <matthew@openbsd.org>
  * Copyright (c) 2008 Damien Miller <djm@openbsd.org>
  * Copyright (c) 2000 Poul-Henning Kamp <phk@FreeBSD.org>
+ * Copyright (c) 2026 The obsdmalloc authors
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -23,32 +23,327 @@
  * can buy me a beer in return. Poul-Henning Kamp
  */
 
-#ifndef MALLOC_SMALL
-#define MALLOC_STATS
+/*
+ * obsdmalloc: OpenBSD's malloc(3), as a replacement for the system
+ * allocator on other systems.  Load it with LD_PRELOAD, or link the
+ * library into a program.
+ *
+ * This file is OpenBSD's lib/libc/stdlib/malloc.c, rev 1.303
+ * (2026-11-13), with:
+ *   - the MALLOC_STATS code removed (it needs OpenBSD's utrace, ktrace
+ *     and red-black trees);
+ *   - the OpenBSD-only interfaces replaced by the porting layer in this
+ *     file and obm_port.h: locks, thread ids, diagnostics that never
+ *     allocate, the options file, mmap flags;
+ *   - bug fixes, each marked in the code.  "OTTO FIX (#n)" fixes were
+ *     found while porting the same malloc.c as ottomalloc, "OBM FIX (#n)"
+ *     ones here; SECURITY.md lists them all;
+ *   - the standard functions OpenBSD has elsewhere or not at all, after
+ *     the allocator: reallocarray, memalign, valloc, pvalloc,
+ *     malloc_usable_size, free_sized and free_aligned_sized.
+ * The allocator's own logic is otherwise unchanged.
+ */
+
+#include "obm_port.h"
+
+/* ------------------------------------------------------------------ */
+/* Porting layer, part 1: what the allocator calls                    */
+/* ------------------------------------------------------------------ */
+
+/* Set once the pools exist; see obm_init() at the end of the file. */
+static atomic_int obm_ready;
+
+static inline int
+obm_is_ready(void)
+{
+	return atomic_load_explicit(&obm_ready, memory_order_acquire);
+}
+
+static void	obm_init(void);
+
+/*
+ * OpenBSD spreads threads over the pools by kernel thread id.  Any small
+ * per-thread number does that job: hand out sequential ones.
+ */
+static inline unsigned int
+obm_thread_id(void)
+{
+	static atomic_uint next_tid;
+	static OBM_TLS unsigned int tid;
+
+	if (tid == 0)
+		tid = atomic_fetch_add_explicit(&next_tid, 1,
+		    memory_order_relaxed) + 1;
+	return tid;
+}
+
+/* The program's name, for diagnostics. */
+static const char *
+obm_progname(void)
+{
+#if defined(__linux__) || defined(__CYGWIN__)
+	return program_invocation_short_name;
+#else
+	return getprogname();
+#endif
+}
+
+/* issetugid(2); Linux has no such call, the kernel says it in auxv. */
+static int
+obm_issetugid(void)
+{
+#if defined(__linux__)
+	return getauxval(AT_SECURE) != 0;
+#else
+	return issetugid();
+#endif
+}
+
+/*
+ * Diagnostics.  printf-style formatting into a stack buffer, then
+ * write(2): no stdio and no allocation, because errors are reported with
+ * a pool lock held (and stdio might call malloc).  Supports what the
+ * allocator's messages use: %s %c %d %u %x %p %%, with h, l, ll, z, t.
+ * Long messages are truncated.
+ */
+static void
+obm_put(char *buf, size_t *len, size_t cap, char c)
+{
+	if (*len < cap)
+		buf[(*len)++] = c;
+}
+
+static void
+obm_putnum(char *buf, size_t *len, size_t cap, uintmax_t v, int base,
+    int neg)
+{
+	char tmp[24];
+	int n = 0;
+
+	do {
+		tmp[n++] = "0123456789abcdef"[v % (unsigned)base];
+		v /= (unsigned)base;
+	} while (v != 0);
+	if (neg)
+		obm_put(buf, len, cap, '-');
+	while (n > 0)
+		obm_put(buf, len, cap, tmp[--n]);
+}
+
+static void
+obm_verrf(const char *fmt, va_list ap)
+{
+	char buf[512];
+	size_t len = 0, off;
+	const char *s;
+
+	for (; *fmt != '\0'; fmt++) {
+		int lng = 0, sz = 0, sh = 0;
+		uintmax_t u;
+		intmax_t v;
+
+		if (*fmt != '%') {
+			obm_put(buf, &len, sizeof(buf), *fmt);
+			continue;
+		}
+		for (;;) {
+			fmt++;
+			if (*fmt == 'l')
+				lng++;
+			else if (*fmt == 'z' || *fmt == 't')
+				sz = 1;
+			else if (*fmt == 'h')
+				sh = 1;
+			else
+				break;
+		}
+		switch (*fmt) {
+		case 's':
+			s = va_arg(ap, const char *);
+			if (s == NULL)
+				s = "(null)";
+			while (*s != '\0')
+				obm_put(buf, &len, sizeof(buf), *s++);
+			break;
+		case 'c':
+			obm_put(buf, &len, sizeof(buf), (char)va_arg(ap, int));
+			break;
+		case 'd':
+			if (sz)
+				v = va_arg(ap, ptrdiff_t);
+			else if (lng > 1)
+				v = va_arg(ap, long long);
+			else if (lng)
+				v = va_arg(ap, long);
+			else
+				v = va_arg(ap, int);
+			obm_putnum(buf, &len, sizeof(buf),
+			    v < 0 ? -(uintmax_t)v : (uintmax_t)v, 10, v < 0);
+			break;
+		case 'u':
+		case 'x':
+			if (sz)
+				u = va_arg(ap, size_t);
+			else if (lng > 1)
+				u = va_arg(ap, unsigned long long);
+			else if (lng)
+				u = va_arg(ap, unsigned long);
+			else
+				u = va_arg(ap, unsigned int);
+			if (sh)
+				u = (unsigned short)u;
+			obm_putnum(buf, &len, sizeof(buf), u,
+			    *fmt == 'x' ? 16 : 10, 0);
+			break;
+		case 'p':
+			obm_put(buf, &len, sizeof(buf), '0');
+			obm_put(buf, &len, sizeof(buf), 'x');
+			obm_putnum(buf, &len, sizeof(buf),
+			    (uintptr_t)va_arg(ap, void *), 16, 0);
+			break;
+		case '%':
+			obm_put(buf, &len, sizeof(buf), '%');
+			break;
+		default:	/* not used by the allocator */
+			obm_put(buf, &len, sizeof(buf), '?');
+			if (*fmt == '\0')
+				fmt--;
+			break;
+		}
+	}
+	for (off = 0; off < len; ) {
+		ssize_t n = write(STDERR_FILENO, buf + off, len - off);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		off += (size_t)n;
+	}
+}
+
+static void
+obm_errf(const char *fmt, ...)
+{
+	int saved_errno = errno;
+	va_list ap;
+
+	va_start(ap, fmt);
+	obm_verrf(fmt, ap);
+	va_end(ap);
+	errno = saved_errno;
+}
+
+/*
+ * System-wide options, OpenBSD's vm.malloc_conf sysctl: the first line of
+ * OBM_MALLOC_CONF, truncated to fit.  Returns 0 on success, -1 if there is
+ * no such file.  Every program reads this at startup, so a FIFO or device
+ * here must not hang them all (OTTO FIX #4): it is opened without blocking
+ * and read only if it is a regular file.
+ */
+#ifndef OBM_MALLOC_CONF
+#define OBM_MALLOC_CONF		"/etc/obsdmalloc.conf"
 #endif
 
-#include <sys/types.h>
-#include <sys/queue.h>
-#include <sys/mman.h>
-#include <sys/sysctl.h>
-#include <errno.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+static int
+obm_read_conf(char *buf, size_t *lenp)
+{
+	struct stat st;
+	ssize_t n;
+	int fd;
 
-#ifdef MALLOC_STATS
-#include <sys/tree.h>
-#include <sys/ktrace.h>
-#include <dlfcn.h>
+	if (*lenp == 0)
+		return -1;
+	fd = open(OBM_MALLOC_CONF, O_RDONLY | O_CLOEXEC | O_NONBLOCK |
+	    O_NOCTTY);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return -1;
+	}
+	do
+		n = read(fd, buf, *lenp - 1);
+	while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n < 0)
+		return -1;
+	buf[n] = '\0';
+	buf[strcspn(buf, "\r\n")] = '\0';
+	*lenp = strlen(buf) + 1;
+	return 0;
+}
+
+/*
+ * mmap(2), and on Linux OBM_MAP_CONCEAL: strip the private flag and keep
+ * the mapping out of core dumps with madvise (OTTO FIX #3).
+ */
+static void *
+obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	void *p;
+
+#if defined(OBM_CONCEAL_BY_MADVISE)
+	p = mmap(addr, len, prot, flags & ~OBM_MAP_CONCEAL, fd, off);
+	if (p != MAP_FAILED && (flags & OBM_MAP_CONCEAL) &&
+	    madvise(p, len, MADV_DONTDUMP) != 0) {
+		munmap(p, len);
+		return MAP_FAILED;
+	}
+#else
+	p = mmap(addr, len, prot, flags, fd, off);
+#endif
+	return p;
+}
+
+/*
+ * realloc() grows a large block in place with mmap(hint, flags), which
+ * must fail rather than replace whatever is already mapped at hint.
+ * The flags that say so:
+ *   FreeBSD, DragonFly: MAP_FIXED | MAP_EXCL.
+ *   Linux 4.17+:        MAP_FIXED | MAP_FIXED_NOREPLACE.  Older kernels
+ *                       ignore the second flag and would honour plain
+ *                       MAP_FIXED, so it is used only after a probe has
+ *                       seen this kernel refuse to replace a mapping.
+ *   Elsewhere:          none; 0 makes the address only a hint.
+ * -DOBM_NO_NOREPLACE forces the last case (for testing).
+ */
+#if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE	0x100000	/* Linux 4.17 */
 #endif
 
-#include "thread_private.h"
-#include <tib.h>
+static int
+obm_probe_noreplace(void)
+{
+#if defined(OBM_NO_NOREPLACE)
+	return 0;
+#elif defined(MAP_EXCL)
+	return MAP_FIXED | MAP_EXCL;
+#elif defined(__linux__)
+	size_t pg = (size_t)1 << OBM_PAGE_SHIFT;
+	int ok, saved_errno = errno;
+	char *p, *q;
 
-#define MALLOC_PAGESHIFT	_MAX_PAGE_SHIFT
+	p = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	p[pg] = 1;
+	q = mmap(p + pg, pg, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE, -1, 0);
+	ok = q == MAP_FAILED && errno == EEXIST && p[pg] == 1;
+	if (q != MAP_FAILED && q != p + pg)
+		munmap(q, pg);
+	munmap(p, 2 * pg);
+	errno = saved_errno;
+	return ok ? MAP_FIXED | MAP_FIXED_NOREPLACE : 0;
+#else
+	return 0;
+#endif
+}
+
+
+#define MALLOC_PAGESHIFT	OBM_PAGE_SHIFT
 
 #define MALLOC_MINSHIFT		4
 #define MALLOC_MAXSHIFT		(MALLOC_PAGESHIFT - 1)
@@ -60,11 +355,7 @@
 #define MALLOC_MAXCHUNK		(1 << MALLOC_MAXSHIFT)
 #define MALLOC_MAXCACHE		256
 #define MALLOC_DELAYED_CHUNK_MASK	15
-#ifdef MALLOC_STATS
-#define MALLOC_INITIAL_REGIONS	512
-#else
 #define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / sizeof(struct region_info))
-#endif
 #define MALLOC_DEFAULT_CACHE	64
 #define MALLOC_CHUNK_LISTS	4
 #define CHUNK_CHECK_LENGTH	32
@@ -98,24 +389,21 @@
 #define SOME_FREEJUNK		0xdf	/* dead, free */
 #define SOME_FREEJUNK_ULL	0xdfdfdfdfdfdfdfdfULL
 
-#define MMAP(sz,f)	mmap(NULL, (sz), PROT_READ | PROT_WRITE, \
+#define MMAP(sz,f)	obm_mmap(NULL, (sz), PROT_READ | PROT_WRITE, \
     MAP_ANON | MAP_PRIVATE | (f), -1, 0)
 
-#define MMAPNONE(sz,f)	mmap(NULL, (sz), PROT_NONE, \
+#define MMAPNONE(sz,f)	obm_mmap(NULL, (sz), PROT_NONE, \
     MAP_ANON | MAP_PRIVATE | (f), -1, 0)
 
-#define MMAPA(a,sz,f)	mmap((a), (sz), PROT_READ | PROT_WRITE, \
+#define MMAPA(a,sz,f)	obm_mmap((a), (sz), PROT_READ | PROT_WRITE, \
     MAP_ANON | MAP_PRIVATE | (f), -1, 0)
 
 struct region_info {
 	void *p;		/* page; low bits used to mark chunks */
 	uintptr_t size;		/* size for pages, or chunk_info pointer */
-#ifdef MALLOC_STATS
-	void **f;		/* where allocated from */
-#endif
 };
 
-LIST_HEAD(chunk_head, chunk_info);
+OBM_LIST_HEAD(chunk_head, chunk_info);
 
 /*
  * Two caches, one for "small" regions, one for "big".
@@ -129,8 +417,8 @@ LIST_HEAD(chunk_head, chunk_info);
 
 struct smallcache {
 	void **pages;
-	ushort length;
-	ushort max;
+	u_short length;
+	u_short max;
 };
 
 struct bigcache {
@@ -138,18 +426,9 @@ struct bigcache {
 	size_t psize;
 };
 
-#ifdef MALLOC_STATS
-#define NUM_FRAMES		4
-struct btnode {
-	RBT_ENTRY(btnode) entry;
-	void *caller[NUM_FRAMES];
-};
-RBT_HEAD(btshead, btnode);
-RBT_PROTOTYPE(btshead, btnode, entry, btcmp);
-#endif /* MALLOC_STATS */
 
 struct dir_info {
-	u_int32_t canary1;
+	uint32_t canary1;
 	int active;			/* status of malloc */
 	struct region_info *r;		/* region slots */
 	size_t regions_total;		/* number of region slots */
@@ -174,36 +453,7 @@ struct dir_info {
 	struct bigcache *bigcache;
 	void *chunk_pages;
 	size_t chunk_pages_used;
-#ifdef MALLOC_STATS
-	void *caller;
-	size_t inserts;
-	size_t insert_collisions;
-	size_t deletes;
-	size_t delete_moves;
-	size_t cheap_realloc_tries;
-	size_t cheap_reallocs;
-	size_t malloc_used;		/* bytes allocated */
-	size_t malloc_guarded;		/* bytes used for guards */
-	struct btshead btraces;		/* backtraces seen */
-	struct btnode *btnodes;		/* store of backtrace nodes */
-	size_t btnodesused;
-#define STATS_ADD(x,y)	((x) += (y))
-#define STATS_SUB(x,y)	((x) -= (y))
-#define STATS_INC(x)	((x)++)
-#define STATS_ZERO(x)	((x) = 0)
-#define STATS_SETF(x,y)	((x)->f = (y))
-#define STATS_SETFN(x,k,y)	((x)->f[k] = (y))
-#define SET_CALLER(x,y)	if (DO_STATS) ((x)->caller = (y))
-#else
-#define STATS_ADD(x,y)	/* nothing */
-#define STATS_SUB(x,y)	/* nothing */
-#define STATS_INC(x)	/* nothing */
-#define STATS_ZERO(x)	/* nothing */
-#define STATS_SETF(x,y)	/* nothing */
-#define STATS_SETFN(x,k,y)	/* nothing */
-#define SET_CALLER(x,y)	/* nothing */
-#endif /* MALLOC_STATS */
-	u_int32_t canary2;
+	uint32_t canary2;
 };
 
 static void unmap(struct dir_info *d, void *p, size_t sz, size_t clear);
@@ -215,7 +465,7 @@ static void unmap(struct dir_info *d, void *p, size_t sz, size_t clear);
  */
 #define MALLOC_BITS		(NBBY * sizeof(u_short))
 struct chunk_info {
-	LIST_ENTRY(chunk_info) entries;
+	OBM_LIST_ENTRY(chunk_info) entries;
 	void *page;			/* pointer to the page */
 	/* number of shorts should add up to 8, check alloc_chunk_info() */
 	u_short canary;
@@ -232,7 +482,7 @@ struct chunk_info {
 
 struct malloc_readonly {
 					/* Main bookkeeping information */
-	struct dir_info *malloc_pool[_MALLOC_MUTEXES];
+	struct dir_info *malloc_pool[OBM_MAX_POOLS];
 	u_int	malloc_mutexes;		/* how much in actual use? */
 	int	malloc_freecheck;	/* Extensive double free check */
 	int	malloc_freeunmap;	/* mprotect free pages PROT_NONE? */
@@ -240,18 +490,12 @@ struct malloc_readonly {
 	int	malloc_realloc;		/* always realloc? */
 	int	malloc_xmalloc;		/* xmalloc behaviour? */
 	u_int	chunk_canaries;		/* use canaries after chunks? */
-	int	internal_funcs;		/* use better recallocarray/freezero? */
+	uint64_t canary_key;		/* secret for canary bytes, OBM FIX (#2) */
+	int	map_noreplace;		/* mmap flags: map here, never replace */
 	u_int	def_maxcache;		/* free pages we cache */
 	u_int	junk_loc;		/* variation in location of junk */
 	size_t	malloc_guard;		/* use guard pages after allocations? */
-#ifdef MALLOC_STATS
-	int	malloc_stats;		/* save callers, dump leak report */
-	int	malloc_verbose;		/* dump verbose statistics at end */
-#define	DO_STATS	mopts.malloc_stats
-#else
-#define	DO_STATS	0
-#endif
-	u_int32_t malloc_canary;	/* Matched against ones in pool */
+	uint32_t malloc_canary;	/* Matched against ones in pool */
 };
 
 
@@ -259,68 +503,66 @@ struct malloc_readonly {
 static union {
 	struct malloc_readonly mopts;
 	u_char _pad[MALLOC_PAGESIZE];
-} malloc_readonly __attribute__((aligned(MALLOC_PAGESIZE)))
-		__attribute__((section(".openbsd.mutable")));
+} malloc_readonly __attribute__((aligned(MALLOC_PAGESIZE)));
 #define mopts	malloc_readonly.mopts
 
-/* compile-time options */
-const char *const malloc_options __attribute__((weak));
+/* compile-time options: a program's own definition takes precedence */
+OBM_EXPORT const char *const OBM_NAME(malloc_options) __attribute__((weak));
 
-static __dead void wrterror(struct dir_info *d, char *msg, ...)
+static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
     __attribute__((__format__ (printf, 2, 3)));
 
-#ifdef MALLOC_STATS
-void malloc_dump(void);
-PROTO_NORMAL(malloc_dump);
-static void malloc_exit(void);
-static void print_chunk_details(struct dir_info *, void *, size_t, size_t);
-static void* store_caller(struct dir_info *, struct btnode *);
-
-/* below are the arches for which deeper caller info has been tested */
-#if defined(__aarch64__) || \
-	defined(__amd64__) || \
-	defined(__arm__) || \
-	defined(__i386__) || \
-	defined(__powerpc__)
-__attribute__((always_inline))
-static inline void*
-caller(struct dir_info *d)
-{
-	struct btnode p;
-	int level = DO_STATS;
-
-	if (level == 0)
-		return NULL;
-
-	memset(&p.caller, 0, sizeof(p.caller));
-	if (level >= 1)
-		p.caller[0] = __builtin_extract_return_addr(
-		    __builtin_return_address(0));
-	if (p.caller[0] != NULL && level >= 2)
-		p.caller[1] = __builtin_extract_return_addr(
-		    __builtin_return_address(1));
-	if (p.caller[1] != NULL && level >= 3)
-		p.caller[2] = __builtin_extract_return_addr(
-		    __builtin_return_address(2));
-	if (p.caller[2] != NULL && level >= 4)
-		p.caller[3] = __builtin_extract_return_addr(
-		    __builtin_return_address(3));
-	return store_caller(d, &p);
-}
-#else
-__attribute__((always_inline))
-static inline void* caller(struct dir_info *d)
-{
-	struct btnode p;
-
-	if (DO_STATS == 0)
-		return NULL;
-	memset(&p.caller, 0, sizeof(p.caller));
-	p.caller[0] = __builtin_extract_return_addr(__builtin_return_address(0));
-	return store_caller(d, &p);
-}
+/*
+ * Pool locks: OpenBSD's _MALLOC_LOCK(n), here plain pthread mutexes.
+ * Locking a mutex does not allocate in any supported C library.
+ *
+ * obm_held has bit n set while this thread holds (or waits for) pool
+ * lock n.  Taking a lock this thread already holds -- malloc re-entered
+ * from a signal handler, say -- aborts with "recursive call" instead of
+ * deadlocking (OTTO FIX #8).  Upstream's own check (d->active) only runs
+ * after the lock is taken.
+ *
+ * obm_forking is set on the thread that is calling fork(), between the
+ * fork handlers that take and release every lock.  That thread then owns
+ * all of them, so its locking becomes a no-op: fork handlers that run
+ * after ours (and may allocate) still can.
+ */
+#define OBM_MUTEX4	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, \
+			PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+static pthread_mutex_t obm_mutexes[OBM_MAX_POOLS] = {
+	OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4,
+	OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4,
+};
+#if OBM_MAX_POOLS != 32
+#error "obm_mutexes needs OBM_MAX_POOLS initialisers"
 #endif
-#endif /* MALLOC_STATS */
+
+static OBM_TLS uint32_t obm_held;
+static OBM_TLS int obm_forking;
+
+static inline void
+obm_lock(int n)
+{
+	uint32_t bit = (uint32_t)1 << n;
+
+	if (obm_forking)
+		return;
+	if (obm_held & bit)
+		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
+		    "recursive call");
+	obm_held |= bit;
+	pthread_mutex_lock(&obm_mutexes[n]);
+}
+
+static inline void
+obm_unlock(int n)
+{
+	if (obm_forking)
+		return;
+	pthread_mutex_unlock(&obm_mutexes[n]);
+	obm_held &= ~((uint32_t)1 << n);
+}
+
 
 /* low bits of r->p determine size: 0 means >= page size and r->size holding
  * real size, otherwise low bits is the bucket + 1
@@ -345,43 +587,53 @@ hash(void *p)
 	return sum;
 }
 
+/*
+ * NULL until obm_init() has run.  The library is always in multi-pool
+ * mode: OpenBSD switches when the first thread starts, which cannot be
+ * observed here.  Pool 0 is reserved for malloc_conceal().
+ */
 static inline struct dir_info *
 getpool(void)
 {
-	if (mopts.malloc_pool[1] == NULL || !mopts.malloc_pool[1]->malloc_mt)
-		return mopts.malloc_pool[1];
-	else	/* first one reserved for special pool */
-		return mopts.malloc_pool[1 + TIB_GET()->tib_tid %
-		    (mopts.malloc_mutexes - 1)];
+	if (!obm_is_ready())
+		return NULL;
+	return mopts.malloc_pool[1 + obm_thread_id() %
+	    (mopts.malloc_mutexes - 1)];
 }
 
-static __dead void
-wrterror(struct dir_info *d, char *msg, ...)
+static inline struct dir_info *
+getconcealpool(void)
 {
-	int		saved_errno = errno;
+	return obm_is_ready() ? mopts.malloc_pool[0] : NULL;
+}
+
+/*
+ * Report and abort.  This runs with a pool lock held, so it must not
+ * allocate: no stdio (dprintf may malloc a buffer), only obm_errf(),
+ * which formats on the stack and write(2)s.  An error while reporting
+ * an error (re-entry on the same thread) skips straight to abort().
+ */
+static OBM_NORETURN void
+wrterror(struct dir_info *d, const char *msg, ...)
+{
+	static OBM_TLS int	in_error;
 	va_list		ap;
 
-	dprintf(STDERR_FILENO, "%s(%d) in %s(): ", __progname,
-	    getpid(), (d != NULL && d->func) ? d->func : "unknown");
-	va_start(ap, msg);
-	vdprintf(STDERR_FILENO, msg, ap);
-	va_end(ap);
-	dprintf(STDERR_FILENO, "\n");
-
-#ifdef MALLOC_STATS
-	if (DO_STATS && mopts.malloc_verbose)
-		malloc_dump();
-#endif
-
-	errno = saved_errno;
-
+	if (in_error++ == 0) {
+		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
+		    (d != NULL && d->func) ? d->func : "unknown");
+		va_start(ap, msg);
+		obm_verrf(msg, ap);
+		va_end(ap);
+		obm_errf("\n");
+	}
 	abort();
 }
 
 static void
 rbytes_init(struct dir_info *d)
 {
-	arc4random_buf(d->rbytes, sizeof(d->rbytes));
+	obm_arc4random_buf(d->rbytes, sizeof(d->rbytes));
 	/* add 1 to account for using d->rbytes[0] */
 	d->rbytesused = 1 + d->rbytes[0] % (sizeof(d->rbytes) / 2);
 }
@@ -403,8 +655,8 @@ omalloc_parseopt(char opt)
 	switch (opt) {
 	case '+':
 		mopts.malloc_mutexes <<= 1;
-		if (mopts.malloc_mutexes > _MALLOC_MUTEXES)
-			mopts.malloc_mutexes = _MALLOC_MUTEXES;
+		if (mopts.malloc_mutexes > OBM_MAX_POOLS)
+			mopts.malloc_mutexes = OBM_MAX_POOLS;
 		break;
 	case '-':
 		mopts.malloc_mutexes >>= 1;
@@ -425,24 +677,6 @@ omalloc_parseopt(char opt)
 	case 'C':
 		mopts.chunk_canaries = 1;
 		break;
-#ifdef MALLOC_STATS
-	case 'd':
-		mopts.malloc_stats = 0;
-		break;
-	case 'D':
-	case '1':
-		mopts.malloc_stats = 1;
-		break;
-	case '2':
-		mopts.malloc_stats = 2;
-		break;
-	case '3':
-		mopts.malloc_stats = 3;
-		break;
-	case '4':
-		mopts.malloc_stats = 4;
-		break;
-#endif /* MALLOC_STATS */
 	case 'f':
 		mopts.malloc_freecheck = 0;
 		mopts.malloc_freeunmap = 0;
@@ -477,14 +711,6 @@ omalloc_parseopt(char opt)
 	case 'U':
 		mopts.malloc_freeunmap = 1;
 		break;
-#ifdef MALLOC_STATS
-	case 'v':
-		mopts.malloc_verbose = 0;
-		break;
-	case 'V':
-		mopts.malloc_verbose = 1;
-		break;
-#endif /* MALLOC_STATS */
 	case 'x':
 		mopts.malloc_xmalloc = 0;
 		break;
@@ -492,8 +718,8 @@ omalloc_parseopt(char opt)
 		mopts.malloc_xmalloc = 1;
 		break;
 	default:
-		dprintf(STDERR_FILENO, "malloc() warning: "
-                    "unknown char in MALLOC_OPTIONS\n");
+		obm_errf("%s: obsdmalloc warning: unknown option '%c'\n",
+		    obm_progname(), opt);
 		break;
 	}
 }
@@ -501,10 +727,9 @@ omalloc_parseopt(char opt)
 static void
 omalloc_init(void)
 {
-	const char *p;
-	char *q, b[16];
+	const char *p, *q;
+	char b[16];
 	int i, j;
-	const int mib[2] = { CTL_VM, VM_MALLOC_CONF };
 	size_t sb;
 
 	/*
@@ -517,20 +742,21 @@ omalloc_init(void)
 	for (i = 0; i < 3; i++) {
 		switch (i) {
 		case 0:
+			/* OpenBSD: the vm.malloc_conf sysctl */
 			sb = sizeof(b);
-			j = sysctl(mib, 2, b, &sb, NULL, 0);
+			j = obm_read_conf(b, &sb);
 			if (j != 0)
 				continue;
 			p = b;
 			break;
 		case 1:
-			if (issetugid() == 0)
-				p = getenv("MALLOC_OPTIONS");
+			if (!obm_issetugid())
+				p = getenv("OBSDMALLOC_OPTIONS");
 			else
 				continue;
 			break;
 		case 2:
-			p = malloc_options;
+			p = OBM_NAME(malloc_options);
 			break;
 		default:
 			p = NULL;
@@ -555,22 +781,18 @@ omalloc_init(void)
 		}
 	}
 
-#ifdef MALLOC_STATS
-	if (DO_STATS && (atexit(malloc_exit) == -1)) {
-		dprintf(STDERR_FILENO, "malloc() warning: atexit(3) failed."
-		    " Will not be able to dump stats on exit\n");
-	}
-#endif
 
-	while ((mopts.malloc_canary = arc4random()) == 0)
+	while ((mopts.malloc_canary = obm_arc4random()) == 0)
 		;
-	mopts.junk_loc = arc4random();
+	mopts.junk_loc = obm_arc4random();
+	mopts.map_noreplace = obm_probe_noreplace();
 	if (mopts.chunk_canaries)
 		do {
-			mopts.chunk_canaries = arc4random();
+			mopts.chunk_canaries = obm_arc4random();
 		} while ((u_char)mopts.chunk_canaries == 0 ||
 		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
+	mopts.canary_key = (uint64_t)obm_arc4random() << 32 | obm_arc4random();
 }
 
 static void
@@ -582,16 +804,13 @@ omalloc_poolinit(struct dir_info *d, int mmap_flag)
 	d->rbytesused = sizeof(d->rbytes);
 	d->regions_free = d->regions_total = 0;
 	for (i = 0; i <= BUCKETS; i++) {
-		LIST_INIT(&d->chunk_info_list[i]);
+		OBM_LIST_INIT(&d->chunk_info_list[i]);
 		for (j = 0; j < MALLOC_CHUNK_LISTS; j++)
-			LIST_INIT(&d->chunk_dir[i][j]);
+			OBM_LIST_INIT(&d->chunk_dir[i][j]);
 	}
 	d->mmap_flag = mmap_flag;
 	d->malloc_junk = mopts.def_malloc_junk;
-#ifdef MALLOC_STATS
-	RBT_INIT(btshead, &d->btraces);
-#endif
-	d->canary1 = mopts.malloc_canary ^ (u_int32_t)(uintptr_t)d;
+	d->canary1 = mopts.malloc_canary ^ (uint32_t)(uintptr_t)d;
 	d->canary2 = ~d->canary1;
 }
 
@@ -617,17 +836,12 @@ omalloc_grow(struct dir_info *d)
 	if (p == MAP_FAILED)
 		return 1;
 
-	STATS_ADD(d->malloc_used, newsize);
-	STATS_ZERO(d->inserts);
-	STATS_ZERO(d->insert_collisions);
 	for (i = 0; i < d->regions_total; i++) {
 		void *q = d->r[i].p;
 		if (q != NULL) {
 			size_t index = hash(q) & mask;
-			STATS_INC(d->inserts);
 			while (p[index].p != NULL) {
 				index = (index - 1) & mask;
-				STATS_INC(d->insert_collisions);
 			}
 			p[index] = d->r[i];
 		}
@@ -650,7 +864,7 @@ omalloc_grow(struct dir_info *d)
  * non-MAP_FIXED mappings with hint 0 start at BRKSIZ.
  */
 static int
-insert(struct dir_info *d, void *p, size_t sz, void *f)
+insert(struct dir_info *d, void *p, size_t sz)
 {
 	size_t index;
 	size_t mask;
@@ -663,15 +877,12 @@ insert(struct dir_info *d, void *p, size_t sz, void *f)
 	mask = d->regions_total - 1;
 	index = hash(p) & mask;
 	q = d->r[index].p;
-	STATS_INC(d->inserts);
 	while (q != NULL) {
 		index = (index - 1) & mask;
 		q = d->r[index].p;
-		STATS_INC(d->insert_collisions);
 	}
 	d->r[index].p = p;
 	d->r[index].size = sz;
-	STATS_SETF(&d->r[index], f);
 	d->regions_free--;
 	return 0;
 }
@@ -683,7 +894,7 @@ find(struct dir_info *d, void *p)
 	size_t mask = d->regions_total - 1;
 	void *q, *r;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
+	if (mopts.malloc_canary != (d->canary1 ^ (uint32_t)(uintptr_t)d) ||
 	    d->canary1 != ~d->canary2)
 		wrterror(d, "internal struct corrupt");
 	if (d->r == NULL)
@@ -710,7 +921,6 @@ delete(struct dir_info *d, struct region_info *ri)
 	if (d->regions_total & (d->regions_total - 1))
 		wrterror(d, "regions_total not 2^x");
 	d->regions_free++;
-	STATS_INC(d->deletes);
 
 	i = ri - d->r;
 	for (;;) {
@@ -726,7 +936,6 @@ delete(struct dir_info *d, struct region_info *ri)
 			    (j < i && i <= r))
 				continue;
 			d->r[j] = d->r[i];
-			STATS_INC(d->delete_moves);
 			break;
 		}
 
@@ -774,11 +983,6 @@ validate_junk(struct dir_info *pool, void *p, size_t argsz)
 	/* see junk_free */
 	for (i = mopts.junk_loc % step; i < sz; i += step) {
 		if (lp[i] != SOME_FREEJUNK_ULL) {
-#ifdef MALLOC_STATS
-			if (DO_STATS && argsz <= MALLOC_MAXCHUNK)
-				print_chunk_details(pool, lp, argsz, i);
-			else
-#endif
 				wrterror(pool,
 				    "write to free mem %p[%zu..%zu]@%zu",
 				    lp, i * sizeof(uint64_t),
@@ -839,11 +1043,10 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 				validate_junk(d, r, tmp);
 			if (munmap(r, tmp))
 				 wrterror(d, "munmap %p", r);
-			STATS_SUB(d->malloc_used, tmp);
 		}
 		
 		if (clear > 0)
-			explicit_bzero(p, clear);
+			obm_explicit_bzero(p, clear);
 		if (mopts.malloc_freeunmap) {
 			if (mprotect(p, sz, PROT_NONE))
 				/* OTTO FIX (#7): was r, possibly unset */
@@ -858,7 +1061,6 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 	if (psz > MAX_SMALLCACHEABLE_SIZE || d->smallcache[psz - 1].max == 0) {
 		if (munmap(p, sz))
 			wrterror(d, "munmap %p", p);
-		STATS_SUB(d->malloc_used, sz);
 		return;
 	}
 	cache = &d->smallcache[psz - 1];
@@ -873,14 +1075,13 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			validate_junk(d, r, sz);
 		if (munmap(r, sz))
 			wrterror(d, "munmap %p", r);
-		STATS_SUB(d->malloc_used, sz);
 		cache->length--;
 	} else
 		i = cache->length;
 
 	/* fill slot */
 	if (clear > 0)
-		explicit_bzero(p, clear);
+		obm_explicit_bzero(p, clear);
 	if (mopts.malloc_freeunmap)
 		mprotect(p, sz, PROT_NONE);
 	else
@@ -897,7 +1098,7 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 	void *p;
 	struct smallcache *cache;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
+	if (mopts.malloc_canary != (d->canary1 ^ (uint32_t)(uintptr_t)d) ||
 	    d->canary1 != ~d->canary2)
 		wrterror(d, "internal struct corrupt");
 	if (sz != PAGEROUND(sz) || psz == 0)
@@ -908,7 +1109,7 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 	    psz <= MAX_BIGCACHEABLE_SIZE) {
 		size_t base = getrbyte(d);
 		size_t cached = d->bigcache_used;
-		ushort j;
+		u_short j;
 
 		for (j = 0; j < d->bigcache_size && cached >= psz; j++) {
 			i = (j + base) & (d->bigcache_size - 1);
@@ -959,7 +1160,6 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 		if (psz <= 1) {
 			p = MMAP(cache->max * sz, d->mmap_flag);
 			if (p != MAP_FAILED) {
-				STATS_ADD(d->malloc_used, cache->max * sz);
 				cache->length = cache->max - 1;
 				for (i = 0; i < cache->max - 1; i++) {
 					void *q = (char*)p + i * sz;
@@ -978,8 +1178,6 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 
 	}
 	p = MMAP(sz, d->mmap_flag);
-	if (p != MAP_FAILED)
-		STATS_ADD(d->malloc_used, sz);
 	/* zero fill not needed */
 	return p;
 }
@@ -1005,7 +1203,7 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 {
 	struct chunk_info *p;
 
-	if (LIST_EMPTY(&d->chunk_info_list[bucket])) {
+	if (OBM_LIST_EMPTY(&d->chunk_info_list[bucket])) {
 		const size_t chunk_pages = 64;
 		size_t size, count, i;
 		char *q;
@@ -1021,7 +1219,7 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 		size = sizeof(struct chunk_info) + size * sizeof(u_short);
 		if (mopts.chunk_canaries && bucket > 0)
 			size += count * sizeof(u_short);
-		size = _ALIGN(size);
+		size = OBM_ALIGN(size);
 		count = MALLOC_PAGESIZE / size;
 
 		/* Don't use cache here, we don't want user uaf touch this */
@@ -1032,8 +1230,6 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 				return NULL;
 			d->chunk_pages = q;
 			d->chunk_pages_used = 0;
-			STATS_ADD(d->malloc_used, MALLOC_PAGESIZE *
-			    chunk_pages);
 		}
 		q = (char *)d->chunk_pages + d->chunk_pages_used *
 		    MALLOC_PAGESIZE;
@@ -1041,12 +1237,12 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 
 		for (i = 0; i < count; i++, q += size) {
 			p = (struct chunk_info *)q;
-			LIST_INSERT_HEAD(&d->chunk_info_list[bucket], p,
+			OBM_LIST_INSERT_HEAD(&d->chunk_info_list[bucket], p,
 			    entries);
 		}
 	}
-	p = LIST_FIRST(&d->chunk_info_list[bucket]);
-	LIST_REMOVE(p, entries);
+	p = OBM_LIST_FIRST(&d->chunk_info_list[bucket]);
+	OBM_LIST_REMOVE(p, entries);
 	if (p->total == 0)
 		init_chunk_info(d, p, bucket);
 	return p;
@@ -1060,19 +1256,11 @@ omalloc_make_chunks(struct dir_info *d, u_int bucket, u_int listnum)
 {
 	struct chunk_info *bp;
 	void *pp;
-	void *ff = NULL;
 
 	/* Allocate a new bucket */
 	pp = map(d, MALLOC_PAGESIZE, 0);
 	if (pp == MAP_FAILED)
 		return NULL;
-	if (DO_STATS) {
-		ff = map(d, MALLOC_PAGESIZE, 0);
-		if (ff == MAP_FAILED)
-			goto err;
-		memset(ff, 0, sizeof(void *) * MALLOC_PAGESIZE /
-		    B2ALLOC(bucket));
-	}
 
 	/* memory protect the page allocated in the malloc(0) case */
 	if (bucket == 0 && mprotect(pp, MALLOC_PAGESIZE, PROT_NONE) == -1)
@@ -1083,10 +1271,9 @@ omalloc_make_chunks(struct dir_info *d, u_int bucket, u_int listnum)
 		goto err;
 	bp->page = pp;
 
-	if (insert(d, (void *)((uintptr_t)pp | (bucket + 1)), (uintptr_t)bp,
-	    ff))
+	if (insert(d, (void *)((uintptr_t)pp | (bucket + 1)), (uintptr_t)bp))
 		goto err;
-	LIST_INSERT_HEAD(&d->chunk_dir[bucket][listnum], bp, entries);
+	OBM_LIST_INSERT_HEAD(&d->chunk_dir[bucket][listnum], bp, entries);
 
 	if (bucket > 0 && d->malloc_junk != 0)
 		memset(pp, SOME_FREEJUNK, MALLOC_PAGESIZE);
@@ -1095,8 +1282,6 @@ omalloc_make_chunks(struct dir_info *d, u_int bucket, u_int listnum)
 
 err:
 	unmap(d, pp, MALLOC_PAGESIZE, 0);
-	if (ff != NULL && ff != MAP_FAILED)
-		unmap(d, ff, MALLOC_PAGESIZE, 0);
 	return NULL;
 }
 
@@ -1141,14 +1326,39 @@ find_bucket(u_short size)
 	return howmany(size, MALLOC_MINSIZE);
 }
 
+/*
+ * OBM FIX (#2): upstream fills every canary byte with one per-process
+ * random value.  An overflow that writes that value -- copied from
+ * canary bytes it has seen, or a single guess -- then passes the check
+ * everywhere.  Each byte now depends on its own address and a secret
+ * key: a keyed mix (the splitmix64 finaliser) of the address, never 0
+ * or a junk value, so that zeroed or junk-filled memory is never taken
+ * for an intact canary.
+ */
+static inline u_char
+canary_byte(const void *at)
+{
+	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;
+	u_char b;
+
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	b = (u_char)(x >> 56);
+	if (b == 0 || b == SOME_JUNK || b == SOME_FREEJUNK)
+		b ^= 0xa5;
+	return b;
+}
+
 static void
 fill_canary(char *ptr, size_t sz, size_t allocated)
 {
-	size_t check_sz = allocated - sz;
+	size_t check_sz = allocated - sz, i;
+	u_char *p = (u_char *)ptr + sz;
 
 	if (check_sz > CHUNK_CHECK_LENGTH)
 		check_sz = CHUNK_CHECK_LENGTH;
-	memset(ptr + sz, mopts.chunk_canaries, check_sz);
+	for (i = 0; i < check_sz; i++)
+		p[i] = canary_byte(p + i);
 }
 
 /*
@@ -1162,7 +1372,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 	struct chunk_info *bp;
 	void *p;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
+	if (mopts.malloc_canary != (d->canary1 ^ (uint32_t)(uintptr_t)d) ||
 	    d->canary1 != ~d->canary2)
 		wrterror(d, "internal struct corrupt");
 
@@ -1172,7 +1382,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 	listnum = r % MALLOC_CHUNK_LISTS;
 
 	/* If it's empty, make a page more of that size chunks */
-	if ((bp = LIST_FIRST(&d->chunk_dir[bucket][listnum])) == NULL) {
+	if ((bp = OBM_LIST_FIRST(&d->chunk_dir[bucket][listnum])) == NULL) {
 		bp = omalloc_make_chunks(d, bucket, listnum);
 		if (bp == NULL)
 			return NULL;
@@ -1210,7 +1420,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 
 	/* If there are no more free, remove from free-list */
 	if (--bp->free == 0)
-		LIST_REMOVE(bp, entries);
+		OBM_LIST_REMOVE(bp, entries);
 
 	/* Adjust to the real offset of that chunk */
 	k += i * MALLOC_BITS;
@@ -1218,10 +1428,6 @@ malloc_bytes(struct dir_info *d, size_t size)
 	if (mopts.chunk_canaries && size > 0)
 		bp->bits[bp->offset + k] = size;
 
-	if (DO_STATS) {
-		struct region_info *r = find(d, bp->page);
-		STATS_SETFN(r, k, d->caller);
-	}
 
 	p = (char *)bp->page + k * B2ALLOC(bucket);
 	if (bucket > 0) {
@@ -1244,7 +1450,7 @@ validate_canary(struct dir_info *d, u_char *ptr, size_t sz, size_t allocated)
 	q = p + check_sz;
 
 	while (p < q) {
-		if (*p != (u_char)mopts.chunk_canaries) {
+		if (*p != canary_byte(p)) {	/* OBM FIX (#2) */
 			wrterror(d, "canary corrupted %p[%tu]@%zu/%zu%s",
 			    ptr, p - ptr, sz, allocated,
 			    *p == SOME_FREEJUNK ? " (double free?)" : "");
@@ -1299,34 +1505,28 @@ free_bytes(struct dir_info *d, struct region_info *r, void *ptr)
 		/* Page became non-full */
 		listnum = getrbyte(d) % MALLOC_CHUNK_LISTS;
 		mp = &d->chunk_dir[info->bucket][listnum];
-		LIST_INSERT_HEAD(mp, info, entries);
+		OBM_LIST_INSERT_HEAD(mp, info, entries);
 		return;
 	}
 
 	if (info->free != info->total)
 		return;
 
-	LIST_REMOVE(info, entries);
+	OBM_LIST_REMOVE(info, entries);
 
 	if (info->bucket == 0 && !mopts.malloc_freeunmap)
 		mprotect(info->page, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE);
 	unmap(d, info->page, MALLOC_PAGESIZE, 0);
-#ifdef MALLOC_STATS
-	if (r->f != NULL) {
-		unmap(d, r->f, MALLOC_PAGESIZE, MALLOC_PAGESIZE);
-		r->f = NULL;
-	}
-#endif
 
 	delete(d, r);
 	mp = &d->chunk_info_list[info->bucket];
-	LIST_INSERT_HEAD(mp, info, entries);
+	OBM_LIST_INSERT_HEAD(mp, info, entries);
 }
 
 static void *
 omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 {
-	void *p, *caller = NULL;
+	void *p;
 	size_t psz;
 
 	if (sz > MALLOC_MAXCHUNK) {
@@ -1341,11 +1541,7 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 			errno = ENOMEM;
 			return NULL;
 		}
-#ifdef MALLOC_STATS
-		if (DO_STATS)
-			caller = pool->caller;
-#endif
-		if (insert(pool, p, sz, caller)) {
+		if (insert(pool, p, sz)) {
 			unmap(pool, p, psz, 0);
 			errno = ENOMEM;
 			return NULL;
@@ -1354,7 +1550,6 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 			if (mprotect((char *)p + psz - mopts.malloc_guard,
 			    mopts.malloc_guard, PROT_NONE))
 				wrterror(pool, "mprotect");
-			STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
 		}
 
 		if (MALLOC_MOVE_COND(sz)) {
@@ -1406,19 +1601,19 @@ malloc_recurse(struct dir_info *d)
 		wrterror(d, "recursive call");
 	}
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	obm_unlock(d->mutex);
 	errno = EDEADLK;
 }
 
-void
+static void
 _malloc_init(int from_rthreads)
 {
 	u_int i, j, nmutexes;
 	struct dir_info *d;
 
-	_MALLOC_LOCK(1);
+	obm_lock(1);
 	if (!from_rthreads && mopts.malloc_pool[1]) {
-		_MALLOC_UNLOCK(1);
+		obm_unlock(1);
 		return;
 	}
 	if (!mopts.malloc_canary) {
@@ -1439,24 +1634,16 @@ _malloc_init(int from_rthreads)
 		if (mprotect(p + MALLOC_PAGESIZE, roundup_sz,
 		    PROT_READ | PROT_WRITE))
 			wrterror(NULL, "malloc_init mprotect1 failed");
-		if (mimmutable(p, roundup_sz + 2 * MALLOC_PAGESIZE))
-			wrterror(NULL, "malloc_init mimmutable1 failed");
 		d_avail = (roundup_sz - sz) >> MALLOC_MINSHIFT;
 		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
-		    (arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
-		STATS_ADD(d[1].malloc_used, roundup_sz + 2 * MALLOC_PAGESIZE);
+		    (obm_arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
 		for (i = 0; i < mopts.malloc_mutexes; i++)
 			mopts.malloc_pool[i] = &d[i];
-		mopts.internal_funcs = 1;
 		if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0) {
 			if (mprotect(&malloc_readonly, sizeof(malloc_readonly),
 			    PROT_READ))
 				wrterror(NULL,
 				    "malloc_init mprotect r/o failed");
-			if (mimmutable(&malloc_readonly,
-			    sizeof(malloc_readonly)))
-				wrterror(NULL,
-				    "malloc_init mimmutable r/o failed");
 		}
 	}
 
@@ -1467,7 +1654,7 @@ _malloc_init(int from_rthreads)
 		if (d->canary1 == ~d->canary2)
 			continue;
 		if (i == 0) {
-			omalloc_poolinit(d, MAP_CONCEAL);
+			omalloc_poolinit(d, OBM_MAP_CONCEAL);
 			d->malloc_junk = 2;
 			d->bigcache_size = 0;
 			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++)
@@ -1489,9 +1676,6 @@ _malloc_init(int from_rthreads)
 				if (p == MAP_FAILED)
 					wrterror(NULL,
 					    "malloc_init mmap2 failed");
-				if (mimmutable(p, sz))
-					wrterror(NULL,
-					    "malloc_init mimmutable2 failed");
 				for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
 					d->smallcache[j].pages = p;
 					p = (char *)p + d->smallcache[j].max *
@@ -1503,17 +1687,16 @@ _malloc_init(int from_rthreads)
 		d->mutex = i;
 	}
 
-	_MALLOC_UNLOCK(1);
+	obm_unlock(1);
 }
-DEF_STRONG(_malloc_init);
 
 #define PROLOGUE(p, fn)			\
 	d = (p); 			\
 	if (d == NULL) { 		\
-		_malloc_init(0);	\
+		obm_init();		\
 		d = (p);		\
 	}				\
-	_MALLOC_LOCK(d->mutex);		\
+	obm_lock(d->mutex);		\
 	d->func = fn;			\
 	if (d->active++) {		\
 		malloc_recurse(d);	\
@@ -1522,41 +1705,37 @@ DEF_STRONG(_malloc_init);
 
 #define EPILOGUE()				\
 	d->active--;				\
-	_MALLOC_UNLOCK(d->mutex);		\
+	obm_unlock(d->mutex);		\
 	if (r == NULL && mopts.malloc_xmalloc)	\
 		wrterror(d, "out of memory");	\
 	if (r != NULL)				\
 		errno = saved_errno;		\
 	
-void *
-malloc(size_t size)
+OBM_EXPORT void *
+OBM_NAME(malloc)(size_t size)
 {
 	void *r;
 	struct dir_info *d;
 	int saved_errno = errno;
 
 	PROLOGUE(getpool(), "malloc")
-	SET_CALLER(d, caller(d));
 	r = omalloc(d, size, 0);
 	EPILOGUE()
 	return r;
 }
-DEF_STRONG(malloc);
 
-void *
-malloc_conceal(size_t size)
+OBM_EXPORT void *
+OBM_NAME(malloc_conceal)(size_t size)
 {
 	void *r;
 	struct dir_info *d;
 	int saved_errno = errno;
 
-	PROLOGUE(mopts.malloc_pool[0], "malloc_conceal")
-	SET_CALLER(d, caller(d));
+	PROLOGUE(getconcealpool(), "malloc_conceal")
 	r = omalloc(d, size, 0);
 	EPILOGUE()
 	return r;
 }
-DEF_WEAK(malloc_conceal);
 
 static struct region_info *
 findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
@@ -1580,9 +1759,9 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 			u_int j = (argpool->mutex + i) & (nmutexes - 1);
 
 			pool->active--;
-			_MALLOC_UNLOCK(pool->mutex);
+			obm_unlock(pool->mutex);
 			pool = mopts.malloc_pool[j];
-			_MALLOC_LOCK(pool->mutex);
+			obm_lock(pool->mutex);
 			pool->active++;
 			r = find(pool, p);
 			if (r != NULL) {
@@ -1671,7 +1850,7 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			if (p != MALLOC_MOVE(r->p, sz))
 				wrterror(pool, "bogus moved pointer %p", p);
 			if (clear) {
-				explicit_bzero(p, argsz);
+				obm_explicit_bzero(p, argsz);
 				clear = 0;
 			}
 			p = r->p;
@@ -1685,7 +1864,6 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 				    PROT_READ | PROT_WRITE))
 					wrterror(pool, "mprotect");
 			}
-			STATS_SUB(pool->malloc_guarded, mopts.malloc_guard);
 		}
 		unmap(pool, p, PAGEROUND(sz), clear ? argsz : 0);
 		delete(pool, r);
@@ -1722,7 +1900,7 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		}
 
 		if (clear && argsz > 0)
-			explicit_bzero(p, argsz);
+			obm_explicit_bzero(p, argsz);
 		junk_free(pool->malloc_junk, p, sz);
 
 		i = getrbyte(pool) & MALLOC_DELAYED_CHUNK_MASK;
@@ -1750,8 +1928,8 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	}
 }
 
-void
-free(void *ptr)
+OBM_EXPORT void
+OBM_NAME(free)(void *ptr)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -1763,7 +1941,7 @@ free(void *ptr)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "free() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	obm_lock(d->mutex);
 	d->func = "free";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -1771,20 +1949,12 @@ free(void *ptr)
 	}
 	ofree(&d, ptr, 0, 0, 0);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	obm_unlock(d->mutex);
 	errno = saved_errno;
 }
-DEF_STRONG(free);
 
-static void
-freezero_p(void *ptr, size_t sz)
-{
-	explicit_bzero(ptr, sz);
-	free(ptr);
-}
-
-void
-freezero(void *ptr, size_t sz)
+OBM_EXPORT void
+OBM_NAME(freezero)(void *ptr, size_t sz)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -1793,15 +1963,10 @@ freezero(void *ptr, size_t sz)
 	if (ptr == NULL)
 		return;
 
-	if (!mopts.internal_funcs) {
-		freezero_p(ptr, sz);
-		return;
-	}
-
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "freezero() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	obm_lock(d->mutex);
 	d->func = "freezero";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -1809,10 +1974,9 @@ freezero(void *ptr, size_t sz)
 	}
 	ofree(&d, ptr, 1, 1, sz);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	obm_unlock(d->mutex);
 	errno = saved_errno;
 }
-DEF_WEAK(freezero);
 
 static void *
 orealloc(struct dir_info **argpool, void *p, size_t newsz)
@@ -1820,10 +1984,10 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 	struct region_info *r;
 	struct dir_info *pool;
 	const char *saved_function;
-	struct chunk_info *info;
+	struct chunk_info *info = NULL;
 	size_t oldsz, goldsz, gnewsz;
 	void *q, *ret;
-	uint32_t chunknum;
+	uint32_t chunknum = 0;
 	int forced;
 
 	if (p == NULL)
@@ -1839,7 +2003,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 	REALSIZE(oldsz, r);
 	if (oldsz <= MALLOC_MAXCHUNK) {
 		check_delayed(pool, p, "realloc of freed pointer"); /* OTTO FIX (#2) */
-		if (DO_STATS || mopts.chunk_canaries) {
+		if (mopts.chunk_canaries) {
 			info = (struct chunk_info *)r->size;
 			chunknum = find_chunknum(pool, info, p, 0);
 		}
@@ -1877,11 +2041,17 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				void *hint = (char *)r->p + roldsz;
 				size_t needed = rnewsz - roldsz;
 
-				STATS_INC(pool->cheap_realloc_tries);
-				q = MMAPA(hint, needed, MAP_FIXED |
-				    __MAP_NOREPLACE | pool->mmap_flag);
+				q = MMAPA(hint, needed, mopts.map_noreplace |
+				    pool->mmap_flag);
+				/*
+				 * OBM FIX (#1): without a flag that refuses
+				 * to replace a mapping, the hint is only a
+				 * hint, and the kernel may map the pages
+				 * elsewhere.  They used to leak.
+				 */
+				if (q != MAP_FAILED && q != hint)
+					munmap(q, needed);
 				if (q == hint) {
-					STATS_ADD(pool->malloc_used, needed);
 					if (pool->malloc_junk == 2)
 						memset(q, SOME_JUNK, needed);
 					r->size = gnewsz;
@@ -1893,8 +2063,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					if (mopts.chunk_canaries)
 						fill_canary(p, newsz,
 						    PAGEROUND(newsz));
-					STATS_SETF(r, (*argpool)->caller);
-					STATS_INC(pool->cheap_reallocs);
 					ret = p;
 					goto done;
 				}
@@ -1910,7 +2078,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			if (munmap((char *)r->p + rnewsz, roldsz - rnewsz))
 				wrterror(pool, "munmap %p", (char *)r->p +
 				    rnewsz);
-			STATS_SUB(pool->malloc_used, roldsz - rnewsz);
 			r->size = gnewsz;
 			if (MALLOC_MOVE_COND(gnewsz)) {
 				void *pp = MALLOC_MOVE(r->p, gnewsz);
@@ -1918,7 +2085,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				p = pp;
 			} else if (mopts.chunk_canaries)
 				fill_canary(p, newsz, PAGEROUND(newsz));
-			STATS_SETF(r, (*argpool)->caller);
 			ret = p;
 			goto done;
 		} else {
@@ -1940,7 +2106,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				if (mopts.chunk_canaries)
 					fill_canary(p, newsz, PAGEROUND(newsz));
 			}
-			STATS_SETF(r, (*argpool)->caller);
 			ret = p;
 			goto done;
 		}
@@ -1955,8 +2120,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			info->bits[info->offset + chunknum] = newsz;
 			fill_canary(p, newsz, B2SIZE(info->bucket));
 		}
-		if (DO_STATS)
-			STATS_SETFN(r, chunknum, (*argpool)->caller);
 		ret = p;
 	} else if (newsz != oldsz || forced) {
 		/* create new allocation */
@@ -1973,8 +2136,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		/* oldsz == newsz */
 		if (newsz != 0)
 			wrterror(pool, "realloc internal inconsistency");
-		if (DO_STATS)
-			STATS_SETFN(r, chunknum, (*argpool)->caller);
 		ret = p;
 	}
 done:
@@ -1985,20 +2146,18 @@ done:
 	return ret;
 }
 
-void *
-realloc(void *ptr, size_t size)
+OBM_EXPORT void *
+OBM_NAME(realloc)(void *ptr, size_t size)
 {
 	struct dir_info *d;
 	void *r;
 	int saved_errno = errno;
 
 	PROLOGUE(getpool(), "realloc")
-	SET_CALLER(d, caller(d));
 	r = orealloc(&d, ptr, size);
 	EPILOGUE()
 	return r;
 }
-DEF_STRONG(realloc);
 
 /*
  * This is sqrt(SIZE_MAX+1), as s1*s2 <= SIZE_MAX
@@ -2006,19 +2165,18 @@ DEF_STRONG(realloc);
  */
 #define MUL_NO_OVERFLOW	(1UL << (sizeof(size_t) * 4))
 
-void *
-calloc(size_t nmemb, size_t size)
+OBM_EXPORT void *
+OBM_NAME(calloc)(size_t nmemb, size_t size)
 {
 	struct dir_info *d;
 	void *r;
 	int saved_errno = errno;
 
 	PROLOGUE(getpool(), "calloc")
-	SET_CALLER(d, caller(d));
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		obm_unlock(d->mutex);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2030,21 +2188,19 @@ calloc(size_t nmemb, size_t size)
 	EPILOGUE()
 	return r;
 }
-DEF_STRONG(calloc);
 
-void *
-calloc_conceal(size_t nmemb, size_t size)
+OBM_EXPORT void *
+OBM_NAME(calloc_conceal)(size_t nmemb, size_t size)
 {
 	struct dir_info *d;
 	void *r;
 	int saved_errno = errno;
 
-	PROLOGUE(mopts.malloc_pool[0], "calloc_conceal")
-	SET_CALLER(d, caller(d));
+	PROLOGUE(getconcealpool(), "calloc_conceal")
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		obm_unlock(d->mutex);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2056,7 +2212,6 @@ calloc_conceal(size_t nmemb, size_t size)
 	EPILOGUE()
 	return r;
 }
-DEF_WEAK(calloc_conceal);
 
 static void *
 orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
@@ -2140,76 +2295,20 @@ done:
 	return newptr;
 }
 
-static void *
-recallocarray_p(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
-{
-	size_t oldsize, newsize;
-	void *newptr;
-
-	if (ptr == NULL)
-		return calloc(newnmemb, size);
-
-	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
-	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
-		errno = ENOMEM;
-		return NULL;
-	}
-	newsize = newnmemb * size;
-
-	if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
-	    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
-		errno = EINVAL;
-		return NULL;
-	}
-	oldsize = oldnmemb * size;
-
-	/*
-	 * Don't bother too much if we're shrinking just a bit,
-	 * we do not shrink for series of small steps, oh well.
-	 */
-	if (newsize <= oldsize) {
-		size_t d = oldsize - newsize;
-
-		if (d < oldsize / 2 && d < MALLOC_PAGESIZE) {
-			memset((char *)ptr + newsize, 0, d);
-			return ptr;
-		}
-	}
-
-	newptr = malloc(newsize);
-	if (newptr == NULL)
-		return NULL;
-
-	if (newsize > oldsize) {
-		memcpy(newptr, ptr, oldsize);
-		memset((char *)newptr + oldsize, 0, newsize - oldsize);
-	} else
-		memcpy(newptr, ptr, newsize);
-
-	explicit_bzero(ptr, oldsize);
-	free(ptr);
-
-	return newptr;
-}
-
-void *
-recallocarray(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
+OBM_EXPORT void *
+OBM_NAME(recallocarray)(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
 {
 	struct dir_info *d;
 	size_t oldsize = 0, newsize;
 	void *r;
 	int saved_errno = errno;
 
-	if (!mopts.internal_funcs)
-		return recallocarray_p(ptr, oldnmemb, newnmemb, size);
-
 	PROLOGUE(getpool(), "recallocarray")
-	SET_CALLER(d, caller(d));
 
 	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		obm_unlock(d->mutex);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2221,7 +2320,7 @@ recallocarray(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
 		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
 			d->active--;
-			_MALLOC_UNLOCK(d->mutex);
+			obm_unlock(d->mutex);
 			errno = EINVAL;
 			return NULL;
 		}
@@ -2232,7 +2331,6 @@ recallocarray(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
 	EPILOGUE()
 	return r;
 }
-DEF_WEAK(recallocarray);
 
 static void *
 mapalign(struct dir_info *d, size_t alignment, size_t sz, int zero_fill)
@@ -2263,7 +2361,6 @@ mapalign(struct dir_info *d, size_t alignment, size_t sz, int zero_fill)
 	}
 	if (munmap(q + sz, alignment - (q - p)))
 		wrterror(d, "munmap %p", q + sz);
-	STATS_SUB(d->malloc_used, alignment);
 
 	return q;
 }
@@ -2272,7 +2369,7 @@ static void *
 omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 {
 	size_t psz;
-	void *p, *caller = NULL;
+	void *p;
 	size_t reqsz = sz;		/* OTTO FIX (#1) */
 
 	/* If between half a page and a page, avoid MALLOC_MOVE. */
@@ -2333,11 +2430,7 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		return NULL;
 	}
 
-#ifdef MALLOC_STATS
-	if (DO_STATS)
-		caller = pool->caller;
-#endif
-	if (insert(pool, p, sz, caller)) {
+	if (insert(pool, p, sz)) {
 		unmap(pool, p, psz, 0);
 		errno = ENOMEM;
 		return NULL;
@@ -2347,7 +2440,6 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		if (mprotect((char *)p + psz - mopts.malloc_guard,
 		    mopts.malloc_guard, PROT_NONE))
 			wrterror(pool, "mprotect");
-		STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
 	}
 
 	if (pool->malloc_junk == 2) {
@@ -2364,8 +2456,8 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 	return p;
 }
 
-int
-posix_memalign(void **memptr, size_t alignment, size_t size)
+OBM_EXPORT int
+OBM_NAME(posix_memalign)(void **memptr, size_t alignment, size_t size)
 {
 	struct dir_info *d;
 	int res, saved_errno = errno;
@@ -2377,19 +2469,18 @@ posix_memalign(void **memptr, size_t alignment, size_t size)
 
 	d = getpool();
 	if (d == NULL) {
-		_malloc_init(0);
+		obm_init();
 		d = getpool();
 	}
-	_MALLOC_LOCK(d->mutex);
+	obm_lock(d->mutex);
 	d->func = "posix_memalign";
 	if (d->active++) {
 		malloc_recurse(d);
 		goto err;
 	}
-	SET_CALLER(d, caller(d));
 	r = omemalign(d, alignment, size, 0);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	obm_unlock(d->mutex);
 	if (r == NULL) {
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
@@ -2404,10 +2495,9 @@ err:
 	errno = saved_errno;
 	return res;
 }
-DEF_STRONG(posix_memalign);
 
-void *
-aligned_alloc(size_t alignment, size_t size)
+OBM_EXPORT void *
+OBM_NAME(aligned_alloc)(size_t alignment, size_t size)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -2425,424 +2515,284 @@ aligned_alloc(size_t alignment, size_t size)
 	 */
 
 	PROLOGUE(getpool(), "aligned_alloc")
-	SET_CALLER(d, caller(d));
 	r = omemalign(d, alignment, size, 0);
 	EPILOGUE()
 	return r;
 }
-DEF_STRONG(aligned_alloc);
 
-#ifdef MALLOC_STATS
+/* ------------------------------------------------------------------ */
+/* Porting layer, part 2: start-up and fork                           */
+/* ------------------------------------------------------------------ */
 
-static int
-btcmp(const struct btnode *e1, const struct btnode *e2)
-{
-	return memcmp(e1->caller, e2->caller, sizeof(e1->caller));
-}
+static pthread_mutex_t obm_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static OBM_TLS int obm_initialising;
 
-RBT_GENERATE(btshead, btnode, entry, btcmp);
-
-static void*
-store_caller(struct dir_info *d, struct btnode *f)
-{
-	struct btnode *p;
-
-	if (DO_STATS == 0 || d->btnodes == MAP_FAILED)
-		return NULL;
-
-	p = RBT_FIND(btshead, &d->btraces, f);
-	if (p != NULL)
-		return p;
-	if (d->btnodes == NULL ||
-	    d->btnodesused >= MALLOC_PAGESIZE / sizeof(struct btnode)) {
-		d->btnodes = map(d, MALLOC_PAGESIZE, 0);
-		if (d->btnodes == MAP_FAILED)
-			return NULL;
-		d->btnodesused = 0;
-	}
-	p = &d->btnodes[d->btnodesused++];
-	memcpy(p->caller, f->caller, sizeof(p->caller[0]) * DO_STATS);
-	RBT_INSERT(btshead, &d->btraces, p);
-	return p;
-}
-
-static void fabstorel(const void *, char *, size_t);
-
+/*
+ * fork(2): take every lock, so that the child never inherits one held by
+ * a thread that does not exist there.  The allocator never holds two pool
+ * locks at once, so taking them all in order cannot deadlock; the init
+ * lock comes first, as in obm_init().  The internal arc4random is only
+ * used with one of these held, so its lock is free too.
+ */
 static void
-print_chunk_details(struct dir_info *pool, void *p, size_t sz, size_t index)
+obm_atfork_prepare(void)
 {
-	struct region_info *r;
-	struct chunk_info *chunkinfo;
-	struct btnode* btnode;
-	uint32_t chunknum;
-	int frame;
-	char buf1[128];
-	char buf2[128];
-	const char *msg = "";
+	int i;
 
-	r = find(pool, p);
-	chunkinfo = (struct chunk_info *)r->size;
-	chunknum = find_chunknum(pool, chunkinfo, p, 0);
-	btnode = (struct btnode *)r->f[chunknum];
-	frame = DO_STATS - 1;
-	if (btnode != NULL)
-		fabstorel(btnode->caller[frame], buf1, sizeof(buf1));
-	strlcpy(buf2, ". 0x0", sizeof(buf2));
-	if (chunknum > 0) {
-		chunknum--;
-		btnode = (struct btnode *)r->f[chunknum];
-		if (btnode != NULL)
-			fabstorel(btnode->caller[frame], buf2, sizeof(buf2));
-		if (CHUNK_FREE(chunkinfo, chunknum))
-			msg = " (now free)";
-	}
-
-	wrterror(pool,
-	    "write to free chunk %p[%zu..%zu]@%zu allocated at %s "
-	    "(preceding chunk %p allocated at %s%s)",
-	    p, index * sizeof(uint64_t), (index + 1) * sizeof(uint64_t) - 1,
-	    sz, buf1, p - sz, buf2, msg);
+	pthread_mutex_lock(&obm_init_lock);
+	for (i = 0; i < OBM_MAX_POOLS; i++)
+		obm_lock(i);
+	obm_forking = 1;
 }
 
 static void
-ulog(const char *format, ...)
+obm_atfork_parent(void)
 {
-	va_list ap;
-	static char* buf;
-	static size_t filled;
-	int len;
+	int i;
 
-	if (buf == NULL)
-		buf = MMAP(KTR_USER_MAXLEN, 0);
-	if (buf == MAP_FAILED)
-		return;
+	obm_forking = 0;
+	for (i = OBM_MAX_POOLS - 1; i >= 0; i--)
+		obm_unlock(i);
+	pthread_mutex_unlock(&obm_init_lock);
+}
 
-	va_start(ap, format);
-	len = vsnprintf(buf + filled, KTR_USER_MAXLEN - filled, format, ap);
-	va_end(ap);
-	if (len < 0)
-		return;
-	if ((size_t)len > KTR_USER_MAXLEN - filled)
-		len = KTR_USER_MAXLEN - filled;
-	filled += len;
-	if (filled > 0) {
-		if (filled == KTR_USER_MAXLEN || buf[filled - 1] == '\n') {
-			utrace("malloc", buf, filled);
-			filled = 0;
+static void
+obm_atfork_child(void)
+{
+	obm_random_forked();
+	obm_atfork_parent();
+}
+
+/*
+ * Set the pools up, once, on the first call that needs them (or from the
+ * constructor below, whichever is first: malloc is often called before
+ * any constructor runs).  The library is always in multi-pool mode.
+ */
+static void
+obm_init(void)
+{
+	int first = 0, saved_errno = errno;
+	long pg;
+
+	if (obm_initialising)
+		wrterror(NULL, "malloc called while it was being set up");
+	pthread_mutex_lock(&obm_init_lock);
+	if (!atomic_load_explicit(&obm_ready, memory_order_relaxed)) {
+		obm_initialising = 1;
+		pg = sysconf(_SC_PAGESIZE);
+		if (pg <= 0 || (unsigned long)pg != MALLOC_PAGESIZE) {
+			obm_errf("%s: obsdmalloc was built for %lu-byte pages, "
+			    "but this system uses %ld-byte pages; rebuild it "
+			    "with OBM_PAGE_SHIFT set to match\n",
+			    obm_progname(), (unsigned long)MALLOC_PAGESIZE, pg);
+			abort();
 		}
+		_malloc_init(1);
+		atomic_store_explicit(&obm_ready, 1, memory_order_release);
+		obm_initialising = 0;
+		first = 1;
 	}
-}
-
-struct malloc_leak {
-	void *f;
-	size_t total_size;
-	int count;
-};
-
-struct leaknode {
-	RBT_ENTRY(leaknode) entry;
-	struct malloc_leak d;
-};
-
-static inline int
-leakcmp(const struct leaknode *e1, const struct leaknode *e2)
-{
-	return e1->d.f < e2->d.f ? -1 : e1->d.f > e2->d.f;
-}
-
-RBT_HEAD(leaktree, leaknode);
-RBT_PROTOTYPE(leaktree, leaknode, entry, leakcmp);
-RBT_GENERATE(leaktree, leaknode, entry, leakcmp);
-
-static void
-wrtwarning(const char *func, char *msg, ...)
-{
-	int		saved_errno = errno;
-	va_list		ap;
-
-	dprintf(STDERR_FILENO, "%s(%d) in %s(): ", __progname,
-	    getpid(), func != NULL ? func : "unknown");
-	va_start(ap, msg);
-	vdprintf(STDERR_FILENO, msg, ap);
-	va_end(ap);
-	dprintf(STDERR_FILENO, "\n");
-
+	pthread_mutex_unlock(&obm_init_lock);
+	/*
+	 * Outside the lock: pthread_atfork() itself may call malloc (it does
+	 * in glibc and musl).  The handlers registered first run last before
+	 * fork, so ours, registered early, runs after other libraries'.
+	 */
+	if (first)
+		(void)pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
+		    obm_atfork_child);
 	errno = saved_errno;
 }
 
+__attribute__((__constructor__))
 static void
-putleakinfo(struct leaktree *leaks, void *f, size_t sz, int cnt)
+obm_constructor(void)
 {
-	struct leaknode key, *p;
-	static struct leaknode *page;
-	static unsigned int used;
-
-	if (cnt == 0 || page == MAP_FAILED)
-		return;
-
-	key.d.f = f;
-	p = RBT_FIND(leaktree, leaks, &key);
-	if (p == NULL) {
-		if (page == NULL ||
-		    used >= MALLOC_PAGESIZE / sizeof(struct leaknode)) {
-			page = MMAP(MALLOC_PAGESIZE, 0);
-			if (page == MAP_FAILED) {
-				wrtwarning(__func__, strerror(errno));
-				return;
-			}
-			used = 0;
-		}
-		p = &page[used++];
-		p->d.f = f;
-		p->d.total_size = sz * cnt;
-		p->d.count = cnt;
-		RBT_INSERT(leaktree, leaks, p);
-	} else {
-		p->d.total_size += sz * cnt;
-		p->d.count += cnt;
-	}
+	if (!obm_is_ready())
+		obm_init();
 }
 
-static void
-fabstorel(const void *f, char *buf, size_t size)
+/* ------------------------------------------------------------------ */
+/* Standard functions that are not in OpenBSD's malloc.c              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * malloc_usable_size(): glibc, musl and the BSDs have it; OpenBSD does
+ * not.  Validates p the way free() does, and also rejects a pointer that
+ * is still in the delayed-free list.  With chunk canaries ('C') the bytes
+ * after the request are canary, so only the requested size is usable.
+ */
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+#define OBM_USABLE_CONST	const
+#else
+#define OBM_USABLE_CONST
+#endif
+
+OBM_EXPORT size_t
+OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 {
-	Dl_info info;
-	const char *object = ".";
-	const char *caller;
-
-	caller = f;
-	if (caller != NULL && dladdr(f, &info) != 0) {
-		caller -= (uintptr_t)info.dli_fbase;
-		object = info.dli_fname;
-	}
-	snprintf(buf, size, "%s %p", object, caller);
-}
-
-static void
-dump_leak(struct leaknode *p)
-{
-	int i;
-	char buf[128];
-
-	if (p->d.f == NULL) {
-		fabstorel(NULL, buf, sizeof(buf));
-		ulog("%18p %7zu %6u %6zu addr2line -e %s\n",
-		    p->d.f, p->d.total_size, p->d.count,
-		    p->d.total_size / p->d.count, buf);
-		return;
-	}
-
-	for (i = 0; i < DO_STATS; i++) {
-		const char *abscaller;
-
-		abscaller = ((struct btnode*)p->d.f)->caller[i];
-		if (abscaller == NULL)
-			break;
-		fabstorel(abscaller, buf, sizeof(buf));
-		if (i == 0)
-			ulog("%18p %7zu %6u %6zu addr2line -e %s\n",
-			    abscaller, p->d.total_size, p->d.count,
-			    p->d.total_size / p->d.count, buf);
-		else
-			ulog("%*p %*s %6s %6s addr2line -e %s\n",
-			    i + 18, abscaller, 7 - i, "-", "-", "-", buf);
-	}
-}
-
-static void
-dump_leaks(struct leaktree *leaks)
-{
-	struct leaknode *p;
-
-	ulog("Leak report:\n");
-	ulog("                 f     sum      #    avg\n");
-
-	RBT_FOREACH(p, leaktree, leaks) 
-		dump_leak(p);
-}
-
-static void
-dump_chunk(struct leaktree* leaks, struct chunk_info *p, void **f,
-    int fromfreelist)
-{
-	while (p != NULL) {
-		if (mopts.malloc_verbose)
-			ulog("chunk %18p %18p %4zu %d/%d\n",
-			    p->page, NULL,
-			    B2SIZE(p->bucket), p->free, p->total);
-		if (!fromfreelist) {
-			size_t i, sz =  B2SIZE(p->bucket);
-			for (i = 0; i < p->total; i++) {
-				if (!CHUNK_FREE(p, i))
-					putleakinfo(leaks, f[i], sz, 1);
-			}
-			break;
-		}
-		p = LIST_NEXT(p, entries);
-		if (mopts.malloc_verbose && p != NULL)
-			ulog("       ->");
-	}
-}
-
-static void
-dump_free_chunk_info(struct dir_info *d, struct leaktree *leaks)
-{
-	u_int i, j, count;
-	struct chunk_info *p;
-
-	ulog("Free chunk structs:\n");
-	ulog("Bkt) #CI                     page"
-	    "                  f size free/n\n");
-	for (i = 0; i <= BUCKETS; i++) {
-		count = 0;
-		LIST_FOREACH(p, &d->chunk_info_list[i], entries)
-			count++;
-		for (j = 0; j < MALLOC_CHUNK_LISTS; j++) {
-			p = LIST_FIRST(&d->chunk_dir[i][j]);
-			if (p == NULL && count == 0)
-				continue;
-			if (j == 0)
-				ulog("%3d) %3d ", i, count);
-			else
-				ulog("         ");
-			if (p != NULL)
-				dump_chunk(leaks, p, NULL, 1);
-			else
-				ulog(".\n");
-		}
-	}
-
-}
-
-static void
-dump_free_page_info(struct dir_info *d)
-{
-	struct smallcache *cache;
-	size_t i, total = 0;
-
-	ulog("Cached in small cache:\n");
-	for (i = 0; i < MAX_SMALLCACHEABLE_SIZE; i++) {
-		cache = &d->smallcache[i];
-		if (cache->length != 0)
-			ulog("%zu(%u): %u = %zu\n", i + 1, cache->max,
-			    cache->length, cache->length * (i + 1));
-		total += cache->length * (i + 1);
-	}
-
-	ulog("Cached in big cache: %zu/%zu\n", d->bigcache_used,
-	    d->bigcache_size);
-	for (i = 0; i < d->bigcache_size; i++) {
-		if (d->bigcache[i].psize != 0)
-			ulog("%zu: %zu\n", i, d->bigcache[i].psize);
-		total += d->bigcache[i].psize;
-	}
-	ulog("Free pages cached: %zu\n", total);
-}
-
-static void
-malloc_dump1(int poolno, struct dir_info *d, struct leaktree *leaks)
-{
-	size_t i, realsize;
-
-	if (mopts.malloc_verbose) {
-		ulog("Malloc dir of %s pool %d at %p\n", __progname, poolno, d);
-		ulog("MT=%d J=%d Fl=%#x\n", d->malloc_mt, d->malloc_junk,
-		    d->mmap_flag);
-		ulog("Region slots free %zu/%zu\n",
-			d->regions_free, d->regions_total);
-		ulog("Inserts %zu/%zu\n", d->inserts, d->insert_collisions);
-		ulog("Deletes %zu/%zu\n", d->deletes, d->delete_moves);
-		ulog("Cheap reallocs %zu/%zu\n",
-		    d->cheap_reallocs, d->cheap_realloc_tries);
-		ulog("In use %zu\n", d->malloc_used);
-		ulog("Guarded %zu\n", d->malloc_guarded);
-		dump_free_chunk_info(d, leaks);
-		dump_free_page_info(d);
-		ulog("Hash table:\n");
-		ulog("slot)  hash d  type               page                  "
-		    "f size [free/n]\n");
-	}
-	for (i = 0; i < d->regions_total; i++) {
-		if (d->r[i].p != NULL) {
-			size_t h = hash(d->r[i].p) &
-			    (d->regions_total - 1);
-			if (mopts.malloc_verbose)
-				ulog("%4zx) #%4zx %zd ",
-			        i, h, h - i);
-			REALSIZE(realsize, &d->r[i]);
-			if (realsize > MALLOC_MAXCHUNK) {
-				putleakinfo(leaks, d->r[i].f, realsize, 1);
-				if (mopts.malloc_verbose)
-					ulog("pages %18p %18p %zu\n", d->r[i].p,
-				        d->r[i].f, realsize);
-			} else
-				dump_chunk(leaks,
-				    (struct chunk_info *)d->r[i].size,
-				    d->r[i].f, 0);
-		}
-	}
-	if (mopts.malloc_verbose)
-		ulog("\n");
-}
-
-static void
-malloc_dump0(int poolno, struct dir_info *pool, struct leaktree *leaks)
-{
-	int i;
-	void *p;
+	struct dir_info *d, *pool;
 	struct region_info *r;
-
-	if (pool == NULL || pool->r == NULL)
-		return;
-	for (i = 0; i < MALLOC_DELAYED_CHUNK_MASK + 1; i++) {
-		p = pool->delayed_chunks[i];
-		if (p == NULL)
-			continue;
-		r = find(pool, p);
-		if (r == NULL)
-			wrterror(pool, "bogus pointer in malloc_dump %p", p);
-		free_bytes(pool, r, p);
-		pool->delayed_chunks[i] = NULL;
-	}
-	malloc_dump1(poolno, pool, leaks);
-}
-
-void
-malloc_dump(void)
-{
+	struct chunk_info *info;
+	const char *saved_function = NULL;
+	void *p = (void *)(uintptr_t)cp;
+	uint32_t chunknum;
+	size_t sz, ret;
 	u_int i;
 	int saved_errno = errno;
 
-	/* XXX leak when run multiple times */
-	struct leaktree leaks = RBT_INITIALIZER(&leaks);
+	if (p == NULL)
+		return 0;
+	d = getpool();
+	if (d == NULL)
+		wrterror(d, "malloc_usable_size() called before allocation");
+	obm_lock(d->mutex);
+	d->func = "malloc_usable_size";
+	if (d->active++) {
+		malloc_recurse(d);
+		return 0;
+	}
+	r = findpool(p, d, &pool, &saved_function);
+	REALSIZE(sz, r);
+	if (sz <= MALLOC_MAXCHUNK) {
+		info = (struct chunk_info *)r->size;
+		if (B2SIZE(info->bucket) != sz)
+			wrterror(pool, "internal struct corrupt");
+		chunknum = find_chunknum(pool, info, p, 0);
+		for (i = 0; i <= MALLOC_DELAYED_CHUNK_MASK; i++)
+			if (pool->delayed_chunks[i] == p)
+				wrterror(pool, "pointer already freed %p", p);
+		if (sz == 0)
+			ret = 0;
+		else if (mopts.chunk_canaries)
+			ret = info->bits[info->offset + chunknum];
+		else
+			ret = sz;
+	} else {
+		if (sz < mopts.malloc_guard)
+			wrterror(pool, "guard size");
+		if (!MALLOC_MOVE_COND(sz)) {
+			if (r->p != p)
+				wrterror(pool, "bogus pointer %p", p);
+			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
+			    PAGEROUND(sz) - mopts.malloc_guard;
+		} else {
+			if (p != MALLOC_MOVE(r->p, sz))
+				wrterror(pool, "bogus moved pointer %p", p);
+			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
+			    (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);
+		}
+	}
+	if (d != pool) {
+		pool->func = saved_function;
+		d = pool;
+	}
+	d->active--;
+	obm_unlock(d->mutex);
+	errno = saved_errno;
+	return ret;
+}
 
-	for (i = 0; i < mopts.malloc_mutexes; i++)
-		malloc_dump0(i, mopts.malloc_pool[i], &leaks);
+/* OpenBSD's reallocarray.c: realloc() with an overflow check. */
+OBM_EXPORT void *
+OBM_NAME(reallocarray)(void *optr, size_t nmemb, size_t size)
+{
+	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
+	    nmemb > 0 && SIZE_MAX / nmemb < size) {
+		if (mopts.malloc_xmalloc)
+			wrterror(getpool(), "out of memory");
+		errno = ENOMEM;
+		return NULL;
+	}
+	return OBM_NAME(realloc)(optr, size * nmemb);
+}
 
-	dump_leaks(&leaks);
-	ulog("\n");
+/*
+ * memalign(), valloc(), pvalloc(): obsolete, but still called.  Like
+ * glibc's, memalign() accepts any alignment and rounds it up to a power
+ * of two of at least sizeof(void *).
+ */
+OBM_EXPORT void *
+OBM_NAME(memalign)(size_t alignment, size_t size)
+{
+	size_t al = sizeof(void *);
+	void *p;
+	int error;
+
+	while (al < alignment) {
+		if (al > SIZE_MAX / 2) {
+			errno = EINVAL;
+			return NULL;
+		}
+		al <<= 1;
+	}
+	error = OBM_NAME(posix_memalign)(&p, al, size);
+	if (error != 0) {
+		errno = error;
+		return NULL;
+	}
+	return p;
+}
+
+OBM_EXPORT void *
+OBM_NAME(valloc)(size_t size)
+{
+	return OBM_NAME(memalign)(MALLOC_PAGESIZE, size);
+}
+
+OBM_EXPORT void *
+OBM_NAME(pvalloc)(size_t size)
+{
+	if (size > SIZE_MAX - MALLOC_PAGEMASK) {
+		if (mopts.malloc_xmalloc)
+			wrterror(getpool(), "out of memory");
+		errno = ENOMEM;
+		return NULL;
+	}
+	size = size == 0 ? MALLOC_PAGESIZE : PAGEROUND(size);
+	return OBM_NAME(memalign)(MALLOC_PAGESIZE, size);
+}
+
+/*
+ * C23 free_sized() and free_aligned_sized(): free() that checks the size
+ * the caller says the object has, as freezero() does (a size larger than
+ * the block aborts; with canaries, larger than the request), and for
+ * free_aligned_sized() also the alignment.
+ */
+static void
+obm_free_checked(void *ptr, size_t sz, size_t alignment, const char *fn)
+{
+	struct dir_info *d;
+	int saved_errno = errno;
+
+	if (ptr == NULL)
+		return;
+	d = getpool();
+	if (d == NULL)
+		wrterror(d, "%s() called before allocation", fn);
+	obm_lock(d->mutex);
+	d->func = fn;
+	if (d->active++) {
+		malloc_recurse(d);
+		return;
+	}
+	if (alignment != 0 && ((alignment & (alignment - 1)) != 0 ||
+	    ((uintptr_t)ptr & (alignment - 1)) != 0))
+		wrterror(d, "pointer %p not aligned to %zu", ptr, alignment);
+	ofree(&d, ptr, 0, 1, sz);
+	d->active--;
+	obm_unlock(d->mutex);
 	errno = saved_errno;
 }
-DEF_WEAK(malloc_dump);
 
-static void
-malloc_exit(void)
+OBM_EXPORT void
+OBM_NAME(free_sized)(void *ptr, size_t size)
 {
-	int save_errno = errno;
-
-	ulog("******** Start dump %s *******\n", __progname);
-	ulog("M=%u I=%d F=%d U=%d J=%d R=%d X=%d C=%#x cache=%u "
-	    "G=%zu\n",
-	    mopts.malloc_mutexes,
-	    mopts.internal_funcs, mopts.malloc_freecheck,
-	    mopts.malloc_freeunmap, mopts.def_malloc_junk,
-	    mopts.malloc_realloc, mopts.malloc_xmalloc,
-	    mopts.chunk_canaries, mopts.def_maxcache,
-	    mopts.malloc_guard);
-
-	malloc_dump();
-	ulog("******** End dump %s *******\n", __progname);
-	errno = save_errno;
+	obm_free_checked(ptr, size, 0, "free_sized");
 }
 
-#endif /* MALLOC_STATS */
+OBM_EXPORT void
+OBM_NAME(free_aligned_sized)(void *ptr, size_t alignment, size_t size)
+{
+	obm_free_checked(ptr, size, alignment, "free_aligned_sized");
+}

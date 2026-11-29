@@ -1,0 +1,46 @@
+# obsdmalloc: project context
+
+## What this is
+- OpenBSD's malloc(3) as a replacement for the system malloc (LD_PRELOAD, or linked in), on Linux (glibc, musl), FreeBSD, NetBSD and Cygwin. Security first, speed second.
+- **Self-contained in four files** (the owner asked for a handful): `obsdmalloc.c`, `obm_random.c`, `obm_port.h`, `obsdmalloc.h`. Do not add an `upstream/` copy of OpenBSD files: the owner said not to keep them. The OpenBSD code is merged and adapted in place. Its copyright notices stay.
+  - `obsdmalloc.c` is OpenBSD `lib/libc/stdlib/malloc.c` rev 1.303, with the MALLOC_STATS code removed and the porting layer around it. It also carries the standard functions OpenBSD has elsewhere or lacks (reallocarray, memalign, valloc, pvalloc, malloc_usable_size, free_sized, free_aligned_sized).
+  - `obm_random.c` is arc4random.c rev 1.58, arc4random_uniform.c rev 1.3 and chacha_private.h rev 1.3, merged. It is hidden: `obm_arc4random*`.
+  - Git history: the first commit has the unmodified OpenBSD files, and the second has ottomalloc's fixes applied. Diff against those to see every change made to OpenBSD's code.
+- Fix markers: `OTTO FIX (#n)` fixes came from ottomalloc (the owner's side-by-side port of the same malloc.c); `OBM FIX (#n)` fixes were made here. SECURITY.md lists them all. Every fix has a test.
+- Separate from ottomalloc (~/dev/Malloc-Implementations-OpenBSD-) and arc4random-musl (~/dev/arc4random-musl). The code was taken from them, but nothing is shared at build time.
+
+## Requirements (from the owner)
+- Self-contained, a handful of C and H files; portable to modern C compilers and libcs; musl must work out of the box. Using mmap is fine. Windows only through Cygwin.
+- **TDD**: write the test first, see it fail for the right reason, implement, then mutation-check it (break the code and confirm the test fails).
+- **gcc and clang (GNU and LLVM tools) equally**; `make gnu-test` and `make llvm-test` must both pass on the host (glibc) and in the Alpine chroot (musl).
+- x86_64 and aarch64 matter. FreeBSD is the bare-metal host; development happens in a Linux VM, so timings there are rough.
+- Resolve every security issue found; never push upstream.
+
+## Design decisions
+- **Names.** Public functions are defined as `OBM_NAME(malloc)` with `OBM_EXPORT`; everything else is hidden (`-fvisibility=hidden`). `-DOBM_PREFIX` exports `obm_*` instead, for the sanitizer and libFuzzer builds (`tests/obm_prefix.h` maps the names).
+- **Init.** `getpool()` returns NULL until `obm_init()` has run. Allocating entry points call `obm_init()` through PROLOGUE, and a constructor also calls it. `obm_init()` checks the page size, calls `_malloc_init(1)` (always multi-pool), publishes `obm_ready` with release ordering, and then registers the fork handlers outside its lock, because pthread_atfork may call malloc. Allocating while setup is in progress aborts.
+- **Locks.** 32 pthread mutexes. The TLS bitmask `obm_held` turns same-thread re-entry into a "recursive call" abort. While the forking thread holds every lock (`obm_forking`), its lock calls are no-ops, so fork handlers that allocate still work.
+- **TLS** is initial-exec (`OBM_TLS`): the general model may allocate in `__tls_get_addr`. dlopen() of the library is unsupported.
+- **Diagnostics** go through `obm_errf()`/`obm_verrf()`: stack buffer and write(2), no stdio, no allocation.
+- **Options** live in the PROT_READ `mopts` page; they include `map_noreplace` (the probed mmap flags) and `canary_key`. The sources: `/etc/obsdmalloc.conf` (`OBM_MALLOC_CONF`), regular files only, opened O_NONBLOCK; then `OBSDMALLOC_OPTIONS` (not when setuid); then the weak `malloc_options` (a preloaded program needs `-rdynamic` to export it).
+- **In-place realloc** uses `mopts.map_noreplace`: MAP_FIXED|MAP_EXCL on FreeBSD; MAP_FIXED|MAP_FIXED_NOREPLACE on Linux after a probe; 0 elsewhere, which makes the address a hint (pages mapped elsewhere are unmapped: OBM FIX #1).
+- **Canary bytes** are `canary_byte(addr)`, a keyed mix of their address (OBM FIX #2), never 0 or junk.
+- **MAP_CONCEAL** becomes `OBM_MAP_CONCEAL`, which must be non-zero (malloc.c recognises the conceal pool by it): MAP_NOCORE on FreeBSD; on Linux a private bit that obm_mmap() turns into MADV_DONTDUMP.
+- **Page size** is fixed at build time (`OBM_PAGE_SHIFT`, 12 to 16) and checked at startup.
+
+## Testing
+- `make test`:
+  - `tests/obmtest` runs four times: preloaded, linked statically, the pattern-init build, and the hint-only build (`-DOBM_NO_NOREPLACE`);
+  - random_test runs normally and with the fallback forced;
+  - then opts_global, conf_test, check_pagesize, check_exports, cxx_test, a fuzz_ops run with the library preloaded, replays of `tests/regressions/`, and real programs preloaded.
+- `./tests/obmtest -t name ...` runs selected tests, checked against the table; `./tests/obmtest name` runs one test in-process.
+- `make fuzz` (ASan+UBSan), `make tsan`, and `make fuzz-libfuzzer CC=clang` all use the OBM_PREFIX build.
+- Alpine (musl), without sudo. The chroot only sees the repo through a private bind mount, and it needs its own /proc (two tests read /proc/self):
+  `unshare -r -m -p -f /bin/sh -c 'mount --bind /home/dumas777 /home/dumas777/alpine-chroot/home/dumas777 && mount -t proc proc /home/dumas777/alpine-chroot/proc && chroot /home/dumas777/alpine-chroot /bin/sh -c ". /etc/profile; cd /home/dumas777/dev/obsdmalloc; make gnu-test"'`
+  Do the same for `llvm-test`. `gnu-test` and `llvm-test` start with `make clean`, so binaries from the host and the chroot never mix. Never build from both at once.
+- Avoid `rm -rf` and removals of variable paths, in scripts too (`tests/preload_programs.sh` deliberately deletes nothing).
+
+## Open items
+- Not run on FreeBSD (bare-metal host), NetBSD, Cygwin, aarch64, or 16K/64K-page kernels.
+- `tests/suid.c` is manual (needs root).
+- The page size is compile-time; a build that adapts at run time (several page sizes in one library) would help aarch64 distributions.
