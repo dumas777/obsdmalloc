@@ -47,10 +47,16 @@ OBM_WRONG_SHIFT != $(PAGE_SHIFT_CMD) | awk '{ print $$1 == 12 ? 13 : 12 }'
 OBM_RANDOM_DEF != [ -n "$(OBM_SYSTEM_ARC4RANDOM)" ] && \
 		echo "-DOBM_SYSTEM_ARC4RANDOM=$(OBM_SYSTEM_ARC4RANDOM)" || true
 
+# Compiler hardening for the library (gcc and clang both have these).
+# Override with HARDEN_CFLAGS= to build without.
+HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
+		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+HARDEN_ON !=	[ -n "$(HARDEN_CFLAGS)" ] && echo 1 || echo 0
+
 # The allocator type-puns pointers, hence no strict aliasing.
 OBM_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-fno-builtin -Wall -DOBM_PAGE_SHIFT=$(OBM_PAGE_SHIFT) \
-		$(OBM_RANDOM_DEF)
+		$(OBM_RANDOM_DEF) $(HARDEN_CFLAGS)
 # variants built with the other generator forced
 SYSRANDOM =	-UOBM_SYSTEM_ARC4RANDOM -DOBM_SYSTEM_ARC4RANDOM=1
 EMBRANDOM =	-UOBM_SYSTEM_ARC4RANDOM -DOBM_SYSTEM_ARC4RANDOM=0
@@ -131,16 +137,26 @@ tests/obmtest: tests/obmtest.c obsdmalloc.h
 	    $(TEST_LIBS)
 
 # the same suite with the library linked in: static replacement
-tests/obmtest_static: tests/obmtest.c obsdmalloc.h libobsdmalloc.a
+# The test hooks (obm_test_*) exist only in this archive, never in the
+# installed library.
+tests/libobm_hooks.a: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_TEST_HOOKS \
+	    -c obsdmalloc.c -o tests/obsdmalloc_hooks.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_TEST_HOOKS \
+	    -c obm_random.c -o tests/obm_random_hooks.o
+	rm -f $@
+	$(AR) rcs $@ tests/obsdmalloc_hooks.o tests/obm_random_hooks.o
+
+tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/libobm_hooks.a
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
-	    libobsdmalloc.a $(TEST_LIBS)
+	    tests/libobm_hooks.a $(TEST_LIBS)
+
+# ... and in a fully static program (-static), where the toolchain can
+tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/libobm_hooks.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -static -o $@ \
+	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
 # -rdynamic: export malloc_options although no linked library refers to it
-# ... and in a fully static program (-static), where the toolchain can
-tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h libobsdmalloc.a
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -static -o $@ \
-	    tests/obmtest.c libobsdmalloc.a $(TEST_LIBS)
-
 tests/opts_global: tests/opts_global.c obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -rdynamic -o $@ \
 	    tests/opts_global.c
@@ -251,6 +267,8 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
 	    ./tests/pagesize_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_build.sh libobsdmalloc.so libobsdmalloc.a \
+	    $(HARDEN_ON) || rc=1; \
 	LD_PRELOAD=$$lib ./tests/cxx_test || rc=1; \
 	if LD_PRELOAD=$$lib ./tests/fuzz_ops -j 4 -t 3 \
 	    -o tests/fuzz-crash-preload.bin >/dev/null 2>&1; \
@@ -289,7 +307,8 @@ llvm-test:
 #   OBSDMALLOC_OPTIONS=<options> ./tests/fuzz_ops_san <file>
 # Inputs that ever found a bug go into tests/regressions/.
 
-SAN =		-fsanitize=address,undefined -fno-sanitize-recover=all \
+SAN =		-U_FORTIFY_SOURCE -fsanitize=address,undefined \
+		-fno-sanitize-recover=all \
 		-fno-omit-frame-pointer
 FUZZ_SECS =	30
 FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
@@ -310,7 +329,8 @@ fuzz: tests/fuzz_ops_san
 	done; exit $$rc
 
 tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
-	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_PREFIX \
+	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) \
+	    -U_FORTIFY_SOURCE -DOBM_PREFIX \
 	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
 
 tsan: tests/fuzz_ops_tsan
@@ -318,7 +338,7 @@ tsan: tests/fuzz_ops_tsan
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
-	    $(OBM_CFLAGS) -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
+	    $(OBM_CFLAGS) -U_FORTIFY_SOURCE -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
 	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
 
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
@@ -328,10 +348,10 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 # --- install -------------------------------------------------------------
 
 install: all
-	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
-	cp obsdmalloc.h $(DESTDIR)$(PREFIX)/include/
-	cp libobsdmalloc.a libobsdmalloc.so.$(SOVERSION) \
-	    $(DESTDIR)$(PREFIX)/lib/
+	install -d -m 755 $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
+	install -m 644 obsdmalloc.h $(DESTDIR)$(PREFIX)/include/
+	install -m 644 libobsdmalloc.a $(DESTDIR)$(PREFIX)/lib/
+	install -m 755 libobsdmalloc.so.$(SOVERSION) $(DESTDIR)$(PREFIX)/lib/
 	ln -sf libobsdmalloc.so.$(SOVERSION) \
 	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so
 
@@ -340,7 +360,8 @@ clean:
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
-	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic
+	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
+	    tests/libobm_hooks.a
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi

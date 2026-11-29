@@ -32,7 +32,7 @@ HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 # check: "runner:t1,t2"   tests/obmtest -t ..., library preloaded
 #        "static:t1,t2"   tests/obmtest.c linked with the mutant objects
 #        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
-#        "conf", "pagesize", "opts_global", "exports",
+#        "conf", "pagesize", "opts_global", "exports", "build",
 #        "random", "random_fallback"
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
@@ -78,15 +78,10 @@ MUTANTS = [
      [('''		(void)pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
 		    obm_atfork_child);''', '')],
      'runner:fork_threads', []),
-    ('fork_nolock', 'obsdmalloc.c',
-     [('''	if (obm_forking)
-		return;
-	if (obm_held & bit)''', '''	if (obm_held & bit)''')],
-     'static:fork_handlers_allocate', []),
     ('pool_index_check', 'obsdmalloc.c',
      [('\tif ((u_int)n >= OBM_MAX_POOLS)\n\t\twrterror(NULL, "bad pool index %d", n);',
        '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
-     'static:static_pool_index_high,static_pool_index_negative', []),
+     'static:static_pool_index_high,static_pool_index_negative,static_pool_index_huge', []),
     ('conf_nonblock', 'obsdmalloc.c',
      [('O_RDONLY | O_CLOEXEC | O_NONBLOCK |', 'O_RDONLY | O_CLOEXEC |')],
      'conf', []),
@@ -122,10 +117,10 @@ MUTANTS = [
      [('mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;',
        'mopts.reservoir_wiped = 1;'),
       ('\tobm_reservoirs_forked();\n', '')],
-     'runner:fork_random_diverges,raw_clone_random_diverges', []),
+     'runner:fork_random_diverges,raw_clone_random_diverges,fork_first_choices', []),
     ('pool_rng_nopid', 'obsdmalloc.c',
-     [('\t\tif (r->pid != pid) {\t/* new, or a child the handlers missed */',
-       '\t\tif (r->pid == 0) {')],
+     [('\t\tif (r->pid != pid) {\n\t\t\tobm_explicit_bzero(r, sizeof(*r));',
+       '\t\tif (r->pid == 0) {\n\t\t\tobm_explicit_bzero(r, sizeof(*r));')],
      'runner:raw_clone_random_diverges', HINTONLY),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
@@ -137,6 +132,56 @@ MUTANTS = [
      [('\tchar\t\tpad[OBM_CACHELINE];\n', ''),
       ('    __attribute__((__aligned__(OBM_CACHELINE))) = {', ' = {')],
      'static:no_false_sharing', []),
+    # found by the final security review
+    ('fork_holds_locks', 'obsdmalloc.c',
+     [('\tpthread_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use',
+       '\tpthread_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
+       '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
+     'runner:fork_stdio', []),
+    ('fork_no_replace', 'obsdmalloc.c',
+     [('\tif (lost != 0 && obm_is_ready()) {', '\tif (0) {')],
+     'static:static_fork_busy_pool_realloc', []),
+    ('fork_batch_inherited', 'obsdmalloc.c',
+     [('mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;',
+       'mopts.reservoir_wiped = 1;'),
+      ('\tobm_reservoirs_forked();\n', '')],
+     'runner:fork_first_choices', []),
+    ('pool_index_swap', 'obsdmalloc.c',
+     [('\tif (mopts.malloc_pool[n] != d)\n\t\twrterror(NULL, "bad pool index %d", n);',
+       '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
+     'static:static_pool_index_swapped', []),
+    ('recalloc_same_unchecked', 'obsdmalloc.c',
+     [('\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
+       '\t\tif (sz <= MALLOC_MAXCHUNK) {',
+       '\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
+       '\t\tif (0) {')],
+     'runner:recallocarray_same_freed_small,recallocarray_same_freed_large', []),
+    ('aligned_no_canary', 'obsdmalloc.c',
+     [('\t\t\tr->req = reqsz + 1;\n\t\t\tfill_canary(p, reqsz, PAGEROUND(pof2));',
+       '\t\t\t(void)r;')],
+     'runner:aligned_canary_64_3000', []),
+    ('realloc_interior', 'obsdmalloc.c',
+     [('\t} else if (!MALLOC_MOVE_COND(oldsz) ? r->p != p :\n\t    p != MALLOC_MOVE(r->p, oldsz)) {',
+       '\t} else if (0) {')],
+     'runner:realloc_large_interior_shrink', []),
+    ('realloc_copies_canary', 'obsdmalloc.c',
+     [('\t\tdatasz = info->bits[info->offset + chunknum];', '\t\tdatasz = oldsz;')],
+     'runner:realloc_no_canary_leak', []),
+    ('chunk_grow_shows_canary', 'obsdmalloc.c',
+     [('\t\t\thide_canary(p, datasz, B2SIZE(info->bucket));\n', '')],
+     'runner:realloc_no_canary_leak', []),
+    ('cancel_in_error', 'obsdmalloc.c',
+     [('\t(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);\n\tif (in_error++ == 0) {',
+       '\tif (in_error++ == 0) {')],
+     'runner:cancel_during_error', []),
+    ('conf_writable', 'obsdmalloc.c',
+     [('\t    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {', '\t    0) {')],
+     'conf', []),
+    ('aligned_zero', 'obsdmalloc.c',
+     [('\tif (check_align && (alignment == 0 ||', '\tif (check_align && alignment != 0 && (0 ||')],
+     'runner:free_aligned_sized_zero', []),
+    ('hooks_shipped', 'obsdmalloc.c',
+     [('#ifdef OBM_TEST_HOOKS\n', '#if 1\n')], 'build', []),
     # bugs planted for the fuzzer
     ('fuzz_valloc', 'obsdmalloc.c',
      [('return OBM_NAME(memalign)(MALLOC_PAGESIZE, size);\n}\n\nOBM_EXPORT void *\n'
@@ -193,6 +238,8 @@ def shared(name, objs, tag=''):
 
 
 def check(name, path, edits, how, extra):
+    if how.startswith('static:'):
+        extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
                      ['-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
@@ -221,6 +268,10 @@ def check(name, path, edits, how, extra):
     if how == 'opts_global':
         return run(['./tests/opts_global'],
                    {'LD_PRELOAD': shared(name, objs)}) != 0
+    if how == 'build':
+        a = os.path.join(OUT, 'lib%s.a' % name)
+        sh(shlex.split(os.environ.get('AR', 'ar')) + ['rcs', a] + objs)
+        return run(['sh', 'tests/check_build.sh', shared(name, objs), a, '0']) != 0
     if how == 'exports':
         return run(['sh', 'tests/check_exports.sh', shared(name, objs)]) != 0
     if how in ('random', 'random_fallback'):

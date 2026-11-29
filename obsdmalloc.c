@@ -258,7 +258,15 @@ obm_read_conf(char *buf, size_t *lenp)
 	    O_NOCTTY);
 	if (fd < 0)
 		return -1;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+	/*
+	 * Only a regular file (OTTO FIX #4), owned by root or by this
+	 * program's effective user, and not writable by group or others:
+	 * otherwise any local user could weaken every program, setuid ones
+	 * included.
+	 */
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
+	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
 		close(fd);
 		return -1;
 	}
@@ -355,7 +363,12 @@ obm_probe_noreplace(void)
 #define MALLOC_MAXCHUNK		(1 << MALLOC_MAXSHIFT)
 #define MALLOC_MAXCACHE		256
 #define MALLOC_DELAYED_CHUNK_MASK	15
-#define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / sizeof(struct region_info))
+/*
+ * A power of two (the region table is a hash table that needs one): with
+ * the req field a region_info is 24 bytes, so a page / sizeof would not
+ * be.  Entries are at most 32 bytes (checked below).
+ */
+#define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / 32)
 #define MALLOC_DEFAULT_CACHE	64
 #define MALLOC_CHUNK_LISTS	4
 #define CHUNK_CHECK_LENGTH	32
@@ -401,7 +414,19 @@ obm_probe_noreplace(void)
 struct region_info {
 	void *p;		/* page; low bits used to mark chunks */
 	uintptr_t size;		/* size for pages, or chunk_info pointer */
+	/*
+	 * OBM FIX (#7): an aligned block laid out as a whole page but asked
+	 * for less records its requested size here, plus 1, with canaries
+	 * on: the canary goes right after it.  0 otherwise.
+	 */
+	size_t req;
 };
+
+_Static_assert(sizeof(struct region_info) <= 32,
+    "MALLOC_INITIAL_REGIONS assumes region_info is at most 32 bytes");
+
+/* The size a large block was asked for (without the guard). */
+#define REQSIZE(r, sz)	((r)->req ? (r)->req - 1 : (sz) - mopts.malloc_guard)
 
 OBM_LIST_HEAD(chunk_head, chunk_info);
 
@@ -433,7 +458,6 @@ struct dir_info {
 	struct region_info *r;		/* region slots */
 	size_t regions_total;		/* number of region slots */
 	size_t regions_free;		/* number of free slots */
-	size_t rbytesused;		/* random bytes used */
 	const char *func;		/* current function */
 	int malloc_junk;		/* junk fill? */
 	int mmap_flag;			/* extra flag for mmap */
@@ -445,7 +469,6 @@ struct dir_info {
 	struct chunk_head chunk_dir[BUCKETS + 1][MALLOC_CHUNK_LISTS];
 					/* delayed free chunk slots */
 	void *delayed_chunks[MALLOC_DELAYED_CHUNK_MASK + 1];
-	u_char rbytes[32];		/* random bytes */
 					/* free pages cache */
 	struct smallcache smallcache[MAX_SMALLCACHEABLE_SIZE];
 	size_t bigcache_used;
@@ -533,20 +556,34 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * deadlocking (OTTO FIX #8).  Upstream's own check (d->active) only runs
  * after the lock is taken.
  *
- * obm_forking is set on the thread that is calling fork(), between the
- * fork handlers that take and release every lock.  That thread then owns
- * all of them, so its locking becomes a no-op: fork handlers that run
- * after ours (and may allocate) still can.
+ * fork() takes none of these locks (OBM FIX #4).  The C library takes
+ * its own internal locks inside fork(), after the fork handlers have
+ * run, and it calls malloc while holding them: getline() holds its
+ * stream's lock, fflush(NULL) the stream list lock, NSS its database
+ * lock.  A fork handler that held the pool locks closed a cycle with
+ * those and deadlocked (glibc and musl alike).  Instead, each pool's
+ * "busy" flag is set while its lock is held, and a fork child replaces
+ * every pool that was busy at the moment of the fork (its state may be
+ * half-updated) with a fresh one: see obm_atfork_child().
+ *
+ * The flag is set after the lock is taken and before anything in the
+ * pool changes, and cleared after the last change and before unlock,
+ * with release ordering.  A child (which sees memory page by page as it
+ * was when fork copied it, other threads' later writes going to their
+ * own copies) therefore sees either busy, or a pool no one is changing.
  */
-/* Each mutex alone on its cache line: see OBM_CACHELINE. */
+/* Each mutex and its flag alone on a cache line: see OBM_CACHELINE. */
 union obm_mutex {
-	pthread_mutex_t	m;
+	struct {
+		pthread_mutex_t	m;
+		atomic_int	busy;		/* the lock is held */
+	} s;
 	char		pad[OBM_CACHELINE];
 };
-_Static_assert(sizeof(pthread_mutex_t) <= OBM_CACHELINE,
+_Static_assert(sizeof(((union obm_mutex *)0)->s) <= OBM_CACHELINE,
     "pthread_mutex_t is larger than OBM_CACHELINE");
 
-#define OBM_MI		{ PTHREAD_MUTEX_INITIALIZER }
+#define OBM_MI		{ { PTHREAD_MUTEX_INITIALIZER, 0 } }
 #define OBM_MUTEX4	OBM_MI, OBM_MI, OBM_MI, OBM_MI
 static union obm_mutex obm_mutexes[OBM_MAX_POOLS]
     __attribute__((__aligned__(OBM_CACHELINE))) = {
@@ -558,7 +595,13 @@ static union obm_mutex obm_mutexes[OBM_MAX_POOLS]
 #endif
 
 static OBM_TLS uint32_t obm_held;
-static OBM_TLS int obm_forking;
+
+/*
+ * Pools replaced in a fork child because they were busy at the fork (bit
+ * n: pool n): memory from the old ones may still be in use, and is only
+ * ever leaked.  0 in a process that never had to.
+ */
+static uint32_t obm_lost;
 
 /*
  * OBM FIX (#3): the index comes from the pool descriptor (d->mutex),
@@ -579,24 +622,43 @@ obm_lock(int n)
 
 	obm_check_index(n);
 	bit = (uint32_t)1 << n;
-	if (obm_forking)
-		return;
 	if (obm_held & bit)
 		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
 		    "recursive call");
 	obm_held |= bit;
-	pthread_mutex_lock(&obm_mutexes[n].m);
+	pthread_mutex_lock(&obm_mutexes[n].s.m);
+	atomic_store_explicit(&obm_mutexes[n].s.busy, 1, memory_order_relaxed);
+	atomic_thread_fence(memory_order_release);	/* busy, then changes */
+}
+
+/*
+ * OBM FIX (#3): ... and a pool's index must be its own: another valid
+ * index would make two pools share a lock and a random generator.  The
+ * table of pools is in the read-only options page.
+ */
+static inline int
+obm_pool_index(struct dir_info *d)
+{
+	int n = d->mutex;
+
+	obm_check_index(n);
+	if (mopts.malloc_pool[n] != d)
+		wrterror(NULL, "bad pool index %d", n);
+	return n;
 }
 
 static inline void
 obm_unlock(int n)
 {
 	obm_check_index(n);
-	if (obm_forking)
-		return;
-	pthread_mutex_unlock(&obm_mutexes[n].m);
+	/* the changes, then not busy */
+	atomic_store_explicit(&obm_mutexes[n].s.busy, 0, memory_order_release);
+	pthread_mutex_unlock(&obm_mutexes[n].s.m);
 	obm_held &= ~((uint32_t)1 << n);
 }
+
+#define obm_lock_pool(d)	obm_lock(obm_pool_index(d))
+#define obm_unlock_pool(d)	obm_unlock(obm_pool_index(d))
 
 /*
  * Random bytes for the pools.  Upstream refills each pool's 32-byte
@@ -617,8 +679,16 @@ obm_unlock(int n)
  */
 struct obm_reservoir {
 	pid_t		pid;		/* owner, if the kernel can't wipe */
+	/*
+	 * OBM FIX (#5): upstream keeps this batch in the pool descriptor,
+	 * which fork copies: every fork child began by making its parent's
+	 * next random choices.  Here it is wiped with the rest (left == 0:
+	 * empty).
+	 */
+	u_char		left;		/* unused bytes at the end of rbytes */
+	u_char		rbytes[32];	/* the batch getrbyte() hands out */
 	struct obm_rng	rng;
-};
+} __attribute__((__aligned__(OBM_CACHELINE)));
 
 #define OBM_RESERVOIRS_SIZE \
 	PAGEROUND(OBM_MAX_POOLS * sizeof(struct obm_reservoir))
@@ -641,9 +711,13 @@ obm_reservoir_setup(void)
 	mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;
 }
 
-/* n random bytes for pool i; the caller holds pool i's lock. */
-static void
-obm_pool_random(int i, void *buf, size_t n)
+/*
+ * Pool i's random state; the caller holds pool i's lock.  Where the
+ * kernel can't wipe it in fork children, it is discarded when this is
+ * not the process that filled it (a child the fork handler missed).
+ */
+static struct obm_reservoir *
+obm_pool_reservoir(int i)
 {
 	struct obm_reservoir *r;
 
@@ -652,11 +726,18 @@ obm_pool_random(int i, void *buf, size_t n)
 	if (!mopts.reservoir_wiped) {
 		pid_t pid = getpid();
 
-		if (r->pid != pid) {	/* new, or a child the handlers missed */
-			obm_explicit_bzero(&r->rng, sizeof(r->rng));
+		if (r->pid != pid) {
+			obm_explicit_bzero(r, sizeof(*r));
 			r->pid = pid;
 		}
 	}
+	return r;
+}
+
+/* n random bytes from r's own generator. */
+static void
+obm_pool_fill(struct obm_reservoir *r, void *buf, size_t n)
+{
 	if (obm_rng_buf(&r->rng, buf, n))
 		atomic_fetch_add_explicit(&obm_random_refills, 1,
 		    memory_order_relaxed);
@@ -670,6 +751,11 @@ obm_reservoirs_forked(void)
 		obm_explicit_bzero(mopts.reservoir, OBM_RESERVOIRS_SIZE);
 }
 
+/*
+ * Test hooks: only in the test builds (-DOBM_TEST_HOOKS), never in the
+ * library as installed.  They read and change internals.
+ */
+#ifdef OBM_TEST_HOOKS
 /*
  * Test hook (hidden): the number of pools, and for pool i (if 0 <= i <
  * that) the address of its mutex and the span of its descriptor in use.
@@ -685,7 +771,7 @@ obm_test_pool_layout(int i, uintptr_t *out)
 		return 0;
 	if (i >= 0 && (u_int)i < mopts.malloc_mutexes) {
 		d = mopts.malloc_pool[i];
-		out[0] = (uintptr_t)&obm_mutexes[d->mutex].m;
+		out[0] = (uintptr_t)&obm_mutexes[d->mutex].s.m;
 		out[1] = (uintptr_t)d;
 		out[2] = (uintptr_t)&d->canary2 + sizeof(d->canary2);
 	}
@@ -702,6 +788,24 @@ obm_test_set_pool_index(int i, int value)
 		mopts.malloc_pool[i]->mutex = value;
 }
 
+/*
+ * Test hook (hidden): mark the calling thread's pool busy (on = 1), as
+ * if another thread were inside it, or not (0).
+ */
+OBM_HIDDEN void	obm_test_mark_busy(int);
+
+void
+obm_test_mark_busy(int on)
+{
+	struct dir_info *d;
+
+	if (!obm_is_ready())
+		return;
+	d = mopts.malloc_pool[1 + obm_thread_id() % (mopts.malloc_mutexes - 1)];
+	atomic_store_explicit(&obm_mutexes[d->mutex].s.busy, on,
+	    memory_order_release);
+}
+
 /* Test hook (hidden): how often the pools drew from the generator. */
 OBM_HIDDEN unsigned long	obm_test_random_refills(void);
 
@@ -710,6 +814,7 @@ obm_test_random_refills(void)
 {
 	return atomic_load_explicit(&obm_random_refills, memory_order_relaxed);
 }
+#endif /* OBM_TEST_HOOKS */
 
 
 /* low bits of r->p determine size: 0 means >= page size and r->size holding
@@ -766,7 +871,13 @@ wrterror(struct dir_info *d, const char *msg, ...)
 {
 	static OBM_TLS int	in_error;
 	va_list		ap;
+	int		cancel;
 
+	/*
+	 * write(2) is a cancellation point: a pending request must not end
+	 * the thread here, with a pool lock held and the error ignored.
+	 */
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
 	if (in_error++ == 0) {
 		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
 		    (d != NULL && d->func) ? d->func : "unknown");
@@ -778,23 +889,19 @@ wrterror(struct dir_info *d, const char *msg, ...)
 	abort();
 }
 
-static void
-rbytes_init(struct dir_info *d)
-{
-	obm_pool_random(d->mutex, d->rbytes, sizeof(d->rbytes));
-	/* add 1 to account for using d->rbytes[0] */
-	d->rbytesused = 1 + d->rbytes[0] % (sizeof(d->rbytes) / 2);
-}
-
+/* Pool d's next random byte; the caller holds d's lock. */
 static inline u_char
 getrbyte(struct dir_info *d)
 {
-	u_char x;
+	struct obm_reservoir *r = obm_pool_reservoir(obm_pool_index(d));
 
-	if (d->rbytesused >= sizeof(d->rbytes))
-		rbytes_init(d);
-	x = d->rbytes[d->rbytesused++];
-	return x;
+	if (r->left == 0) {
+		obm_pool_fill(r, r->rbytes, sizeof(r->rbytes));
+		/* as upstream: skip a random number of bytes (at least 1) */
+		r->left = sizeof(r->rbytes) - (1 + r->rbytes[0] %
+		    (sizeof(r->rbytes) / 2));
+	}
+	return r->rbytes[sizeof(r->rbytes) - r->left--];
 }
 
 static void
@@ -950,7 +1057,6 @@ omalloc_poolinit(struct dir_info *d, int mmap_flag)
 	u_int i, j;
 
 	d->r = NULL;
-	d->rbytesused = sizeof(d->rbytes);
 	d->regions_free = d->regions_total = 0;
 	for (i = 0; i <= BUCKETS; i++) {
 		OBM_LIST_INIT(&d->chunk_info_list[i]);
@@ -1032,6 +1138,7 @@ insert(struct dir_info *d, void *p, size_t sz)
 	}
 	d->r[index].p = p;
 	d->r[index].size = sz;
+	d->r[index].req = 0;
 	d->regions_free--;
 	return 0;
 }
@@ -1075,6 +1182,7 @@ delete(struct dir_info *d, struct region_info *ri)
 	for (;;) {
 		d->r[i].p = NULL;
 		d->r[i].size = 0;
+		d->r[i].req = 0;
 		j = i;
 		for (;;) {
 			i = (i - 1) & mask;
@@ -1750,14 +1858,57 @@ malloc_recurse(struct dir_info *d)
 		wrterror(d, "recursive call");
 	}
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	errno = EDEADLK;
+}
+
+/*
+ * Set up pool descriptor d as pool i (0: the conceal pool).  Split out of
+ * _malloc_init() so that a fork child can set up fresh pools too.
+ */
+static void
+omalloc_poolsetup(struct dir_info *d, u_int i)
+{
+	u_int j;
+
+	if (i == 0) {
+		omalloc_poolinit(d, OBM_MAP_CONCEAL);
+		d->malloc_junk = 2;
+		d->bigcache_size = 0;
+		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++)
+			d->smallcache[j].max = 0;
+	} else {
+		size_t sz = 0;
+
+		omalloc_poolinit(d, 0);
+		d->malloc_junk = mopts.def_malloc_junk;
+		d->bigcache_size = mopts.def_maxcache;
+		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+			d->smallcache[j].max =
+			    mopts.def_maxcache >> (j / 8);
+			sz += d->smallcache[j].max * sizeof(void *);
+		}
+		sz += d->bigcache_size * sizeof(struct bigcache);
+		if (sz > 0) {
+			void *p = MMAP(sz, 0);
+			if (p == MAP_FAILED)
+				wrterror(NULL,
+				    "malloc_init mmap2 failed");
+			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+				d->smallcache[j].pages = p;
+				p = (char *)p + d->smallcache[j].max *
+				    sizeof(void *);
+			}
+			d->bigcache = p;
+		}
+	}
+	d->mutex = i;
 }
 
 static void
 _malloc_init(int from_rthreads)
 {
-	u_int i, j, nmutexes;
+	u_int i, nmutexes;
 	struct dir_info *d;
 
 	obm_lock(1);
@@ -1802,38 +1953,7 @@ _malloc_init(int from_rthreads)
 		d->malloc_mt = from_rthreads;
 		if (d->canary1 == ~d->canary2)
 			continue;
-		if (i == 0) {
-			omalloc_poolinit(d, OBM_MAP_CONCEAL);
-			d->malloc_junk = 2;
-			d->bigcache_size = 0;
-			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++)
-				d->smallcache[j].max = 0;
-		} else {
-			size_t sz = 0;
-
-			omalloc_poolinit(d, 0);
-			d->malloc_junk = mopts.def_malloc_junk;
-			d->bigcache_size = mopts.def_maxcache;
-			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
-				d->smallcache[j].max =
-				    mopts.def_maxcache >> (j / 8);
-				sz += d->smallcache[j].max * sizeof(void *);
-			}
-			sz += d->bigcache_size * sizeof(struct bigcache);
-			if (sz > 0) {
-				void *p = MMAP(sz, 0);
-				if (p == MAP_FAILED)
-					wrterror(NULL,
-					    "malloc_init mmap2 failed");
-				for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
-					d->smallcache[j].pages = p;
-					p = (char *)p + d->smallcache[j].max *
-					    sizeof(void *);
-				}
-				d->bigcache = p;
-			}
-		}
-		d->mutex = i;
+		omalloc_poolsetup(d, i);
 	}
 
 	obm_unlock(1);
@@ -1845,7 +1965,7 @@ _malloc_init(int from_rthreads)
 		obm_init();		\
 		d = (p);		\
 	}				\
-	obm_lock(d->mutex);		\
+	obm_lock_pool(d);		\
 	d->func = fn;			\
 	if (d->active++) {		\
 		malloc_recurse(d);	\
@@ -1854,7 +1974,7 @@ _malloc_init(int from_rthreads)
 
 #define EPILOGUE()				\
 	d->active--;				\
-	obm_unlock(d->mutex);		\
+	obm_unlock_pool(d);		\
 	if (r == NULL && mopts.malloc_xmalloc)	\
 		wrterror(d, "out of memory");	\
 	if (r != NULL)				\
@@ -1888,7 +2008,7 @@ OBM_NAME(malloc_conceal)(size_t size)
 
 static struct region_info *
 findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
-    const char ** saved_function)
+    const char ** saved_function, int lost_ok)
 {
 	struct dir_info *pool = argpool;
 	struct region_info *r = find(pool, p);
@@ -1908,9 +2028,9 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 			u_int j = (argpool->mutex + i) & (nmutexes - 1);
 
 			pool->active--;
-			obm_unlock(pool->mutex);
+			obm_unlock_pool(pool);
 			pool = mopts.malloc_pool[j];
-			obm_lock(pool->mutex);
+			obm_lock_pool(pool);
 			pool->active++;
 			r = find(pool, p);
 			if (r != NULL) {
@@ -1918,6 +2038,23 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 				pool->func = func;
 				break;
 			}
+		}
+		if (r == NULL && obm_lost) {
+			/*
+			 * OBM FIX (#4): in a fork child, p may belong to a
+			 * pool set aside at the fork.  free() leaks it (the
+			 * caller asked with lost_ok); nothing else can work
+			 * without that pool's metadata.
+			 */
+			if (lost_ok) {
+				*saved_function = pool->func;
+				pool->func = func;
+				*foundpool = pool;
+				return NULL;
+			}
+			pool->func = func;
+			wrterror(pool, "%p: from a pool that was busy at "
+			    "fork(), or bogus", p);
 		}
 		if (r == NULL) {
 			pool->func = func;	/* OTTO FIX (#10) */
@@ -1952,7 +2089,14 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	const char *saved_function;
 	size_t sz;
 
-	r = findpool(p, *argpool, &pool, &saved_function);
+	r = findpool(p, *argpool, &pool, &saved_function, 1);
+	if (r == NULL) {		/* OBM FIX (#4): leaked, see findpool */
+		if (*argpool != pool) {
+			pool->func = saved_function;
+			*argpool = pool;
+		}
+		return;
+	}
 
 	REALSIZE(sz, r);
 	if (pool->mmap_flag) {
@@ -1981,18 +2125,17 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 					wrterror(pool, "chunk size %zu < %zu",
 					    sz, argsz);
 			}
-		} else if (sz - mopts.malloc_guard < argsz) {
+		} else if (REQSIZE(r, sz) < argsz) {	/* OBM FIX (#7) */
 			wrterror(pool, "recorded size %zu < %zu",
-			    sz - mopts.malloc_guard, argsz);
+			    REQSIZE(r, sz), argsz);
 		}
 	}
 	if (sz > MALLOC_MAXCHUNK) {
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			if (mopts.chunk_canaries)
-				validate_canary(pool, p,
-				    sz - mopts.malloc_guard,
+			if (mopts.chunk_canaries)	/* OBM FIX (#7) */
+				validate_canary(pool, p, REQSIZE(r, sz),
 				    PAGEROUND(sz - mopts.malloc_guard));
 		} else {
 			/* shifted towards the end */
@@ -2090,7 +2233,7 @@ OBM_NAME(free)(void *ptr)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "free() called before allocation");
-	obm_lock(d->mutex);
+	obm_lock_pool(d);
 	d->func = "free";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -2098,7 +2241,7 @@ OBM_NAME(free)(void *ptr)
 	}
 	ofree(&d, ptr, 0, 0, 0);
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	errno = saved_errno;
 }
 
@@ -2115,7 +2258,7 @@ OBM_NAME(freezero)(void *ptr, size_t sz)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "freezero() called before allocation");
-	obm_lock(d->mutex);
+	obm_lock_pool(d);
 	d->func = "freezero";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -2123,8 +2266,27 @@ OBM_NAME(freezero)(void *ptr, size_t sz)
 	}
 	ofree(&d, ptr, 1, 1, sz);
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	errno = saved_errno;
+}
+
+/*
+ * OBM FIX (#9): a block that grows or moves in place would make its old
+ * canary readable as data, and a canary that can be read can be forged
+ * (it depends only on its address and the key).  Overwrite it with junk
+ * first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
+ */
+static inline void
+hide_canary(void *p, size_t from, size_t end)
+{
+	size_t n;
+
+	if (!mopts.chunk_canaries || from >= end)
+		return;
+	n = end - from;
+	if (n > CHUNK_CHECK_LENGTH)
+		n = CHUNK_CHECK_LENGTH;
+	memset((char *)p + from, SOME_JUNK, n);
 }
 
 static void *
@@ -2134,7 +2296,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 	struct dir_info *pool;
 	const char *saved_function;
 	struct chunk_info *info = NULL;
-	size_t oldsz, goldsz, gnewsz;
+	size_t oldsz, goldsz, gnewsz, datasz;
 	void *q, *ret;
 	uint32_t chunknum = 0;
 	int forced;
@@ -2147,7 +2309,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		return  NULL;
 	}
 
-	r = findpool(p, *argpool, &pool, &saved_function);
+	r = findpool(p, *argpool, &pool, &saved_function, 0);
 
 	REALSIZE(oldsz, r);
 	if (oldsz <= MALLOC_MAXCHUNK) {
@@ -2156,6 +2318,13 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			info = (struct chunk_info *)r->size;
 			chunknum = find_chunknum(pool, info, p, 0);
 		}
+	} else if (!MALLOC_MOVE_COND(oldsz) ? r->p != p :
+	    p != MALLOC_MOVE(r->p, oldsz)) {
+		/*
+		 * OBM FIX (#8): a pointer into the middle of a large block,
+		 * which free() rejects, was taken for the block itself.
+		 */
+		wrterror(pool, "bogus pointer %p", p);
 	}
 
 	goldsz = oldsz;
@@ -2164,6 +2333,16 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			wrterror(pool, "guard size");
 		oldsz -= mopts.malloc_guard;
 	}
+	/*
+	 * OBM FIX (#9, #7): how much of the block is data: with canaries,
+	 * what was asked for, not the slot, which ends in canary bytes.
+	 */
+	if (oldsz > MALLOC_MAXCHUNK)
+		datasz = r->req ? r->req - 1 : oldsz;
+	else if (mopts.chunk_canaries && oldsz > 0)
+		datasz = info->bits[info->offset + chunknum];
+	else
+		datasz = oldsz;
 
 	gnewsz = newsz;
 	if (gnewsz > MALLOC_MAXCHUNK)
@@ -2204,11 +2383,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					if (pool->malloc_junk == 2)
 						memset(q, SOME_JUNK, needed);
 					r->size = gnewsz;
+					r->req = 0;
 					if (r->p != p) {
 						/* old pointer is moved */
-						memmove(r->p, p, oldsz);
+						memmove(r->p, p, datasz);
 						p = r->p;
-					}
+					} else		/* OBM FIX (#9) */
+						hide_canary(p, datasz, roldsz -
+						    mopts.malloc_guard);
 					if (mopts.chunk_canaries)
 						fill_canary(p, newsz,
 						    PAGEROUND(newsz));
@@ -2228,6 +2410,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				wrterror(pool, "munmap %p", (char *)r->p +
 				    rnewsz);
 			r->size = gnewsz;
+			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz)) {
 				void *pp = MALLOC_MOVE(r->p, gnewsz);
 				memmove(pp, p, newsz);
@@ -2240,11 +2423,15 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			/* number of pages remains the same */
 			void *pp = r->p;
 
+			if (p == r->p)		/* OBM FIX (#9) */
+				hide_canary(p, datasz, roldsz -
+				    mopts.malloc_guard);
 			r->size = gnewsz;
+			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz))
 				pp = MALLOC_MOVE(r->p, gnewsz);
 			if (p != pp) {
-				memmove(pp, p, oldsz < newsz ? oldsz : newsz);
+				memmove(pp, p, datasz < newsz ? datasz : newsz);
 				p = pp;
 			}
 			if (p == r->p) {
@@ -2266,6 +2453,8 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		if (pool->malloc_junk == 2)
 			memset((char *)p + newsz, SOME_JUNK, oldsz - newsz);
 		if (mopts.chunk_canaries) {
+			/* OBM FIX (#9) */
+			hide_canary(p, datasz, B2SIZE(info->bucket));
 			info->bits[info->offset + chunknum] = newsz;
 			fill_canary(p, newsz, B2SIZE(info->bucket));
 		}
@@ -2277,8 +2466,8 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			ret = NULL;
 			goto done;
 		}
-		if (newsz != 0 && oldsz != 0)
-			memcpy(q, p, oldsz < newsz ? oldsz : newsz);
+		if (newsz != 0 && datasz != 0)		/* OBM FIX (#9) */
+			memcpy(q, p, datasz < newsz ? datasz : newsz);
 		ofree(&pool, p, 0, 0, 0);
 		ret = q;
 	} else {
@@ -2325,7 +2514,7 @@ OBM_NAME(calloc)(size_t nmemb, size_t size)
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		obm_unlock(d->mutex);
+		obm_unlock_pool(d);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2349,7 +2538,7 @@ OBM_NAME(calloc_conceal)(size_t nmemb, size_t size)
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		obm_unlock(d->mutex);
+		obm_unlock_pool(d);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2375,10 +2564,12 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 	if (p == NULL)
 		return omalloc(*argpool, newsize, 1);
 
-	if (oldsize == newsize)
-		return p;
-
-	r = findpool(p, *argpool, &pool, &saved_function);
+	/*
+	 * OBM FIX (#6): upstream returned p here when oldsize == newsize,
+	 * before any of the checks below: a freed or bogus pointer came
+	 * back as live.  That case now returns after them.
+	 */
+	r = findpool(p, *argpool, &pool, &saved_function, 0);
 
 	REALSIZE(sz, r);
 	if (sz <= MALLOC_MAXCHUNK) {
@@ -2396,9 +2587,9 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 				    sz, oldsize);
 		}
 	} else {
-		if (sz - mopts.malloc_guard < oldsize)
+		if (REQSIZE(r, sz) < oldsize)		/* OBM FIX (#7) */
 			wrterror(pool, "recorded size %zu < %zu",
-			    sz - mopts.malloc_guard, oldsize);
+			    REQSIZE(r, sz), oldsize);
 		/*
 		 * OTTO FIX (#1): posix_memalign() and aligned_alloc() record
 		 * a whole page for any smaller request, so for a one-page
@@ -2414,6 +2605,17 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 			wrterror(pool,
 			    "recorded size %zu inconsistent with %zu",
 			    sz - mopts.malloc_guard, oldsize);
+	}
+
+	if (oldsize == newsize) {	/* OBM FIX (#6): a live block only */
+		if (sz <= MALLOC_MAXCHUNK) {
+			find_chunknum(pool, (struct chunk_info *)r->size, p, 0);
+			check_delayed(pool, p, "double free");
+		} else if (!MALLOC_MOVE_COND(sz) ? r->p != p :
+		    p != MALLOC_MOVE(r->p, sz))
+			wrterror(pool, "bogus pointer %p", p);
+		newptr = p;
+		goto done;
 	}
 
 	newptr = omalloc(pool, newsize, 0);
@@ -2457,7 +2659,7 @@ OBM_NAME(recallocarray)(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size
 	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
 		d->active--;
-		obm_unlock(d->mutex);
+		obm_unlock_pool(d);
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2469,7 +2671,7 @@ OBM_NAME(recallocarray)(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size
 		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
 			d->active--;
-			obm_unlock(d->mutex);
+			obm_unlock_pool(d);
 			errno = EINVAL;
 			return NULL;
 		}
@@ -2548,6 +2750,15 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		 * into the padding go unnoticed.
 		 */
 		if (p != NULL && mopts.chunk_canaries &&
+		    pof2 > MALLOC_MAXCHUNK && reqsz < pof2) {
+			/* OBM FIX (#7): a page from its start; canary too */
+			struct region_info *r = find(pool, p);
+
+			if (r == NULL)
+				wrterror(pool, "bogus pointer %p", p);
+			r->req = reqsz + 1;
+			fill_canary(p, reqsz, PAGEROUND(pof2));
+		} else if (p != NULL && mopts.chunk_canaries &&
 		    pof2 <= MALLOC_MAXCHUNK && reqsz < pof2) {
 			struct region_info *r = find(pool, p);
 			struct chunk_info *info;
@@ -2598,9 +2809,18 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		else
 			memset(p, SOME_JUNK, psz - mopts.malloc_guard);
 	}
-	if (mopts.chunk_canaries)
-		fill_canary(p, sz - mopts.malloc_guard,
-		    psz - mopts.malloc_guard);
+	if (mopts.chunk_canaries) {
+		if (reqsz < sz - mopts.malloc_guard) {	/* OBM FIX (#7) */
+			struct region_info *r = find(pool, p);
+
+			if (r == NULL)
+				wrterror(pool, "bogus pointer %p", p);
+			r->req = reqsz + 1;
+			fill_canary(p, reqsz, psz - mopts.malloc_guard);
+		} else
+			fill_canary(p, sz - mopts.malloc_guard,
+			    psz - mopts.malloc_guard);
+	}
 
 	return p;
 }
@@ -2621,7 +2841,7 @@ OBM_NAME(posix_memalign)(void **memptr, size_t alignment, size_t size)
 		obm_init();
 		d = getpool();
 	}
-	obm_lock(d->mutex);
+	obm_lock_pool(d);
 	d->func = "posix_memalign";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -2629,7 +2849,7 @@ OBM_NAME(posix_memalign)(void **memptr, size_t alignment, size_t size)
 	}
 	r = omemalign(d, alignment, size, 0);
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	if (r == NULL) {
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
@@ -2677,40 +2897,112 @@ static pthread_mutex_t obm_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static OBM_TLS int obm_initialising;
 
 /*
- * fork(2): take every lock, so that the child never inherits one held by
- * a thread that does not exist there.  The allocator never holds two pool
- * locks at once, so taking them all in order cannot deadlock; the init
- * lock comes first, as in obm_init().  The internal arc4random is only
- * used with one of these held, so its lock is free too.
+ * fork(2).  No pool lock is held across fork (OBM FIX #4; see the pool
+ * locks above for why that deadlocked).  The child instead resets every
+ * pool lock -- a thread that held one does not exist there -- and
+ * replaces every pool that was busy at the moment of the fork, since its
+ * state may be half-updated, with a fresh one: obm_replace_pools().  The
+ * old pools are never touched again: free() of their memory leaks it,
+ * realloc() and the like abort, since they would need its metadata.
+ *
+ * The init lock is held across fork: whoever holds it (obm_init()) never
+ * waits for a C library lock, so it cannot close a cycle.
  */
+#define OBM_FORK_SPINS		100
+
 static void
 obm_atfork_prepare(void)
 {
-	int i;
+	int i, spin;
 
+	/* in a signal handler that interrupted malloc: its pool is mid-way */
+	if (obm_held != 0 || obm_initialising)
+		wrterror(NULL, "fork() called while malloc was active (from "
+		    "a signal handler?)");
 	pthread_mutex_lock(&obm_init_lock);
-	for (i = 0; i < OBM_MAX_POOLS; i++)
-		obm_lock(i);
-	obm_forking = 1;
+	/*
+	 * Give pools in use a moment to finish, so that fewer are set aside
+	 * in the child.  Never wait for them: their owners may be blocked on
+	 * a lock that the C library holds across fork.
+	 */
+	for (spin = 0; spin < OBM_FORK_SPINS; spin++) {
+		for (i = 0; i < OBM_MAX_POOLS; i++)
+			if (atomic_load_explicit(&obm_mutexes[i].s.busy,
+			    memory_order_acquire))
+				break;
+		if (i == OBM_MAX_POOLS)
+			break;
+		sched_yield();
+	}
 }
 
 static void
 obm_atfork_parent(void)
 {
-	int i;
-
-	obm_forking = 0;
-	for (i = OBM_MAX_POOLS - 1; i >= 0; i--)
-		obm_unlock(i);
 	pthread_mutex_unlock(&obm_init_lock);
+}
+
+/*
+ * In a fork child (single-threaded): a fresh descriptor, set up as by
+ * _malloc_init(), for each pool in lost.  The table of pools is in the
+ * read-only options page, opened for writing just for this.
+ */
+static void
+obm_replace_pools(uint32_t lost)
+{
+	size_t sz = sizeof(struct dir_info), roundup_sz = PAGEROUND(sz);
+	int ro = ((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0;
+	struct dir_info *d;
+	u_int i;
+	char *p;
+
+	if (ro && mprotect(&malloc_readonly, sizeof(malloc_readonly),
+	    PROT_READ | PROT_WRITE))
+		wrterror(NULL, "fork: mprotect r/w failed");
+	for (i = 0; i < mopts.malloc_mutexes; i++) {
+		if (!(lost & ((uint32_t)1 << i)))
+			continue;
+		/* as _malloc_init(): guard pages, random offset */
+		p = MMAPNONE(roundup_sz + 2 * MALLOC_PAGESIZE, 0);
+		if (p == MAP_FAILED)
+			wrterror(NULL, "fork: pool mmap failed");
+		if (mprotect(p + MALLOC_PAGESIZE, roundup_sz,
+		    PROT_READ | PROT_WRITE))
+			wrterror(NULL, "fork: pool mprotect failed");
+		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
+		    (obm_arc4random_uniform((roundup_sz - sz) >>
+		    MALLOC_MINSHIFT) << MALLOC_MINSHIFT));
+		d->malloc_mt = 1;
+		omalloc_poolsetup(d, i);
+		mopts.malloc_pool[i] = d;
+	}
+	if (ro && mprotect(&malloc_readonly, sizeof(malloc_readonly),
+	    PROT_READ))
+		wrterror(NULL, "fork: mprotect r/o failed");
 }
 
 static void
 obm_atfork_child(void)
 {
+	uint32_t lost = 0;
+	int i;
+
+	for (i = 0; i < OBM_MAX_POOLS; i++) {
+		if (atomic_load_explicit(&obm_mutexes[i].s.busy,
+		    memory_order_acquire))
+			lost |= (uint32_t)1 << i;
+		/* its owner, if any, is not in this process */
+		pthread_mutex_init(&obm_mutexes[i].s.m, NULL);
+		atomic_store_explicit(&obm_mutexes[i].s.busy, 0,
+		    memory_order_relaxed);
+	}
 	obm_random_forked();
 	obm_reservoirs_forked();
-	obm_atfork_parent();
+	if (lost != 0 && obm_is_ready()) {
+		obm_replace_pools(lost);
+		obm_lost |= lost;
+	}
+	pthread_mutex_unlock(&obm_init_lock);
 }
 
 /*
@@ -2721,9 +3013,11 @@ obm_atfork_child(void)
 static void
 obm_init(void)
 {
-	int first = 0, saved_errno = errno;
+	int first = 0, saved_errno = errno, cancel;
 	long pg;
 
+	/* open(2), read(2) are cancellation points; not with a lock held */
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
 	if (obm_initialising)
 		wrterror(NULL, "malloc called while it was being set up");
 	pthread_mutex_lock(&obm_init_lock);
@@ -2748,9 +3042,10 @@ obm_init(void)
 	 * in glibc and musl).  The handlers registered first run last before
 	 * fork, so ours, registered early, runs after other libraries'.
 	 */
-	if (first)
-		(void)pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
-		    obm_atfork_child);
+	if (first && pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
+	    obm_atfork_child) != 0)
+		wrterror(NULL, "pthread_atfork failed: fork() would be unsafe");
+	(void)pthread_setcancelstate(cancel, NULL);
 	errno = saved_errno;
 }
 
@@ -2796,13 +3091,13 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "malloc_usable_size() called before allocation");
-	obm_lock(d->mutex);
+	obm_lock_pool(d);
 	d->func = "malloc_usable_size";
 	if (d->active++) {
 		malloc_recurse(d);
 		return 0;
 	}
-	r = findpool(p, d, &pool, &saved_function);
+	r = findpool(p, d, &pool, &saved_function, 0);
 	REALSIZE(sz, r);
 	if (sz <= MALLOC_MAXCHUNK) {
 		info = (struct chunk_info *)r->size;
@@ -2824,7 +3119,7 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
+			ret = mopts.chunk_canaries ? REQSIZE(r, sz) :
 			    PAGEROUND(sz) - mopts.malloc_guard;
 		} else {
 			if (p != MALLOC_MOVE(r->p, sz))
@@ -2838,7 +3133,7 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 		d = pool;
 	}
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	errno = saved_errno;
 	return ret;
 }
@@ -2910,7 +3205,8 @@ OBM_NAME(pvalloc)(size_t size)
  * free_aligned_sized() also the alignment.
  */
 static void
-obm_free_checked(void *ptr, size_t sz, size_t alignment, const char *fn)
+obm_free_checked(void *ptr, size_t sz, int check_align, size_t alignment,
+    const char *fn)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -2920,29 +3216,31 @@ obm_free_checked(void *ptr, size_t sz, size_t alignment, const char *fn)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "%s() called before allocation", fn);
-	obm_lock(d->mutex);
+	obm_lock_pool(d);
 	d->func = fn;
 	if (d->active++) {
 		malloc_recurse(d);
 		return;
 	}
-	if (alignment != 0 && ((alignment & (alignment - 1)) != 0 ||
+	if (check_align && (alignment == 0 ||
+	    (alignment & (alignment - 1)) != 0 ||
 	    ((uintptr_t)ptr & (alignment - 1)) != 0))
-		wrterror(d, "pointer %p not aligned to %zu", ptr, alignment);
+		wrterror(d, "pointer %p not aligned to %zu (bad alignment?)",
+		    ptr, alignment);
 	ofree(&d, ptr, 0, 1, sz);
 	d->active--;
-	obm_unlock(d->mutex);
+	obm_unlock_pool(d);
 	errno = saved_errno;
 }
 
 OBM_EXPORT void
 OBM_NAME(free_sized)(void *ptr, size_t size)
 {
-	obm_free_checked(ptr, size, 0, "free_sized");
+	obm_free_checked(ptr, size, 0, 0, "free_sized");
 }
 
 OBM_EXPORT void
 OBM_NAME(free_aligned_sized)(void *ptr, size_t alignment, size_t size)
 {
-	obm_free_checked(ptr, size, alignment, "free_aligned_sized");
+	obm_free_checked(ptr, size, 1, alignment, "free_aligned_sized");
 }

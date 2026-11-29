@@ -28,3 +28,4 @@ fuzz-*.log
 /tests/random_mode
 /tests/mutants/
 /tests/obmtest_fullstatic
+/.claude/

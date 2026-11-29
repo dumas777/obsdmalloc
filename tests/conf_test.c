@@ -24,6 +24,8 @@
 static int failures;
 static const char *self;
 static const char FIFO[] = "";	/* marker: make the file a FIFO */
+/* marker: "X", in a file anyone may write to */
+static const char WRITABLE_X[] = "X\n";
 
 /* Write conf (NULL: no file), then see whether 'X' took effect. */
 static void
@@ -50,6 +52,8 @@ check_mode(const char *name, const char *conf, int expect_abort,
 		}
 		fputs(conf, f);
 		fclose(f);
+		/* as an administrator's file would be, whatever the umask */
+		chmod(OBM_MALLOC_CONF, conf == WRITABLE_X ? 0666 : 0644);
 	}
 	pid = fork();
 	if (pid == 0) {
@@ -96,6 +100,12 @@ main(int argc, char *argv[])
 	check("conf_empty", "", 0);
 	/* OTTO FIX (#4): a FIFO must not hang every program at startup */
 	check("conf_fifo_ignored", FIFO, 0);
+	/*
+	 * A file that others can write to must be ignored: any local user
+	 * could otherwise weaken every program, setuid ones included.
+	 * Found by review.
+	 */
+	check("conf_writable_ignored", WRITABLE_X, 0);
 	unlink(OBM_MALLOC_CONF);
 	return failures != 0;
 }

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Checks on the library as installed:
+#  - no test hooks (obm_test_*): they read and change internals;
+#  - built with stack protection, unless the build turned it off
+#    (HARDEN_CFLAGS empty): it must call __stack_chk_fail.
+#   check_build.sh <lib.so> <lib.a> <expect hardening: 1 or 0>
+so=$1
+a=$2
+hard=${3:-1}
+NM=${NM:-nm}
+rc=0
+
+if $NM "$a" 2>/dev/null | grep -q 'obm_test_' ||
+    $NM "$so" 2>/dev/null | grep -q 'obm_test_'; then
+	printf '%-24s FAIL\n' check_no_test_hooks
+	$NM "$a" "$so" 2>/dev/null | grep 'obm_test_' | sed 's/^/    /' | head -5
+	rc=1
+else
+	printf '%-24s ok\n' check_no_test_hooks
+fi
+
+if [ "$hard" = 1 ]; then
+	if $NM -D --undefined-only "$so" 2>/dev/null |
+	    grep -q '__stack_chk_fail'; then
+		printf '%-24s ok\n' check_stack_protector
+	else
+		printf '%-24s FAIL\n' check_stack_protector
+		echo "    $so does not call __stack_chk_fail"
+		rc=1
+	fi
+fi
+exit $rc

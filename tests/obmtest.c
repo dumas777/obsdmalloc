@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -80,6 +81,9 @@ int		obm_test_pool_layout(int, uintptr_t *);
 /* Also hidden: overwrite pool i's lock index, as heap corruption might. */
 void		obm_test_set_pool_index(int, int);
 #pragma weak obm_test_set_pool_index
+/* Also hidden: mark the calling thread's pool busy (1) or not (0). */
+void		obm_test_mark_busy(int);
+#pragma weak obm_test_mark_busy
 
 #define TIMEOUT_SECS	60
 
@@ -1421,6 +1425,65 @@ t_raw_clone_random_diverges(void)
 #endif
 
 /*
+ * ... not even at first.  Each pool kept a batch of up to 31 unused
+ * random bytes in its descriptor, which fork copies, so every child
+ * started out making its parent's next choices (found by review:
+ * sibling children handed out the same first address 188 times in 200).
+ * Two siblings' first allocation must match only by chance: about 1 in
+ * 127 for a 32-byte chunk.
+ */
+static uintptr_t
+first_alloc_in_child(pid_t (*make_child)(void))
+{
+	uintptr_t a = 0;
+	int fd[2], status;
+	pid_t pid;
+
+	CHECK(pipe(fd) == 0);
+	pid = make_child();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		a = (uintptr_t)malloc(32);
+		(void)!write(fd[1], &a, sizeof(a));
+		_exit(0);
+	}
+	close(fd[1]);
+	CHECK(read(fd[0], &a, sizeof(a)) == sizeof(a));
+	close(fd[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return a;
+}
+
+static void
+first_choices_differ(pid_t (*make_child)(void))
+{
+	int t, i, same = 0;
+
+	for (t = 0; t < 50; t++) {
+		for (i = 0; i < 1000 + t; i++)	/* batch partly used */
+			free(malloc(32));
+		if (first_alloc_in_child(make_child) ==
+		    first_alloc_in_child(make_child))
+			same++;
+	}
+	CHECK(same <= 5);
+}
+
+static void
+t_fork_first_choices(void)
+{
+	first_choices_differ(libc_fork);
+}
+
+#if defined(__linux__)
+static void
+t_raw_clone_first_choices(void)
+{
+	first_choices_differ(raw_fork);
+}
+#endif
+
+/*
  * False sharing.  Threads in different pools share no lock, but they
  * slowed each other down by 2.6x with 4 threads, in user time: the pool
  * mutexes were packed 40 bytes apart, and each pool descriptor's busiest
@@ -1491,6 +1554,400 @@ static void
 t_static_pool_index_negative(void)
 {
 	corrupt_index_then_allocate(-5);
+}
+
+/* far out of range: even reading the pool table with it would fault */
+static void
+t_static_pool_index_huge(void)
+{
+	corrupt_index_then_allocate(0x7fffffff);
+}
+
+/*
+ * ... nor with another pool's (valid) index: two pools would then share
+ * a lock and a random generator.  Found by review.
+ */
+static void
+t_static_pool_index_swapped(void)
+{
+	int i, n;
+
+	free(malloc(1));
+	n = obm_test_pool_layout(-1, NULL);
+	for (i = 1; i < n; i++)
+		obm_test_set_pool_index(i, i == 1 ? 2 : 1);
+	free(malloc(16));
+}
+
+/*
+ * A detected error must abort even in a thread with a cancellation
+ * request pending: the diagnostic is written with write(2), a
+ * cancellation point, and acting on the request there would end the
+ * thread instead -- with a pool lock held, and the error ignored.
+ * Found by review.
+ */
+static void *
+cancelled_double_free(void *arg)
+{
+	char *p = arg;
+
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	free(p);
+	free(p);
+	return NULL;
+}
+
+static void
+t_cancel_during_error(void)
+{
+	pthread_t t;
+
+	CHECK(pthread_create(&t, NULL, cancelled_double_free,
+	    malloc(32)) == 0);
+	pthread_join(t, NULL);
+	sleep(1);			/* not reached if the error aborted */
+}
+
+/* C23 requires a valid alignment; 0 is not one. */
+static void
+t_free_aligned_sized_zero(void)
+{
+	free_aligned_sized(malloc(32), 0, 32);
+}
+
+/*
+ * fork() must not deadlock against the C library's own locks.  libc
+ * calls malloc while holding them (getline holds its stream's lock;
+ * fflush(NULL) holds the stream list lock and waits for each stream;
+ * NSS holds its database lock), and fork() takes them after the fork
+ * handlers have run.  A fork handler that took the allocator's locks
+ * closed a cycle: forking thread (pool locks) -> stream list lock ->
+ * stream lock -> pool lock.  Found by review: hung on glibc and musl.
+ */
+static FILE *io_file;
+static volatile int io_stop;
+
+static void *
+io_reader(void *arg)
+{
+	(void)arg;
+	while (!io_stop) {
+		char *b = NULL;
+		size_t n = 0;
+
+		rewind(io_file);
+		(void)getline(&b, &n, io_file);
+		free(b);
+	}
+	return NULL;
+}
+
+static void *
+io_flusher(void *arg)
+{
+	(void)arg;
+	while (!io_stop)
+		fflush(NULL);
+	return NULL;
+}
+
+static void
+fork_for(int secs)
+{
+	time_t t0 = time(NULL);
+	int status;
+
+	while (time(NULL) - t0 < secs) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0)
+			_exit(0);
+		CHECK(waitpid(pid, &status, 0) == pid);
+	}
+}
+
+static void
+t_fork_stdio(void)
+{
+	pthread_t a, b;
+
+	io_file = fopen("/etc/passwd", "r");
+	CHECK(io_file != NULL);
+	CHECK(pthread_create(&a, NULL, io_reader, NULL) == 0);
+	CHECK(pthread_create(&b, NULL, io_flusher, NULL) == 0);
+	fork_for(3);			/* a deadlock: the runner's alarm */
+	io_stop = 1;
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+}
+
+#include <pwd.h>
+
+static void *
+nss_looker(void *arg)
+{
+	(void)arg;
+	while (!io_stop) {
+		struct passwd pw, *res;
+		char buf[4096];
+
+		(void)getpwuid_r(getuid(), &pw, buf, sizeof(buf), &res);
+		(void)getpwnam("root");
+	}
+	return NULL;
+}
+
+static void
+t_fork_nss(void)
+{
+	pthread_t a, b;
+
+	CHECK(pthread_create(&a, NULL, nss_looker, NULL) == 0);
+	CHECK(pthread_create(&b, NULL, nss_looker, NULL) == 0);
+	fork_for(3);
+	io_stop = 1;
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+}
+
+/*
+ * With no lock held across fork(), another thread may be inside the
+ * allocator at the moment of the fork.  The child sets such a pool
+ * aside: its state may be half-updated.  Freeing its memory in the
+ * child must leak it quietly (common: a child freeing what its parent
+ * built), new allocations must come from another pool, and anything
+ * that needs its metadata (realloc) must abort cleanly.  The hook marks
+ * this thread's pool busy, as if another thread were inside it.
+ */
+static void
+t_static_fork_busy_pool_free(void)
+{
+	char *p = malloc(100), *q;
+	int status;
+	pid_t pid;
+
+	memset(p, 1, 100);
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		free(p);			/* leaked, not used */
+		q = malloc(100);		/* from another pool */
+		CHECK(q != NULL && q != p);
+		memset(q, 2, 100);
+		free(q);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	free(p);			/* the parent's pool is fine */
+}
+
+static void
+t_static_fork_busy_pool_realloc(void)
+{
+	char *p = malloc(100);
+	pid_t pid;
+	int status;
+
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	if (pid == 0)
+		p = realloc(p, 200);		/* must abort */
+	else {
+		CHECK(waitpid(pid, &status, 0) == pid);
+		/* pass the child's fate on to the runner */
+		if (WIFSIGNALED(status))
+			raise(WTERMSIG(status));
+	}
+	_exit(0);
+}
+
+/*
+ * OBM FIX (#6): recallocarray() with equal old and new sizes returned p
+ * at once, before any check: a freed (or never allocated) pointer came
+ * back as live, and a freed large block could then be handed out twice.
+ * Found by review (upstream behaviour).
+ */
+static void
+t_recallocarray_same_size(void)
+{
+	char *p = calloc(1, 100), *q;
+
+	memset(p, 7, 100);
+	q = recallocarray(p, 100, 100, 1);
+	CHECK(q == p && q[99] == 7);
+	free(q);
+}
+
+static void
+t_recallocarray_same_freed_small(void)
+{
+	char *keep = malloc(32), *p = malloc(32);
+
+	free(p);
+	(void)recallocarray(p, 32, 32, 1);
+	free(keep);
+}
+
+static void
+t_recallocarray_same_freed_large(void)
+{
+	char *p = malloc(100000);
+
+	free(p);
+	(void)recallocarray(p, 100000, 100000, 1);
+}
+
+static void
+t_recallocarray_same_stack(void)
+{
+	char buf[64];
+
+	free(malloc(1));
+	(void)recallocarray(buf, 8, 8, 1);
+}
+
+/*
+ * OBM FIX (#7): aligned blocks between half a page and a page (and any
+ * smaller request with an alignment of a page or more) are laid out as a
+ * whole page from its start.  Upstream recorded only the page, so with
+ * canaries the slack after the request went unchecked.  Found by review.
+ */
+static void
+aligned_overflow(size_t al, size_t sz)
+{
+	char *p = NULL;
+
+	CHECK(posix_memalign((void **)&p, al, sz) == 0);
+	CHECK(((uintptr_t)p & (al - 1)) == 0);
+	p[sz] ^= 0xff;		/* one byte past the request */
+	free(p);
+}
+
+static void t_aligned_canary_64_3000(void) { aligned_overflow(64, 3000); }
+static void t_aligned_canary_4096_100(void) { aligned_overflow(4096, 100); }
+static void t_aligned_canary_4096_2100(void) { aligned_overflow(4096, 2100); }
+static void t_aligned_canary_8192_100(void) { aligned_overflow(8192, 100); }
+
+/* ... and their true size is used everywhere, with canaries on. */
+static void
+t_aligned_canary_sizes(void)
+{
+	static const size_t cases[][2] = {	/* alignment, size */
+		{ 64, 3000 }, { 4096, 100 }, { 4096, 2100 }, { 8192, 100 },
+		{ 4096, 0 }, { 65536, 4000 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		size_t al = cases[i][0], sz = cases[i][1];
+		unsigned char *p = NULL, *q;
+
+		const char *o = getenv("OBSDMALLOC_OPTIONS");
+
+		CHECK(posix_memalign((void **)&p, al, sz) == 0);
+		if (o != NULL && strchr(o, 'C') != NULL)
+			CHECK(malloc_usable_size(p) == sz);	/* exact */
+		else
+			CHECK(malloc_usable_size(p) >= sz);
+		memset(p, 0x33, malloc_usable_size(p));		/* all usable */
+		fill(p, sz, 6);
+		q = realloc(p, sz + 5000);		/* grows */
+		CHECK(q != NULL && check_fill(q, sz, 6));
+		free(q);
+
+		CHECK(posix_memalign((void **)&p, al, sz) == 0);
+		fill(p, sz, 6);
+		q = realloc(p, sz / 2 + 1);		/* shrinks */
+		CHECK(q != NULL && check_fill(q, sz / 2 + 1 < sz ?
+		    sz / 2 + 1 : sz, 6));
+		free(q);
+
+		CHECK(posix_memalign((void **)&p, al, sz) == 0);
+		fill(p, sz, 6);
+		q = recallocarray(p, sz, sz + 10, 1);
+		CHECK(q != NULL && check_fill(q, sz, 6));
+		free(q);
+
+		CHECK(posix_memalign((void **)&p, al, sz) == 0);
+		free_sized(p, sz);
+		CHECK(posix_memalign((void **)&p, al, sz) == 0);
+		freezero(p, sz);
+		p = aligned_alloc(al, sz);
+		CHECK(p != NULL);
+		free_aligned_sized(p, al, sz);
+	}
+}
+
+static void
+t_aligned_canary_free_sized_big(void)
+{
+	char *p = NULL;
+
+	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
+	free_sized(p, 3001);		/* more than was asked for */
+}
+
+/*
+ * OBM FIX (#8): realloc() of a pointer into the middle of a large block
+ * was accepted (free() rejects it): the data slid, bytes past the block
+ * were read, and the interior pointer could come back as live.  Found
+ * while fixing the above (upstream).
+ */
+static void
+t_realloc_large_interior_shrink(void)
+{
+	char *p = malloc(100000);
+
+	(void)realloc(p + 16, 90000);
+}
+
+static void
+t_realloc_large_interior_moved(void)
+{
+	char *p = malloc(3000);			/* moved to the page's end */
+
+	(void)realloc(p + 16, 3500);
+}
+
+/*
+ * OBM FIX (#9): with canaries, realloc() copied the old chunk's canary
+ * bytes into the new block, and growing a chunk in place exposed them:
+ * readable canary bytes help forge an overflow that keeps them.  A canary
+ * byte is never 0 or a junk byte, and the bytes past the old request
+ * must not be canary.
+ */
+static int
+no_canary_bytes(const unsigned char *p, size_t from, size_t to)
+{
+	for (; from < to; from++)
+		if (p[from] != 0 && p[from] != 0xdb && p[from] != 0xdf)
+			return 0;
+	return 1;
+}
+
+static void
+t_realloc_no_canary_leak(void)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		unsigned char *a = malloc(10), *b;
+
+		memset(a, 0, 10);
+		b = realloc(a, 40);			/* a new chunk */
+		CHECK(b != NULL && no_canary_bytes(b, 10, 40));
+		free(b);
+		a = malloc(20);
+		memset(a, 0, 20);
+		b = realloc(a, 30);			/* in place, same bucket */
+		CHECK(b != NULL && no_canary_bytes(b, 20, 30));
+		free(b);
+	}
 }
 
 /* ------------------------------------------------ replacement-only */
@@ -1933,10 +2390,58 @@ static const struct test tests[] = {
 	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
 	{ "no_false_sharing",	t_no_false_sharing,	NULL,	E_OK, NULL },
 	{ "no_false_sharing_32", t_no_false_sharing,	OPT("++++"), E_OK, NULL },
+	{ "aligned_canary_64_3000", t_aligned_canary_64_3000, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_4096_100", t_aligned_canary_4096_100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_4096_2100", t_aligned_canary_4096_2100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_8192_100", t_aligned_canary_8192_100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_sizes", t_aligned_canary_sizes, OPT("C"), E_OK, NULL },
+	{ "aligned_canary_sizes_G", t_aligned_canary_sizes, OPT("CG"), E_OK,
+	    NULL },
+	{ "aligned_sizes_nocanary", t_aligned_canary_sizes, NULL, E_OK, NULL },
+	{ "aligned_canary_free_sized_big", t_aligned_canary_free_sized_big,
+	    OPT("C"), E_ABORT, "recorded size" },
+	{ "realloc_large_interior_shrink", t_realloc_large_interior_shrink,
+	    NULL, E_ABORT, "bogus" },
+	{ "realloc_large_interior_moved", t_realloc_large_interior_moved, NULL,
+	    E_ABORT, "bogus" },
+	{ "realloc_no_canary_leak", t_realloc_no_canary_leak, OPT("C"), E_OK,
+	    NULL },
+	{ "recallocarray_same_size", t_recallocarray_same_size, NULL, E_OK,
+	    NULL },
+	{ "recallocarray_same_size_C", t_recallocarray_same_size, OPT("C"),
+	    E_OK, NULL },
+	{ "recallocarray_same_freed_small", t_recallocarray_same_freed_small,
+	    NULL, E_ABORT, "double free" },
+	{ "recallocarray_same_freed_large", t_recallocarray_same_freed_large,
+	    NULL, E_ABORT, "bogus pointer" },
+	{ "recallocarray_same_stack", t_recallocarray_same_stack, NULL,
+	    E_ABORT, "bogus pointer" },
+	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
+#if defined(__linux__)
+	{ "raw_clone_first_choices", t_raw_clone_first_choices, NULL, E_OK, NULL },
+#endif
+	{ "fork_stdio",		t_fork_stdio,		NULL,	E_OK, NULL },
+	{ "fork_nss",		t_fork_nss,		NULL,	E_OK, NULL },
+	{ "static_fork_busy_pool_free", t_static_fork_busy_pool_free, NULL,
+	    E_OK, NULL },
+	{ "static_fork_busy_pool_realloc", t_static_fork_busy_pool_realloc,
+	    NULL, E_ABORT, "busy at fork" },
 	{ "static_pool_index_high", t_static_pool_index_high, NULL, E_ABORT,
 	    "bad pool index" },
 	{ "static_pool_index_negative", t_static_pool_index_negative, NULL,
 	    E_ABORT, "bad pool index" },
+	{ "static_pool_index_huge", t_static_pool_index_huge, NULL, E_ABORT,
+	    "bad pool index" },
+	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
+	    E_ABORT, "bad pool index" },
+	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,
+	    "double free" },
+	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
+	    "alignment" },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
 #if defined(__linux__)
 	{ "raw_clone_random_diverges", t_raw_clone_random_diverges, NULL,

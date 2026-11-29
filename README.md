@@ -68,6 +68,7 @@ Behaviour differs from glibc's allocator in a few places, as on OpenBSD:
 - `malloc_usable_size()` returns the requested size when canaries (`C`) are on.
 - A pointer that is not a live allocation makes `free`, `realloc` and `malloc_usable_size` abort, and so does a double free.
 - Calling malloc from a signal handler that interrupted malloc aborts ("recursive call") instead of corrupting the heap or deadlocking.
+- `fork()` never waits for the allocator, so it cannot deadlock against the C library's own locks. In the child of a multithreaded program, a pool that another thread was using at the instant of the fork is replaced with a fresh one. `free()` of its old memory leaks it, and `realloc()` of it aborts. POSIX allows only async-signal-safe functions in such a child until it calls exec, so portable programs never notice.
 - `mallopt`, `malloc_trim` and `mallinfo` are not provided. In glibc programs, those calls go to glibc's unused allocator and have no effect.
 
 ## Options
@@ -90,7 +91,7 @@ They are read in this order, later ones adding to earlier ones:
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 110 tests), five or six times:
+- the main suite (`tests/obmtest.c`, 136 tests), five or six times:
   - preloaded;
   - linked in statically;
   - in a fully static program (`-static`), where the C library can be linked statically;
@@ -103,7 +104,7 @@ They are read in this order, later ones adding to earlier ones:
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 33 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 45 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
