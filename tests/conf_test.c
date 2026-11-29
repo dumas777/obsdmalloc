@@ -23,26 +23,29 @@
 
 static int failures;
 static const char *self;
-static const char FIFO[] = "";	/* marker: make the file a FIFO */
-/* marker: "X", in a file anyone may write to */
-static const char WRITABLE_X[] = "X\n";
+/*
+ * What to put at the options file's path.  (Not marker strings compared
+ * by address: a compiler may give an identical string literal the same
+ * address, as clang did.)
+ */
+enum kind { NO_FILE, REGULAR, FIFO, WRITABLE };
 
-/* Write conf (NULL: no file), then see whether 'X' took effect. */
+/* Make the file (with contents conf), then see whether 'X' took effect. */
 static void
-check_mode(const char *name, const char *conf, int expect_abort,
-    const char *mode)
+check_kind(const char *name, enum kind kind, const char *conf,
+    int expect_abort)
 {
 	int status, aborted;
 	pid_t pid;
 
 	unlink(OBM_MALLOC_CONF);
-	if (conf == FIFO) {
+	if (kind == FIFO) {
 		if (mkfifo(OBM_MALLOC_CONF, 0600) != 0) {
 			perror("mkfifo");
 			failures++;
 			return;
 		}
-	} else if (conf != NULL) {
+	} else if (kind != NO_FILE) {
 		FILE *f = fopen(OBM_MALLOC_CONF, "w");
 
 		if (f == NULL) {
@@ -53,12 +56,12 @@ check_mode(const char *name, const char *conf, int expect_abort,
 		fputs(conf, f);
 		fclose(f);
 		/* as an administrator's file would be, whatever the umask */
-		chmod(OBM_MALLOC_CONF, conf == WRITABLE_X ? 0666 : 0644);
+		chmod(OBM_MALLOC_CONF, kind == WRITABLE ? 0666 : 0644);
 	}
 	pid = fork();
 	if (pid == 0) {
 		alarm(5);		/* a hang at startup fails the test */
-		execl(self, self, mode, (char *)NULL);
+		execl(self, self, "child", (char *)NULL);
 		_exit(127);
 	}
 	waitpid(pid, &status, 0);
@@ -75,7 +78,7 @@ check_mode(const char *name, const char *conf, int expect_abort,
 static void
 check(const char *name, const char *conf, int expect_abort)
 {
-	check_mode(name, conf, expect_abort, "child");
+	check_kind(name, conf == NULL ? NO_FILE : REGULAR, conf, expect_abort);
 }
 
 int
@@ -99,13 +102,13 @@ main(int argc, char *argv[])
 	    "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n", 1);
 	check("conf_empty", "", 0);
 	/* OTTO FIX (#4): a FIFO must not hang every program at startup */
-	check("conf_fifo_ignored", FIFO, 0);
+	check_kind("conf_fifo_ignored", FIFO, NULL, 0);
 	/*
 	 * A file that others can write to must be ignored: any local user
 	 * could otherwise weaken every program, setuid ones included.
 	 * Found by review.
 	 */
-	check("conf_writable_ignored", WRITABLE_X, 0);
+	check_kind("conf_writable_ignored", WRITABLE, "X\n", 0);
 	unlink(OBM_MALLOC_CONF);
 	return failures != 0;
 }

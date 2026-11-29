@@ -1688,12 +1688,17 @@ static void *
 nss_looker(void *arg)
 {
 	(void)arg;
+	/*
+	 * Reentrant calls only: getpwnam() shares one static buffer and is
+	 * not thread-safe (musl's has no lock: two threads realloc'ing it
+	 * is a use-after-free that the allocator rightly aborts on).
+	 */
 	while (!io_stop) {
 		struct passwd pw, *res;
 		char buf[4096];
 
 		(void)getpwuid_r(getuid(), &pw, buf, sizeof(buf), &res);
-		(void)getpwnam("root");
+		(void)getpwnam_r("root", &pw, buf, sizeof(buf), &res);
 	}
 	return NULL;
 }
