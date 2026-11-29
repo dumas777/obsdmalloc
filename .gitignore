@@ -29,3 +29,4 @@ fuzz-*.log
 /tests/mutants/
 /tests/obmtest_fullstatic
 /.claude/
+__pycache__/
