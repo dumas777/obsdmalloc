@@ -28,6 +28,7 @@
 - **MAP_CONCEAL** becomes `OBM_MAP_CONCEAL`, which must be non-zero (malloc.c recognises the conceal pool by it): MAP_NOCORE on FreeBSD; on Linux a private bit that obm_mmap() turns into MADV_DONTDUMP.
 - **Random source** is `OBM_SYSTEM_ARC4RANDOM` (obm_port.h): 1 means libc's arc4random through inline wrappers, with obm_random.c compiled empty; 0 means embedded. The default is 1 on FreeBSD only. `make OBM_SYSTEM_ARC4RANDOM=0|1` overrides it. `tests/random_mode` prints the choice; `check_random_source.sh` checks the library's imports against it. `make test` also runs the suite against `libobm_sysrandom.so`, plus `random_test_sys`, wherever libc has arc4random. The owner wants the platform's arc4random used when it is safe.
 - **Per-pool generators.** Each pool draws its random bytes through `obm_pool_random()` from its own `struct obm_rng` (arc4random's ChaCha20 construction, in obm_random.c, always built). Those states live in `mopts.reservoir`, one guarded and non-dumped mapping, which is wiped in fork children, cleared in the fork child handler, and pid-checked when the kernel can't wipe. The process-wide `obm_arc4random*` (embedded or libc's) only seeds them, every 1 to 2 MiB. This removed all lock contention on random bytes (futex waits fell from 12,799 to 3 with 4 threads). `obm_test_random_refills()` is a hidden test hook; only the static suite (`OBM_TEST_STATIC=1`) sees it.
+- **No false sharing.** Each pool mutex is padded to `OBM_CACHELINE` (128) and aligned, and each `struct dir_info` ends with an `OBM_CACHELINE` pad. Threads in different pools then touch no common cache line. Without the padding, 4 threads ran 2.6x slower in user time (1.41 s against 0.53 s), with no locks contended. `no_false_sharing` (static suite, hook `obm_test_pool_layout`) checks the layout.
 - **Page size** is fixed at build time (`OBM_PAGE_SHIFT`, 12 to 16) and checked at startup.
 
 ## Testing
@@ -45,5 +46,5 @@
 ## Open items
 - Not run on FreeBSD (bare-metal host), NetBSD, Cygwin, aarch64, or 16K/64K-page kernels.
 - `tests/suid.c` is manual (needs root).
-- Speed: one thread is about 2x glibc's malloc, and threads don't scale well (4 threads about 3x one thread in the VM). Lock contention is gone, so the next suspect is the kernel's address-space lock taken by the frequent mmap/munmap/mprotect.
+- Speed: the owner's goal is no more than 2x the native malloc. In the VM on 2026-11-29: 1.96x on 1 thread and 2.1x on 4. Threads now scale nearly linearly (0.45 s on 1 thread, 0.55 s on 4).
 - The page size is compile-time; a build that adapts at run time (several page sizes in one library) would help aarch64 distributions.

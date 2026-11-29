@@ -90,7 +90,7 @@ They are read in this order, later ones adding to earlier ones:
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 106 tests), four or five times:
+- the main suite (`tests/obmtest.c`, 108 tests), four or five times:
   - preloaded;
   - linked in statically;
   - with every uninitialised local filled with a garbage pattern;

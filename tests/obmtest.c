@@ -71,6 +71,12 @@ size_t	 malloc_usable_size(void *);
  */
 unsigned long	obm_test_random_refills(void);
 #pragma weak obm_test_random_refills
+/*
+ * Also hidden: the number of pools, and for pool i the address of its
+ * mutex and the span of its descriptor that is in use (out[0..2]).
+ */
+int		obm_test_pool_layout(int, uintptr_t *);
+#pragma weak obm_test_pool_layout
 
 #define TIMEOUT_SECS	60
 
@@ -1411,6 +1417,48 @@ t_raw_clone_random_diverges(void)
 }
 #endif
 
+/*
+ * False sharing.  Threads in different pools share no lock, but they
+ * slowed each other down by 2.6x with 4 threads, in user time: the pool
+ * mutexes were packed 40 bytes apart, and each pool descriptor's busiest
+ * fields shared a cache line with the end of the previous one.  Every
+ * pool's mutex must be alone on its cache line, and no two descriptors
+ * may share one.  128 bytes: the line size on Apple M-series and POWER,
+ * and two 64-byte lines on x86, whose adjacent-line prefetcher pairs them.
+ */
+#define LINE	128
+
+static void
+t_no_false_sharing(void)
+{
+	uintptr_t a[3], b[3];
+	int i, j, n;
+
+	if (obm_test_pool_layout == NULL) {
+		CHECK(getenv("OBM_TEST_STATIC") == NULL);	/* must exist */
+		return;				/* preloaded: hidden, skip */
+	}
+	free(malloc(1));			/* pools set up */
+	n = obm_test_pool_layout(-1, NULL);
+	CHECK(n >= 2);
+	for (i = 0; i < n; i++) {
+		CHECK(obm_test_pool_layout(i, a) == n);
+		/* the mutex fits in one line ... */
+		CHECK(a[0] / LINE ==
+		    (a[0] + sizeof(pthread_mutex_t) - 1) / LINE);
+		for (j = 0; j < n; j++) {
+			if (j == i)
+				continue;
+			CHECK(obm_test_pool_layout(j, b) == n);
+			/* ... no other pool's mutex is on it ... */
+			CHECK(a[0] / LINE != b[0] / LINE);
+			/* ... and no two descriptors share a line */
+			CHECK((a[2] - 1) / LINE < b[1] / LINE ||
+			    (b[2] - 1) / LINE < a[1] / LINE);
+		}
+	}
+}
+
 /* ------------------------------------------------ replacement-only */
 
 /*
@@ -1849,6 +1897,8 @@ static const struct test tests[] = {
 #endif
 	{ "fork_handlers_allocate", t_fork_handlers_allocate, NULL, E_OK, NULL },
 	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
+	{ "no_false_sharing",	t_no_false_sharing,	NULL,	E_OK, NULL },
+	{ "no_false_sharing_32", t_no_false_sharing,	OPT("++++"), E_OK, NULL },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
 #if defined(__linux__)
 	{ "raw_clone_random_diverges", t_raw_clone_random_diverges, NULL,

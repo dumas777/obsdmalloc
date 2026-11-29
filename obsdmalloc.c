@@ -454,6 +454,15 @@ struct dir_info {
 	void *chunk_pages;
 	size_t chunk_pages_used;
 	uint32_t canary2;
+	/*
+	 * The pools' descriptors are laid out back to back, and the first
+	 * fields of each (active, func: written on every call) used to
+	 * share a cache line with the last of the one before (canary2:
+	 * read on every allocation): false sharing between threads in
+	 * different pools.  Keep a cache line between them.  (The block's
+	 * placement stays randomised in steps of MALLOC_MINSIZE.)
+	 */
+	char obm_pad[OBM_CACHELINE];
 };
 
 static void unmap(struct dir_info *d, void *p, size_t sz, size_t clear);
@@ -529,9 +538,18 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * all of them, so its locking becomes a no-op: fork handlers that run
  * after ours (and may allocate) still can.
  */
-#define OBM_MUTEX4	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, \
-			PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
-static pthread_mutex_t obm_mutexes[OBM_MAX_POOLS] = {
+/* Each mutex alone on its cache line: see OBM_CACHELINE. */
+union obm_mutex {
+	pthread_mutex_t	m;
+	char		pad[OBM_CACHELINE];
+};
+_Static_assert(sizeof(pthread_mutex_t) <= OBM_CACHELINE,
+    "pthread_mutex_t is larger than OBM_CACHELINE");
+
+#define OBM_MI		{ PTHREAD_MUTEX_INITIALIZER }
+#define OBM_MUTEX4	OBM_MI, OBM_MI, OBM_MI, OBM_MI
+static union obm_mutex obm_mutexes[OBM_MAX_POOLS]
+    __attribute__((__aligned__(OBM_CACHELINE))) = {
 	OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4,
 	OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4, OBM_MUTEX4,
 };
@@ -553,7 +571,7 @@ obm_lock(int n)
 		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
 		    "recursive call");
 	obm_held |= bit;
-	pthread_mutex_lock(&obm_mutexes[n]);
+	pthread_mutex_lock(&obm_mutexes[n].m);
 }
 
 static inline void
@@ -561,7 +579,7 @@ obm_unlock(int n)
 {
 	if (obm_forking)
 		return;
-	pthread_mutex_unlock(&obm_mutexes[n]);
+	pthread_mutex_unlock(&obm_mutexes[n].m);
 	obm_held &= ~((uint32_t)1 << n);
 }
 
@@ -633,6 +651,28 @@ obm_reservoirs_forked(void)
 {
 	if (mopts.reservoir != NULL)
 		obm_explicit_bzero(mopts.reservoir, OBM_RESERVOIRS_SIZE);
+}
+
+/*
+ * Test hook (hidden): the number of pools, and for pool i (if 0 <= i <
+ * that) the address of its mutex and the span of its descriptor in use.
+ */
+OBM_HIDDEN int	obm_test_pool_layout(int, uintptr_t *);
+
+int
+obm_test_pool_layout(int i, uintptr_t *out)
+{
+	struct dir_info *d;
+
+	if (!obm_is_ready())
+		return 0;
+	if (i >= 0 && (u_int)i < mopts.malloc_mutexes) {
+		d = mopts.malloc_pool[i];
+		out[0] = (uintptr_t)&obm_mutexes[d->mutex].m;
+		out[1] = (uintptr_t)d;
+		out[2] = (uintptr_t)&d->canary2 + sizeof(d->canary2);
+	}
+	return (int)mopts.malloc_mutexes;
 }
 
 /* Test hook (hidden): how often the pools drew from the generator. */

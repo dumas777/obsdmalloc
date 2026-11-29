@@ -249,6 +249,16 @@ obm_wipe_on_fork(void *p, size_t len)
  */
 #define OBM_MAX_POOLS		32
 
+/*
+ * Data that different threads write (each pool's mutex and descriptor)
+ * is kept OBM_CACHELINE bytes apart, so that threads in different pools
+ * never bounce a cache line between their cores (false sharing, which
+ * cost 2.6x with 4 threads).  128: the line size on Apple M-series and
+ * POWER, and two 64-byte lines on x86 and most other arm64 cores, where
+ * the adjacent-line prefetcher fetches lines in pairs.
+ */
+#define OBM_CACHELINE		128
+
 /* ------------------------------------------------------------------ */
 /* Random numbers                                                     */
 /* ------------------------------------------------------------------ */
