@@ -204,6 +204,14 @@ MUTANTS = [
      [('			ret = sz - mopts.malloc_guard;\n',
        '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'runner:usable_realloc,usable_realloc_R', []),
+    # ... and the fuzzer must find the same bugs on its own
+    ('fuzz_usable_page_slack', 'obsdmalloc.c',
+     [('			ret = REQSIZE(r, sz);\n',
+       '			ret = PAGEROUND(sz) - mopts.malloc_guard;\n')], 'fuzz', []),
+    ('fuzz_usable_move_slack', 'obsdmalloc.c',
+     [('			ret = sz - mopts.malloc_guard;\n',
+       '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
+     'fuzz', []),
 ]
 
 

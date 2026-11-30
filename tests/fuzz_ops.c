@@ -10,7 +10,8 @@
  *   - no two live blocks overlap,
  *   - contents survive realloc and are never clobbered by other operations,
  *   - calloc/recallocarray memory is zeroed,
- *   - malloc_usable_size covers the request and is really usable.
+ *   - malloc_usable_size covers the request and is really usable, and
+ *     realloc keeps every usable byte a program wrote.
  * Any violation calls abort().  So does obsdmalloc itself if it detects
  * corruption, which a correct program must never trigger.
  *
@@ -416,7 +417,16 @@ step(struct input *in)
 		n = malloc_usable_size(s->p);
 		if (n < s->size)
 			die("usable size too small", n);
-		if (s->size > 0)
+		if (seed & 1) {
+			/*
+			 * Use every usable byte from now on, as SQLite does:
+			 * realloc, free_sized and the rest must honour them.
+			 * (Odd seeds only, so older inputs keep their meaning
+			 * for even ones.)
+			 */
+			s->size = n;
+			fill(s, seed);
+		} else if (s->size > 0)
 			memset(s->p + s->size, 0xee, n - s->size);
 		break;
 	case 12:	/* rewrite in place */
