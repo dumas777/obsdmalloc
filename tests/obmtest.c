@@ -760,6 +760,43 @@ t_usable_size(void)
 	}
 }
 
+/*
+ * Every byte malloc_usable_size() reports belongs to the program, so
+ * realloc must keep all of them, also when it moves the block.  SQLite
+ * sizes its arrays by malloc_usable_size(); it lost the last VDBE op
+ * (OP_Halt) when realloc copied only the requested size, and ran off
+ * the end of its program (Firefox, FreeBSD).
+ */
+static void
+t_usable_survives_realloc(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t sizes[] = { 100, 1000, 2000, pg / 2 + 1, pg - 100, pg - 1,
+	    pg + 1, 2 * pg - 24, 8160, 3 * pg + 5, 16 * pg + 123 };
+	size_t n, i;
+
+	for (n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
+		unsigned char *p = malloc(sizes[n]), *q, *next;
+		size_t u;
+
+		CHECK(p != NULL);
+		u = malloc_usable_size(p);
+		CHECK(u >= sizes[n]);
+		for (i = 0; i < u; i++)
+			p[i] = (unsigned char)(i * 7 + 1);
+		/* occupy the page after the block, so it can't grow there */
+		next = map_at((void *)(((uintptr_t)p + u + pg - 1) &
+		    ~(uintptr_t)(pg - 1)), pg);
+		q = realloc(p, 4 * u + pg);
+		CHECK(q != NULL);
+		for (i = 0; i < u; i++)
+			CHECK(q[i] == (unsigned char)(i * 7 + 1));
+		free(q);
+		if (next != MAP_FAILED)
+			munmap(next, pg);
+	}
+}
+
 /* With canaries, bytes past the request are canary, so report exactly. */
 static void
 t_usable_size_canaries(void)
@@ -2319,6 +2356,10 @@ static const struct test tests[] = {
 	{ "freezero_C",		t_freezero,		OPT("C"), E_OK, NULL },
 	{ "conceal",		t_conceal,		NULL,	E_OK, NULL },
 	{ "usable_size",	t_usable_size,		NULL,	E_OK, NULL },
+	{ "usable_realloc",	t_usable_survives_realloc, NULL, E_OK, NULL },
+	{ "usable_realloc_R",	t_usable_survives_realloc, OPT("R"), E_OK, NULL },
+	{ "usable_realloc_G",	t_usable_survives_realloc, OPT("G"), E_OK, NULL },
+	{ "usable_realloc_C",	t_usable_survives_realloc, OPT("C"), E_OK, NULL },
 	{ "usable_size_G",	t_usable_size,		OPT("G"), E_OK, NULL },
 	{ "usable_size_C",	t_usable_size_canaries,	OPT("C"), E_OK, NULL },
 	{ "usable_size_aligned", t_usable_size_aligned,	NULL,	E_OK, NULL },

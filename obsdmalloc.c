@@ -3180,16 +3180,19 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 	} else {
 		if (sz < mopts.malloc_guard)
 			wrterror(pool, "guard size");
+		/*
+		 * OBM FIX (#11): report exactly what orealloc() keeps when
+		 * it moves the block (its datasz), never the page's slack.
+		 * SQLite sizes arrays by this and lost their tail.
+		 */
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			ret = mopts.chunk_canaries ? REQSIZE(r, sz) :
-			    PAGEROUND(sz) - mopts.malloc_guard;
+			ret = REQSIZE(r, sz);
 		} else {
 			if (p != MALLOC_MOVE(r->p, sz))
 				wrterror(pool, "bogus moved pointer %p", p);
-			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
-			    (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);
+			ret = sz - mopts.malloc_guard;
 		}
 	}
 	if (d != pool) {

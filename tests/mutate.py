@@ -195,6 +195,15 @@ MUTANTS = [
        'return OBM_NAME(realloc)(optr, size);')], 'fuzz', []),
     ('fuzz_free_sized', 'obsdmalloc.c',
      [('ofree(&d, ptr, 0, 1, sz);', 'ofree(&d, ptr, 0, 1, sz + 1);')], 'fuzz', []),
+    # OBM FIX (#11): usable size must be what realloc keeps
+    ('usable_page_slack', 'obsdmalloc.c',
+     [('			ret = REQSIZE(r, sz);\n',
+       '			ret = PAGEROUND(sz) - mopts.malloc_guard;\n')],
+     'runner:usable_realloc,usable_realloc_R,usable_realloc_G', []),
+    ('usable_move_slack', 'obsdmalloc.c',
+     [('			ret = sz - mopts.malloc_guard;\n',
+       '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
+     'runner:usable_realloc,usable_realloc_R', []),
 ]
 
 
