@@ -60,6 +60,10 @@ obm_is_ready(void)
 }
 
 static void	obm_init(void);
+static void	obm_register_atfork_late(void);
+
+/* The fork handlers still have to be registered: see obm_init(). */
+static atomic_int obm_atfork_pending;
 
 /*
  * OpenBSD spreads threads over the pools by kernel thread id.  Any small
@@ -604,6 +608,44 @@ static OBM_TLS uint32_t obm_held;
 static uint32_t obm_lost;
 
 /*
+ * Mutexes and cancellation, only once the threads library can be used
+ * (obm_threads_ready(): FreeBSD's static programs, early on).  Before
+ * then this is the only thread, so there is nothing to lock out.  OBM FIX
+ * (#10).
+ */
+static inline void
+obm_mutex_lock(pthread_mutex_t *m)
+{
+	if (obm_threads_ready())
+		pthread_mutex_lock(m);
+}
+
+static inline void
+obm_mutex_unlock(pthread_mutex_t *m)
+{
+	if (obm_threads_ready())
+		pthread_mutex_unlock(m);
+}
+
+/* Disable cancellation; returns what to pass to obm_restore_cancel(). */
+static inline int
+obm_disable_cancel(void)
+{
+	int old = -1;
+
+	if (obm_threads_ready())
+		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+	return old;
+}
+
+static inline void
+obm_restore_cancel(int old)
+{
+	if (old != -1)
+		(void)pthread_setcancelstate(old, NULL);
+}
+
+/*
  * OBM FIX (#3): the index comes from the pool descriptor (d->mutex),
  * writable memory; if corruption changed it, don't index obm_mutexes[]
  * (or the per-pool generators) out of bounds with it.
@@ -626,7 +668,7 @@ obm_lock(int n)
 		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
 		    "recursive call");
 	obm_held |= bit;
-	pthread_mutex_lock(&obm_mutexes[n].s.m);
+	obm_mutex_lock(&obm_mutexes[n].s.m);
 	atomic_store_explicit(&obm_mutexes[n].s.busy, 1, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);	/* busy, then changes */
 }
@@ -653,7 +695,7 @@ obm_unlock(int n)
 	obm_check_index(n);
 	/* the changes, then not busy */
 	atomic_store_explicit(&obm_mutexes[n].s.busy, 0, memory_order_release);
-	pthread_mutex_unlock(&obm_mutexes[n].s.m);
+	obm_mutex_unlock(&obm_mutexes[n].s.m);
 	obm_held &= ~((uint32_t)1 << n);
 }
 
@@ -850,6 +892,8 @@ getpool(void)
 {
 	if (!obm_is_ready())
 		return NULL;
+	if (atomic_load_explicit(&obm_atfork_pending, memory_order_relaxed))
+		obm_register_atfork_late();	/* OBM FIX (#10) */
 	return mopts.malloc_pool[1 + obm_thread_id() %
 	    (mopts.malloc_mutexes - 1)];
 }
@@ -871,13 +915,12 @@ wrterror(struct dir_info *d, const char *msg, ...)
 {
 	static OBM_TLS int	in_error;
 	va_list		ap;
-	int		cancel;
 
 	/*
 	 * write(2) is a cancellation point: a pending request must not end
 	 * the thread here, with a pool lock held and the error ignored.
 	 */
-	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+	(void)obm_disable_cancel();
 	if (in_error++ == 0) {
 		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
 		    (d != NULL && d->func) ? d->func : "unknown");
@@ -2919,7 +2962,7 @@ obm_atfork_prepare(void)
 	if (obm_held != 0 || obm_initialising)
 		wrterror(NULL, "fork() called while malloc was active (from "
 		    "a signal handler?)");
-	pthread_mutex_lock(&obm_init_lock);
+	obm_mutex_lock(&obm_init_lock);
 	/*
 	 * Give pools in use a moment to finish, so that fewer are set aside
 	 * in the child.  Never wait for them: their owners may be blocked on
@@ -2939,7 +2982,7 @@ obm_atfork_prepare(void)
 static void
 obm_atfork_parent(void)
 {
-	pthread_mutex_unlock(&obm_init_lock);
+	obm_mutex_unlock(&obm_init_lock);
 }
 
 /*
@@ -3002,7 +3045,7 @@ obm_atfork_child(void)
 		obm_replace_pools(lost);
 		obm_lost |= lost;
 	}
-	pthread_mutex_unlock(&obm_init_lock);
+	obm_mutex_unlock(&obm_init_lock);
 }
 
 /*
@@ -3017,10 +3060,10 @@ obm_init(void)
 	long pg;
 
 	/* open(2), read(2) are cancellation points; not with a lock held */
-	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+	cancel = obm_disable_cancel();
 	if (obm_initialising)
 		wrterror(NULL, "malloc called while it was being set up");
-	pthread_mutex_lock(&obm_init_lock);
+	obm_mutex_lock(&obm_init_lock);
 	if (!atomic_load_explicit(&obm_ready, memory_order_relaxed)) {
 		obm_initialising = 1;
 		pg = sysconf(_SC_PAGESIZE);
@@ -3036,17 +3079,38 @@ obm_init(void)
 		obm_initialising = 0;
 		first = 1;
 	}
-	pthread_mutex_unlock(&obm_init_lock);
+	obm_mutex_unlock(&obm_init_lock);
 	/*
 	 * Outside the lock: pthread_atfork() itself may call malloc (it does
 	 * in glibc and musl).  The handlers registered first run last before
-	 * fork, so ours, registered early, runs after other libraries'.
+	 * fork, so ours, registered early, runs after other libraries'.  If
+	 * the threads library cannot be used yet, the next call that needs a
+	 * pool registers them (obm_register_atfork_late()).
 	 */
-	if (first && pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
+	if (first) {
+		atomic_store_explicit(&obm_atfork_pending, 1,
+		    memory_order_relaxed);
+		obm_register_atfork_late();
+	}
+	obm_restore_cancel(cancel);
+	errno = saved_errno;
+}
+
+/*
+ * Register the fork handlers, once, as soon as the threads library can be
+ * used.  Never with a lock held: pthread_atfork() may call malloc.
+ */
+static void
+obm_register_atfork_late(void)
+{
+	int expect = 1;
+
+	if (!obm_threads_ready() ||
+	    !atomic_compare_exchange_strong(&obm_atfork_pending, &expect, 0))
+		return;
+	if (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
 	    obm_atfork_child) != 0)
 		wrterror(NULL, "pthread_atfork failed: fork() would be unsafe");
-	(void)pthread_setcancelstate(cancel, NULL);
-	errno = saved_errno;
 }
 
 __attribute__((__constructor__))

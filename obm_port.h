@@ -251,6 +251,26 @@ obm_wipe_on_fork(void *p, size_t len)
 #define OBM_MAX_POOLS		32
 
 /*
+ * Can the threads library be used yet?  FreeBSD: in a statically linked
+ * program, libthr sets itself up only after the static constructors, and
+ * until then pthread_self() is NULL and every pthread call that needs
+ * the current thread (locking, pthread_setcancelstate, pthread_atfork)
+ * crashes -- and a constructor can call malloc (found on FreeBSD 15.1: a
+ * constructor's pthread_atfork() calls malloc).  No second thread can
+ * exist before then, so the allocator does without its locks until it
+ * can; FreeBSD's own malloc does the same.  Always ready elsewhere.
+ */
+static inline int
+obm_threads_ready(void)
+{
+#if defined(__FreeBSD__)
+	return pthread_self() != NULL;
+#else
+	return 1;
+#endif
+}
+
+/*
  * Data that different threads write (each pool's mutex and descriptor)
  * is kept OBM_CACHELINE bytes apart, so that threads in different pools
  * never bounce a cache line between their cores (false sharing, which
