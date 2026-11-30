@@ -2,6 +2,12 @@
 # The shared library must export exactly the allocator API: the standard
 # functions it replaces, OpenBSD's extensions, and malloc_options.
 # Anything else (the internal arc4random, helpers) must stay hidden.
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=${1:-libobsdmalloc.so}
 NM=${NM:-nm}
 

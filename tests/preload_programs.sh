@@ -5,6 +5,12 @@
 #   preload_programs.sh <path to libobsdmalloc.so>
 # Scratch files go to tests/preload-tmp (overwritten on each run, removed
 # by "make clean").
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 rc=0
 tmp=$(pwd)/tests/preload-tmp

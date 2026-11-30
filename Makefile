@@ -58,11 +58,26 @@ OBM_RANDOM_DEF != [ -n "$(OBM_SYSTEM_ARC4RANDOM)" ] && \
 # Compiler hardening for the library: each flag is used only if this
 # compiler accepts it (-fstack-clash-protection: gcc 8, clang 11).
 # Override with HARDEN_CFLAGS= on the command line to build without.
+# Each is tried on a program that really uses it, compiled and linked:
+# the stack protector needs __stack_chk_fail at link time, which some C
+# libraries leave to libssp (Solaris).
 HARDEN_WANT =	-fstack-protector-strong -fstack-clash-protection
+OBM_SSP_PROG =	printf 'int f(char *);\nint g(void) { char b[64]; return f(b); }\nint f(char *p) { return p[0]; }\nint main(void) { return g(); }\n'
 HARDEN_CFLAGS != for f in $(HARDEN_WANT); do \
-		    echo 'int obm_x;' | $(CC) -Werror $$f -x c -c \
-		    -o /dev/null - >/dev/null 2>&1 && printf '%s ' "$$f"; \
-		done; echo '-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2'
+		    $(OBM_SSP_PROG) | $(CC) -Werror $$f -x c - \
+		    -o obm_ldprobe.out >/dev/null 2>&1 && printf '%s ' "$$f"; \
+		done; rm -f obm_ldprobe.out; \
+		echo '-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2'
+# Where the protector links only when the flag is also given at link time
+# (gcc and clang then add libssp), every link that takes the library's
+# objects gets it too.  Programs that link libobsdmalloc.a must do the
+# same there.
+HARDEN_LINK !=	case "$(HARDEN_CFLAGS)" in *-fstack-protector-strong*) \
+		    $(OBM_SSP_PROG) | $(CC) -fstack-protector-strong -x c -c - \
+		    -o obm_ldprobe.o >/dev/null 2>&1; \
+		    $(CC) obm_ldprobe.o -o obm_ldprobe.out >/dev/null 2>&1 || \
+		    echo -fstack-protector-strong; \
+		    rm -f obm_ldprobe.o obm_ldprobe.out;; esac
 HARDEN_ON !=	case "$(HARDEN_CFLAGS)" in *-fstack-protector*) echo 1;; \
 		*) echo 0;; esac
 
@@ -79,7 +94,7 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 		    echo 'int obm_x;' | $(CC) -shared -fPIC $$f -x c \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
 		done; rm -f obm_ldprobe.out
-LIBS =		-lpthread
+LIBS =		-lpthread $(HARDEN_LINK)
 
 SRCS =		obsdmalloc.c obm_random.c obm_port.h obsdmalloc.h obm_config.h
 OBJS =		obsdmalloc.o obm_random.o
@@ -143,7 +158,7 @@ TEST_CFLAGS =	-std=gnu11 -fno-builtin -Wall -D_GNU_SOURCE -D_DEFAULT_SOURCE \
 TEST_DL !=	echo 'int main(void) { return 0; }' | $(CC) -x c - -ldl \
 		    -o obm_ldprobe.out >/dev/null 2>&1 && echo -ldl; \
 		rm -f obm_ldprobe.out
-TEST_LIBS =	-lpthread $(TEST_DL)
+TEST_LIBS =	-lpthread $(TEST_DL) $(HARDEN_LINK)
 TEST_CONF =	tests/obmtest.conf
 
 # Variants of the library: another options file, the wrong page size, and
@@ -229,14 +244,16 @@ tests/libobm_hooks.a: $(SRCS)
 	rm -f $@
 	$(AR) rcs $@ tests/obsdmalloc_hooks.o tests/obm_random_hooks.o
 
-tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/libobm_hooks.a
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
-	    tests/libobm_hooks.a $(TEST_LIBS)
+tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
+	    tests/libobm_hooks.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
+	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
 # ... and in a fully static program (-static), where the toolchain can
-tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/libobm_hooks.a
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -static -o $@ \
-	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
+tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
+	    tests/libobm_hooks.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -static \
+	    -o $@ tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
 # -rdynamic: export malloc_options although no linked library refers to it
 tests/opts_global: tests/opts_global.c obsdmalloc.h
@@ -314,8 +331,11 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check
 TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
-		tests/libobm_pattern.so tests/libobm_hintonly.so \
+		tests/libobm_hintonly.so \
 		tests/libobm_unknownos.so tests/libobm_nosetugid.so
+# built only where the compiler has -ftrivial-auto-var-init (gcc 12,
+# clang 8): see the test target
+TEST_SOS_OPT =	tests/libobm_pattern.so
 
 test: all $(TESTS) $(TEST_SOS)
 	@rc=0; lib=$$(pwd)/libobsdmalloc.so; \
@@ -338,11 +358,15 @@ test: all $(TESTS) $(TEST_SOS)
 	else \
 	    echo "--- no static C library: fully static run skipped"; \
 	fi; \
-	echo "--- again, uninitialised locals filled with a pattern"; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
-	    grep -v ' ok$$' || true; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest \
-	    >/dev/null || rc=1; \
+	if $(MAKE) tests/libobm_pattern.so >/dev/null 2>&1; then \
+	    echo "--- again, uninitialised locals filled with a pattern"; \
+	    LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
+	        grep -v ' ok$$' || true; \
+	    LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest \
+	        >/dev/null || rc=1; \
+	else \
+	    echo "--- no -ftrivial-auto-var-init in $(CC): pattern run skipped"; \
+	fi; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
 	OBM_TEST_HINT_ONLY=1 LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so \
 	    ./tests/obmtest | grep -v ' ok$$' || true; \
@@ -474,9 +498,10 @@ install: all
 	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so
 
 clean:
-	rm -f obm_config.h obm_config.h.tmp obm_probe.out obm_ldprobe.out
+	rm -f obm_config.h obm_config.h.tmp obm_probe.out obm_ldprobe.out \
+	    obm_ldprobe.o
 	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
-	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) \
+	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \

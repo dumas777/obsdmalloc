@@ -4,6 +4,12 @@
 #  - built with stack protection, unless the build turned it off
 #    (HARDEN_CFLAGS empty): it must call __stack_chk_fail.
 #   check_build.sh <lib.so> <lib.a> <expect hardening: 1 or 0>
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 so=$1
 a=$2
 hard=${3:-1}

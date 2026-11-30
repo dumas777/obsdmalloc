@@ -5,6 +5,12 @@
 # rather than guess from the current IDs (a program that has dropped its
 # privileges looks harmless).
 #   check_env_failclosed.sh <normal lib.so> <lib.so built without either>
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=$1
 nosrc=$2
 rc=0

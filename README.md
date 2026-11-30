@@ -41,6 +41,8 @@ You need:
 
 musl works out of the box: the library brings its own `arc4random` and list macros.
 
+Where the C library has no stack-protector support of its own (Solaris: it is in libssp), the build links the shared library with `-fstack-protector-strong`, which adds libssp. A program that links `libobsdmalloc.a` there needs the same flag (or `-lssp`).
+
 **Random numbers.** By default the allocator uses the C library's `arc4random(3)` on FreeBSD, whose libc has OpenBSD's design, and the embedded copy (`obm_random.c`) everywhere else. To choose explicitly:
 
 ```sh
@@ -132,7 +134,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 58 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 57 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

@@ -251,12 +251,10 @@ MUTANTS = [
      [('\t\t\t\tif (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)\n',
        '\t\t\t\tif (0)\n')], 'env_failclosed', NOSETUGID),
     # preloaded tests must link where libc lacks these (NetBSD)
-    ('ext_strong_usable', 'tests/obm_ext.h',
-     [('	    __asm__(EXT_SYM(malloc_usable_size)) __attribute__((__weak__));',
-       '	    __asm__(EXT_SYM(malloc_usable_size));')], 'ext_refs', []),
-    ('ext_strong_memalign', 'tests/obm_ext.h',
-     [('	    __asm__(EXT_SYM(memalign)) __attribute__((__weak__));',
-       '	    __asm__(EXT_SYM(memalign));')], 'ext_refs', []),
+    ('ext_linked_refs', 'tests/obm_ext.h',
+     [('#ifdef OBM_EXT_LINKED\n#ifdef __cplusplus',
+       '#if 1\n#ifdef __cplusplus'),
+      ('#endif /* OBM_EXT_LINKED */', '#endif')], 'ext_refs', []),
 ]
 
 
@@ -306,7 +304,11 @@ def shared(name, objs, tag=''):
 
 
 def ext_refs(name, path, edits):
-    """obmtest.c with a mutated obm_ext.h: no strong references allowed.
+    """obmtest.c, as run preloaded, with a mutated obm_ext.h: it must not
+    refer to the library-only functions at all.  Caught if the program
+    has such a reference (check_ext_refs.sh), or cannot even link for
+    want of one -- the failure NetBSD showed.  Any other build error is
+    a broken mutant and stops the run.
 
     The copies sit flat in tests/mutants/ ("make clean" removes only
     files there): obmtest.c finds the mutated "obm_ext.h" next to itself,
@@ -315,8 +317,14 @@ def ext_refs(name, path, edits):
     src = os.path.join(OUT, name + '-obmtest.c')
     open(src, 'w').write(open(os.path.join(REPO, 'tests', 'obmtest.c')).read())
     exe = os.path.join(OUT, name + '-obmtest')
-    sh(CC + TEST_FLAGS + ['-I' + os.path.join(REPO, 'tests'), '-o', exe, src,
-       '-lpthread'])
+    r = subprocess.run(CC + TEST_FLAGS + ['-I' + os.path.join(REPO, 'tests'),
+                       '-o', exe, src, '-lpthread', '-ldl'],
+                       cwd=REPO, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    if r.returncode != 0:
+        if 'undefined reference' in r.stdout or 'undefined symbol' in r.stdout:
+            return True
+        sys.exit('mutant %s: obmtest.c does not build:\n%s' % (name, r.stdout))
     return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0
 
 
@@ -337,7 +345,8 @@ def check(name, path, edits, how, extra):
                    for t in how[7:].split(','))
     if how.startswith('static:'):
         exe = os.path.join(OUT, name + '-obmtest')
-        sh(CC + TEST_FLAGS + ['-o', exe, 'tests/obmtest.c'] + objs +
+        sh(CC + TEST_FLAGS + ['-DOBM_EXT_LINKED', '-o', exe,
+                              'tests/obmtest.c'] + objs +
            ['-lpthread'])
         return any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
                    for t in how[7:].split(','))

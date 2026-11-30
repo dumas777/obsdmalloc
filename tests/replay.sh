@@ -2,6 +2,12 @@
 # Replay fuzzer inputs that once found bugs.  File names end in
 # -<options>-j<threads>.bin, "none" meaning no options.
 #   replay.sh <fuzz_ops binary> [library to preload]
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 fuzz=${1:-tests/fuzz_ops}
 lib=$2
 rc=0

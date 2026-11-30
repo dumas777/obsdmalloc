@@ -4,6 +4,12 @@
 # "system": it must import arc4random_buf from the C library.
 # "embedded": it must not import any arc4random function (it brings its
 # own, hidden one).
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=$1
 want=$2
 name=${3:-check_random_source}

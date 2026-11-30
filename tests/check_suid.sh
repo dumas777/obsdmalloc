@@ -3,6 +3,12 @@
 # set-user-ID with OBSDMALLOC_OPTIONS=X.  Run any other way, it must say
 # the run is invalid (exit 2), never "ok".  This runs it the wrong ways.
 #   check_suid.sh <tests/suid built normally, not set-user-ID>
+
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
+# named (NM) keeps the one it meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 prog=$1
 ulimit -c 0
 rc=0

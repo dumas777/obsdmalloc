@@ -153,8 +153,6 @@ t_alloc_after_destructor(void)
 	exit(3);			/* 3 if late_check never ran */
 }
 
-static volatile int busy_stop;
-
 static void *
 busy(void *arg)
 {
