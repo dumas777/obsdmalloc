@@ -2,7 +2,7 @@
 
 **Scope:** the whole library: `obsdmalloc.c` (OpenBSD malloc.c rev 1.303, adapted), `obm_random.c` (OpenBSD arc4random rev 1.58), `obm_port.h`, the build, and the exported API.
 **Date:** 2026-11-29
-**Tested on:** Linux x86_64 in a VM: glibc 2.41 (gcc 14, clang 19) and musl 1.2.6 (gcc 15, clang 22). FreeBSD, NetBSD, Cygwin and aarch64 have been reviewed for portability, but not run.
+**Tested on:** Linux x86_64 in a VM: glibc 2.41 (gcc 14, clang 19) and musl 1.2.6 (gcc 15, clang 22). FreeBSD 15.1 amd64 (bare metal and a VM; gcc and clang: `make test`, `gnu-test`, `llvm-test`), and Firefox and other programs preloaded in a FreeBSD jail. aarch64 Alpine Linux (musl, 4 KiB pages; gcc and clang). NetBSD and Cygwin have been reviewed for portability, but not run.
 
 ## Method
 
@@ -77,7 +77,7 @@
 
 ## Residual risks and limitations
 
-- **Not yet run on FreeBSD, NetBSD, Cygwin or aarch64**, or on 16K or 64K-page kernels. Their code paths (`MAP_EXCL`, `MAP_NOCORE`, `minherit`, `getprogname`, `issetugid`, FreeBSD's arc4random) are reviewed but untested. All testing so far ran in a Linux VM.
+- **Not yet run on NetBSD or Cygwin**, on aarch64 with glibc, or on 16K or 64K-page kernels. Their code paths are reviewed but untested.
 - **The page size is fixed at build time.** A library built for 4 KiB pages refuses to run on a 16 KiB-page kernel (it aborts every program). Build it on, or for, the machine it will run on.
 - **The set-user-ID path is tested only by hand.** It needs root (`tests/suid.c`, manual), so `make test` doesn't run it. `OBSDMALLOC_OPTIONS` is ignored when `AT_SECURE` or `issetugid()` says so. Run on 2026-11-29 at 338e389, on Linux (glibc, `AT_SECURE`) and FreeBSD 15.1 (`issetugid()`): setuid root, `OBSDMALLOC_OPTIONS=X` was ignored. Without setuid it was honoured, and a mutant whose detection always says "not setuid" aborted even when setuid root. Rerun at 020c5e4 with the hardened test, which refuses a run that lacks `X` or the setuid bit (`make test` checks the refusal unprivileged): `suid ok` with `X` on both systems, `INVALID` without it.
 - **The defaults are OpenBSD's:** junk filling, the delayed-free list and randomisation are on; canaries (`C`), guard pages (`G`) and thorough free checks (`F`) are off. Use `S`, or set the options file, for more checking at some cost in speed.

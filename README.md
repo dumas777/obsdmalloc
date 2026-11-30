@@ -117,7 +117,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Not yet run on FreeBSD, NetBSD, Cygwin or aarch64. Their code paths are written, but untested.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, and aarch64 Alpine Linux (musl, 4 KiB pages). Not yet run on NetBSD, Cygwin, aarch64 with glibc, or 16K/64K-page kernels. Their code paths are written, but untested.
 
 ## Acknowledgements
 
