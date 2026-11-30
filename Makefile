@@ -42,7 +42,10 @@ PAGE_SHIFT_CMD = (getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE \
 		2>/dev/null || echo 4096) | awk '{ s = 0; p = $$1; \
 		while (p > 1) { p /= 2; s++ } print s }'
 OBM_PAGE_SHIFT != $(PAGE_SHIFT_CMD)
-OBM_WRONG_SHIFT != $(PAGE_SHIFT_CMD) | awk '{ print $$1 == 12 ? 13 : 12 }'
+# For the test that a library built for the wrong page size refuses to
+# run.  Plain sh, no awk: FreeBSD's awk rejected the earlier
+# "print $1 == 12 ? 13 : 12" (an unparenthesised comparison in print).
+OBM_WRONG_SHIFT != [ "$(OBM_PAGE_SHIFT)" = 12 ] && echo 13 || echo 12
 
 OBM_RANDOM_DEF != [ -n "$(OBM_SYSTEM_ARC4RANDOM)" ] && \
 		echo "-DOBM_SYSTEM_ARC4RANDOM=$(OBM_SYSTEM_ARC4RANDOM)" || true
