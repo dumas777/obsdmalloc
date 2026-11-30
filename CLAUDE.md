@@ -40,6 +40,8 @@
   - random_test runs normally and with the fallback forced;
   - then opts_global, conf_test, check_pagesize, check_exports, cxx_test, a fuzz_ops run with the library preloaded, replays of `tests/regressions/`, and real programs preloaded.
 - `./tests/obmtest -t name ...` runs selected tests, checked against the table; `./tests/obmtest name` runs one test in-process.
+- Test programs reach the library-only functions (freezero, recallocarray, the conceal ones, pvalloc, free_sized, free_aligned_sized) through `tests/obm_ext.h`: their link-time address, else `dlsym(RTLD_DEFAULT)`. Plain weak references broke on FreeBSD, whose compilers build non-PIE by default, so the linker resolves an undefined weak symbol to 0. `obmtest_nopie` guards this on Linux.
+- Tests that need a mapping at an exact address use `map_at()` (MAP_FIXED|MAP_EXCL, or MAP_FIXED_NOREPLACE), never plain hints: FreeBSD's ASLR ignores hints.
 - Tests named `static_*` need the hidden test hooks. The runner skips them unless `OBM_TEST_STATIC=1`, which the Makefile sets for `obmtest_static` and `obmtest_fullstatic`.
 - `make mutate` (`tests/mutate.py`, 45 mutants) must stay all-caught. When adding a protection, add its mutant. Each mutant's text must match exactly once, so code changes that break a mutant fail loudly.
 - The fuzzer's op 15 is split by the seed byte (verify-all, plus reallocarray, memalign, valloc, pvalloc, free_sized, free_aligned_sized), so that older inputs in `tests/regressions/` keep their meaning for every other op.

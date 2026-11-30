@@ -135,9 +135,16 @@ tests/libobm_pattern.so: $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_pattern.o \
 	    tests/obm_random_pattern.o $(LIBS)
 
-tests/obmtest: tests/obmtest.c obsdmalloc.h
+tests/obmtest: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
 	    $(TEST_LIBS)
+
+# The suite as a program that is not PIE (FreeBSD's default), where weak
+# references to the library's own functions resolve to 0 at link time:
+# tests/obm_ext.h must still find them in the preloaded library.
+tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie -o $@ \
+	    tests/obmtest.c $(TEST_LIBS)
 
 # the same suite with the library linked in: static replacement
 # The test hooks (obm_test_*) exist only in this archive, never in the
@@ -175,7 +182,7 @@ tests/cxx_test: tests/cxx_test.cc
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS)
 
-tests/fuzz_ops: tests/fuzz_ops.c obsdmalloc.h
+tests/fuzz_ops: tests/fuzz_ops.c tests/obm_ext.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/fuzz_ops.c \
 	    $(TEST_LIBS)
 
@@ -220,13 +227,20 @@ tests/suid: tests/suid.c libobsdmalloc.a
 TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
-		tests/random_mode
+		tests/random_mode tests/obmtest_nopie
 TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
 		tests/libobm_pattern.so tests/libobm_hintonly.so
 
 test: all $(TESTS) $(TEST_SOS)
 	@rc=0; lib=$$(pwd)/libobsdmalloc.so; \
 	LD_PRELOAD=$$lib ./tests/obmtest || rc=1; \
+	echo "--- the functions only the library has, in a non-PIE program"; \
+	LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal freezero \
+	    free_sized recallocarray legacy_aligned aligned_canary_sizes \
+	    | grep -v ' ok$$' || true; \
+	LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal freezero \
+	    free_sized recallocarray legacy_aligned aligned_canary_sizes \
+	    >/dev/null || rc=1; \
 	echo "--- linked in (static replacement)"; \
 	OBM_TEST_STATIC=1 ./tests/obmtest_static | grep -v ' ok$$' || true; \
 	OBM_TEST_STATIC=1 ./tests/obmtest_static >/dev/null || rc=1; \

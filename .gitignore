@@ -30,3 +30,4 @@ fuzz-*.log
 /tests/obmtest_fullstatic
 /.claude/
 __pycache__/
+/tests/obmtest_nopie

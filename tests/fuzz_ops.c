@@ -49,17 +49,7 @@ size_t	malloc_usable_size(void *);
 #if !defined(__linux__) && !defined(__CYGWIN__)
 void	*memalign(size_t, size_t);
 #endif
-void	*pvalloc(size_t);		/* not in every C library */
-void	 free_sized(void *, size_t);
-void	 free_aligned_sized(void *, size_t, size_t);
-/* resolved at run time from the preloaded library */
-#pragma weak malloc_conceal
-#pragma weak calloc_conceal
-#pragma weak freezero
-#pragma weak recallocarray
-#pragma weak pvalloc
-#pragma weak free_sized
-#pragma weak free_aligned_sized
+#include "obm_ext.h"	/* the functions only the library has */
 #endif
 
 #define SLOTS		64

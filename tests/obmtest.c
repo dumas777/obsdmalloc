@@ -52,18 +52,8 @@ size_t	 malloc_usable_size(const void *);
 size_t	 malloc_usable_size(void *);
 #endif
 
-/*
- * The suite is not linked with the library, so functions that only it
- * provides (and pvalloc, which musl lacks) are weak references, resolved
- * at run time from the preloaded library.
- */
-#pragma weak malloc_conceal
-#pragma weak calloc_conceal
-#pragma weak freezero
-#pragma weak recallocarray
-#pragma weak pvalloc
-#pragma weak free_sized
-#pragma weak free_aligned_sized
+/* the functions only the library has: see obm_ext.h */
+#include "obm_ext.h"
 
 /*
  * Test hook, hidden in the shared library: so only the statically linked
@@ -375,6 +365,33 @@ t_realloc_null(void)
  * Growing a large allocation in place must never clobber a mapping that
  * already sits right after it (checks the __MAP_NOREPLACE shim).
  */
+/*
+ * Map len bytes exactly at addr, without replacing anything already
+ * there; MAP_FAILED if that is not possible.  Uses the flag that says so
+ * where the system has one: plain hints are not followed under address
+ * space randomisation (FreeBSD's ASLR, found on the FreeBSD host).
+ */
+#if defined(MAP_EXCL)
+#define EXACT_MAP	(MAP_FIXED | MAP_EXCL)		/* FreeBSD */
+#elif defined(MAP_FIXED_NOREPLACE)
+#define EXACT_MAP	MAP_FIXED_NOREPLACE		/* Linux 4.17 */
+#else
+#define EXACT_MAP	0				/* a hint only */
+#endif
+
+static void *
+map_at(void *addr, size_t len)
+{
+	void *q = mmap(addr, len, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE | EXACT_MAP, -1, 0);
+
+	if (q != MAP_FAILED && q != addr) {	/* a hint, not followed */
+		munmap(q, len);
+		q = MAP_FAILED;
+	}
+	return q;
+}
+
 static void
 t_realloc_no_clobber(void)
 {
@@ -395,14 +412,11 @@ t_realloc_no_clobber(void)
 
 		p = malloc(sz);
 		CHECK(p != NULL);
-		q = mmap(p + sz, pg, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		CHECK(q != MAP_FAILED);
-		if (q == p + sz) {
+		q = map_at(p + sz, pg);
+		if (q != MAP_FAILED) {
 			s = q;
 			break;
 		}
-		munmap(q, pg);
 		q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
 		    MAP_ANON | MAP_PRIVATE, -1, 0);
 		CHECK(q != MAP_FAILED);
@@ -450,12 +464,10 @@ t_realloc_grows_in_place(void)
 		CHECK(p != NULL);
 		munmap(r + 2 * sz, sz);
 		/* is the next 64 KiB free?  probe by mapping it, then undo */
-		q = mmap(p + sz, sz, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		CHECK(q != MAP_FAILED);
-		munmap(q, sz);
-		if (q != p + sz)
+		q = map_at(p + sz, sz);
+		if (q == MAP_FAILED)
 			continue;	/* occupied; leak p and try again */
+		munmap(q, sz);
 		fill(p, sz, 5);
 		q = realloc(p, 2 * sz);
 		CHECK(q == p);
@@ -2588,9 +2600,16 @@ main(int argc, char *argv[])
 		}
 		free(z);
 	}
-	if (freezero == NULL || recallocarray == NULL ||
-	    malloc_conceal == NULL || free_sized == NULL) {
-		printf("the OpenBSD extensions are missing\n");
+	if (ext_freezero == NULL || ext_recallocarray == NULL ||
+	    ext_malloc_conceal == NULL || ext_calloc_conceal == NULL ||
+	    ext_free_sized == NULL || ext_free_aligned_sized == NULL) {
+		printf("the OpenBSD extensions are missing:%s%s%s%s%s%s\n",
+		    ext_freezero ? "" : " freezero",
+		    ext_recallocarray ? "" : " recallocarray",
+		    ext_malloc_conceal ? "" : " malloc_conceal",
+		    ext_calloc_conceal ? "" : " calloc_conceal",
+		    ext_free_sized ? "" : " free_sized",
+		    ext_free_aligned_sized ? "" : " free_aligned_sized");
 		return 2;
 	}
 	for (i = 0; i < NTESTS; i++) {
