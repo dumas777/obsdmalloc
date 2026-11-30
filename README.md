@@ -62,6 +62,8 @@ Or link it in: `cc prog.c -lobsdmalloc` (shared), or `cc prog.c /usr/local/lib/l
 
 The library exports `malloc`, `calloc`, `realloc`, `free`, `reallocarray`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`, `malloc_usable_size`, and C23's `free_sized` and `free_aligned_sized`. It also exports OpenBSD's `freezero`, `recallocarray`, `malloc_conceal` and `calloc_conceal`, which [obsdmalloc.h](obsdmalloc.h) declares.
 
+On NetBSD, `<malloc.h>` declares `malloc_usable_size`, but libc does not export it (only jemalloc's `__je_malloc_usable_size`), and there is no `memalign`. A program that calls them links when obsdmalloc is linked in, but not against libc alone, so preloading cannot add them to such a program. The test programs that run preloaded reach these functions through `dlsym` (see [tests/obm_ext.h](tests/obm_ext.h)).
+
 Behaviour differs from glibc's allocator in a few places, as on OpenBSD:
 - `malloc(0)` returns a unique pointer to zero bytes, and touching it faults.
 - `realloc(p, 0)` frees `p` and returns such a pointer.
@@ -126,7 +128,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 54 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 56 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

@@ -34,23 +34,13 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__linux__) || defined(__CYGWIN__)
-#include <malloc.h>
-#endif
 
 #ifdef OBM_PREFIX
 #include "obm_prefix.h"
 #else
 #include "../obsdmalloc.h"
-#if defined(__FreeBSD__) || defined(__DragonFly__)
-size_t	malloc_usable_size(const void *);
-#elif !defined(__linux__) && !defined(__CYGWIN__)
-size_t	malloc_usable_size(void *);
-#endif
-#if !defined(__linux__) && !defined(__CYGWIN__)
-void	*memalign(size_t, size_t);
-#endif
-#include "obm_ext.h"	/* the functions only the library has */
+/* the library's own functions, and those some C libraries lack */
+#include "obm_ext.h"
 #endif
 
 #define SLOTS		64

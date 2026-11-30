@@ -15,11 +15,8 @@
 #include <vector>
 #include <unistd.h>
 
-#if defined(__linux__) || defined(__CYGWIN__)
-#include <malloc.h>
-#else
-extern "C" size_t malloc_usable_size(void *);
-#endif
+// malloc_usable_size, which some C libraries lack (NetBSD)
+#include "obm_ext.h"
 
 struct alignas(256) Big {
 	char c[300];

@@ -33,26 +33,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__linux__) || defined(__CYGWIN__)
-#include <malloc.h>		/* memalign, malloc_usable_size */
-#endif
-
 #include "../obsdmalloc.h"
 
 /* Not declared by every C library. */
 void	*pvalloc(size_t);
 void	*valloc(size_t);
-void	*memalign(size_t, size_t);
 void	*reallocarray(void *, size_t, size_t);
 void	 free_sized(void *, size_t);
 void	 free_aligned_sized(void *, size_t, size_t);
-#if defined(__FreeBSD__) || defined(__DragonFly__)
-size_t	 malloc_usable_size(const void *);
-#elif !defined(__linux__) && !defined(__CYGWIN__)
-size_t	 malloc_usable_size(void *);
-#endif
-
-/* the functions only the library has: see obm_ext.h */
+/*
+ * the functions only the library has, and those some C libraries lack
+ * (malloc_usable_size, memalign): see obm_ext.h
+ */
 #include "obm_ext.h"
 
 /*

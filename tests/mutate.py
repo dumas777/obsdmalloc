@@ -6,8 +6,9 @@ sure a test notices.
     make mutate MUTANTS="atfork"    only these (space-separated names)
 
 Each mutant is one or more exact text replacements in obsdmalloc.c or
-obm_random.c (each must match exactly once, so a mutant that no longer
-applies fails loudly instead of silently testing nothing).  The mutated
+obm_random.c, or for "ext_refs" in tests/obm_ext.h (each must match exactly
+once, so a mutant that no longer applies fails loudly instead of silently
+testing nothing).  The mutated
 library is built in tests/mutants/, and the named check must FAIL against
 it.  Run from the top of the checkout after "make all" and the test
 programs (the Makefile target does that).  CC, CFLAGS and OBM_PAGE_SHIFT
@@ -34,6 +35,8 @@ HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 #        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
 #        "conf", "pagesize", "opts_global", "exports", "build",
 #        "random", "random_fallback"
+#        "ext_refs"       tests/obmtest.c built with the mutated
+#                         tests/obm_ext.h, then tests/check_ext_refs.sh
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
@@ -235,6 +238,13 @@ MUTANTS = [
      [('			ret = sz - mopts.malloc_guard;\n',
        '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'fuzz', []),
+    # preloaded tests must link where libc lacks these (NetBSD)
+    ('ext_strong_usable', 'tests/obm_ext.h',
+     [('	    __asm__(EXT_SYM(malloc_usable_size)) __attribute__((__weak__));',
+       '	    __asm__(EXT_SYM(malloc_usable_size));')], 'ext_refs', []),
+    ('ext_strong_memalign', 'tests/obm_ext.h',
+     [('	    __asm__(EXT_SYM(memalign)) __attribute__((__weak__));',
+       '	    __asm__(EXT_SYM(memalign));')], 'ext_refs', []),
 ]
 
 
@@ -252,14 +262,20 @@ def run(cmd, env=None, timeout=180):
         return 'timeout'			# a hang also counts as caught
 
 
-def build(name, path, edits, extra, defs=()):
-    """The mutated file and the other one, as objects; returns them."""
+def mutated(name, path, edits):
+    """The text of path with the mutant's edits applied."""
     s = open(os.path.join(REPO, path)).read()
     for old, new in edits:
         n = s.count(old)
         if n != 1:
             sys.exit('mutant %s: %r matches %d times in %s' % (name, old, n, path))
         s = s.replace(old, new)
+    return s
+
+
+def build(name, path, edits, extra, defs=()):
+    """The mutated file and the other one, as objects; returns them."""
+    s = mutated(name, path, edits)
     mut = os.path.join(OUT, '%s-%s' % (name, path))
     open(mut, 'w').write(s)
     objs = []
@@ -277,7 +293,24 @@ def shared(name, objs, tag=''):
     return so
 
 
+def ext_refs(name, path, edits):
+    """obmtest.c with a mutated obm_ext.h: no strong references allowed.
+
+    The copies sit flat in tests/mutants/ ("make clean" removes only
+    files there): obmtest.c finds the mutated "obm_ext.h" next to itself,
+    and "../obsdmalloc.h" through -I tests."""
+    open(os.path.join(OUT, 'obm_ext.h'), 'w').write(mutated(name, path, edits))
+    src = os.path.join(OUT, name + '-obmtest.c')
+    open(src, 'w').write(open(os.path.join(REPO, 'tests', 'obmtest.c')).read())
+    exe = os.path.join(OUT, name + '-obmtest')
+    sh(CC + TEST_FLAGS + ['-I' + os.path.join(REPO, 'tests'), '-o', exe, src,
+       '-lpthread'])
+    return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0
+
+
 def check(name, path, edits, how, extra):
+    if how == 'ext_refs':
+        return ext_refs(name, path, edits)
     if how.startswith('static:'):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':

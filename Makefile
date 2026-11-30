@@ -178,7 +178,7 @@ tests/conf_test: tests/conf_test.c obsdmalloc.h
 tests/pagesize_test: tests/pagesize_test.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/pagesize_test.c
 
-tests/cxx_test: tests/cxx_test.cc
+tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS)
 
@@ -285,6 +285,8 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
 	    ./tests/pagesize_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_ext_refs.sh tests/obmtest \
+	    tests/obmtest_nopie tests/fuzz_ops tests/cxx_test || rc=1; \
 	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libobsdmalloc.so libobsdmalloc.a \
 	    $(HARDEN_ON) || rc=1; \
@@ -304,7 +306,8 @@ MUTANTS ?=
 
 mutate: all tests/obmtest tests/conf_test tests/opts_global \
 	    tests/pagesize_test tests/fuzz_ops
-	CC="$(CC)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" MUTANTS="$(MUTANTS)" \
+	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
+	    MUTANTS="$(MUTANTS)" \
 	    $(PYTHON) tests/mutate.py
 
 gnu-test:
