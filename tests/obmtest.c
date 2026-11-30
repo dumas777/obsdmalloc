@@ -1863,6 +1863,23 @@ t_recallocarray_same_freed_large(void)
 	(void)recallocarray(p, 100000, 100000, 1);
 }
 
+/*
+ * ... nor a block moved to its page's end, passed by its page's start:
+ * findpool() accepts that pointer, so only the same-size path's own
+ * pointer check catches it.  (Found while porting OBM 6 to ottomalloc.)
+ */
+static void
+t_recallocarray_same_page_start(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = pg - 100;
+	char *p = malloc(n);
+	char *page = (char *)((uintptr_t)p & ~(uintptr_t)(pg - 1));
+
+	CHECK(p != NULL);
+	CHECK(page != p);	/* such sizes move to the page's end */
+	(void)recallocarray(page, n, n, 1);
+}
+
 static void
 t_recallocarray_same_stack(void)
 {
@@ -1944,6 +1961,32 @@ t_aligned_canary_sizes(void)
 	}
 }
 
+/* recallocarray() with a larger old size than was asked for, too */
+static void
+t_aligned_canary_recalloc_big(void)
+{
+	char *p = NULL;
+
+	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
+	(void)recallocarray(p, 3001, 4000, 1);
+}
+
+/* realloc() moving the block copies the request, not its canary */
+static void
+t_aligned_canary_realloc_no_leak(void)
+{
+	unsigned char *p = NULL, *q;
+	size_t i;
+
+	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
+	memset(p, 0, 3000);
+	q = realloc(p, 20000);			/* a new block */
+	CHECK(q != NULL);
+	for (i = 3000; i < 3032; i++)
+		CHECK(q[i] == 0 || q[i] == 0xdb || q[i] == 0xdf);
+	free(q);
+}
+
 static void
 t_aligned_canary_free_sized_big(void)
 {
@@ -2009,6 +2052,57 @@ t_realloc_no_canary_leak(void)
 		CHECK(b != NULL && no_canary_bytes(b, 20, 30));
 		free(b);
 	}
+}
+
+/* ... nor when a large block grows within its pages */
+static void
+t_realloc_no_canary_leak_large(void)
+{
+	int i;
+
+	for (i = 0; i < 50; i++) {
+		unsigned char *a = malloc(5000), *b;
+
+		memset(a, 0, 5000);
+		b = realloc(a, 6000);			/* same two pages */
+		CHECK(b != NULL && no_canary_bytes(b, 5000, 6000));
+		free(b);
+	}
+}
+
+/* ... nor when a large block grows in place into the pages after it */
+static void
+t_realloc_no_canary_leak_grow(void)
+{
+	size_t sz = 64 * 1024, n = sz - 100;
+	int try;
+
+	(void)malloc(1);
+	for (try = 0; try < 256; try++) {
+		unsigned char *p, *q, *r;
+
+		/* make room after the block, as realloc_in_place does */
+		r = mmap(NULL, 3 * sz, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		CHECK(r != MAP_FAILED);
+		munmap(r, 2 * sz);
+		p = malloc(n);
+		CHECK(p != NULL);
+		munmap(r + 2 * sz, sz);
+		q = map_at(p + sz, sz);
+		if (q == MAP_FAILED)
+			continue;	/* occupied; leak p and try again */
+		munmap(q, sz);
+		memset(p, 0, n);
+		q = realloc(p, 2 * sz);
+		CHECK(q != NULL);
+		/* moved (a hint the kernel ignored): nothing was exposed */
+		if (q == p)
+			CHECK(no_canary_bytes(q, n, sz));
+		free(q);
+		return;
+	}
+	CHECK(!"no block with free space after it");
 }
 
 /* ------------------------------------------------ replacement-only */
@@ -2469,10 +2563,18 @@ static const struct test tests[] = {
 	{ "aligned_sizes_nocanary", t_aligned_canary_sizes, NULL, E_OK, NULL },
 	{ "aligned_canary_free_sized_big", t_aligned_canary_free_sized_big,
 	    OPT("C"), E_ABORT, "recorded size" },
+	{ "aligned_canary_recalloc_big", t_aligned_canary_recalloc_big,
+	    OPT("C"), E_ABORT, "recorded size" },
+	{ "aligned_canary_realloc_no_leak", t_aligned_canary_realloc_no_leak,
+	    OPT("CJ"), E_OK, NULL },
 	{ "realloc_large_interior_shrink", t_realloc_large_interior_shrink,
 	    NULL, E_ABORT, "bogus" },
 	{ "realloc_large_interior_moved", t_realloc_large_interior_moved, NULL,
 	    E_ABORT, "bogus" },
+	{ "realloc_no_canary_leak_large", t_realloc_no_canary_leak_large,
+	    OPT("C"), E_OK, NULL },
+	{ "realloc_no_canary_leak_grow", t_realloc_no_canary_leak_grow,
+	    OPT("C"), E_OK, NULL },
 	{ "realloc_no_canary_leak", t_realloc_no_canary_leak, OPT("C"), E_OK,
 	    NULL },
 	{ "recallocarray_same_size", t_recallocarray_same_size, NULL, E_OK,
@@ -2485,6 +2587,8 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "bogus pointer" },
 	{ "recallocarray_same_stack", t_recallocarray_same_stack, NULL,
 	    E_ABORT, "bogus pointer" },
+	{ "recallocarray_same_page_start", t_recallocarray_same_page_start,
+	    NULL, E_ABORT, "bogus pointer" },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
 #if defined(__linux__)
 	{ "raw_clone_first_choices", t_raw_clone_first_choices, NULL, E_OK, NULL },

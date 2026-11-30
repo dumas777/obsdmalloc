@@ -113,7 +113,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 140 tests), five or six times:
+- the main suite (`tests/obmtest.c`, 145 tests), five or six times:
   - preloaded;
   - linked in statically;
   - in a fully static program (`-static`), where the C library can be linked statically;
@@ -126,7 +126,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 49 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 54 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

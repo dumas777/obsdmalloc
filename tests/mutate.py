@@ -170,6 +170,29 @@ MUTANTS = [
     ('chunk_grow_shows_canary', 'obsdmalloc.c',
      [('\t\t\thide_canary(p, datasz, B2SIZE(info->bucket));\n', '')],
      'runner:realloc_no_canary_leak', []),
+    # covered by the tests found while porting to ottomalloc
+    ('recalloc_same_page_start', 'obsdmalloc.c',
+     [('\t\t\twrterror(pool, "bogus pointer %p", p);\n\t\tnewptr = p;',
+       '\t\t\t;\n\t\tnewptr = p;')],
+     'runner:recallocarray_same_page_start', []),
+    ('large_same_pages_shows_canary', 'obsdmalloc.c',
+     [('\t\t\tif (p == r->p)\t\t/* OBM FIX (#9) */\n'
+       '\t\t\t\thide_canary(p, datasz, roldsz -\n'
+       '\t\t\t\t    mopts.malloc_guard);\n', '')],
+     'runner:realloc_no_canary_leak_large', []),
+    ('large_grow_shows_canary', 'obsdmalloc.c',
+     [('\t\t\t\t\t} else\t\t/* OBM FIX (#9) */\n'
+       '\t\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
+       '\t\t\t\t\t\t    mopts.malloc_guard);',
+       '\t\t\t\t\t}')],
+     'runner:realloc_no_canary_leak_grow', []),
+    ('aligned_recalloc_page_size', 'obsdmalloc.c',
+     [('\t\tif (REQSIZE(r, sz) < oldsize)\t\t/* OBM FIX (#7) */',
+       '\t\tif (sz - mopts.malloc_guard < oldsize)')],
+     'runner:aligned_canary_recalloc_big', []),
+    ('aligned_realloc_copies_canary', 'obsdmalloc.c',
+     [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
+     'runner:aligned_canary_realloc_no_leak', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);\n\tif (in_error++ == 0) {',
        '\tif (in_error++ == 0) {')],

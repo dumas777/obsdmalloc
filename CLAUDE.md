@@ -46,7 +46,7 @@
 - Tests that need a mapping at an exact address use `map_at()` (MAP_FIXED|MAP_EXCL, or MAP_FIXED_NOREPLACE), never plain hints: FreeBSD's ASLR ignores hints.
 - The hint-only run sets `OBM_TEST_HINT_ONLY=1`: there in-place growth has only a hint, so `realloc_in_place` accepts a moved block (contents still checked). Without the variable it must grow in place.
 - Tests named `static_*` need the hidden test hooks. The runner skips them unless `OBM_TEST_STATIC=1`, which the Makefile sets for `obmtest_static` and `obmtest_fullstatic`.
-- `make mutate` (`tests/mutate.py`, 49 mutants) must stay all-caught. When adding a protection, add its mutant. Each mutant's text must match exactly once, so code changes that break a mutant fail loudly.
+- `make mutate` (`tests/mutate.py`, 54 mutants) must stay all-caught. When adding a protection, add its mutant. Each mutant's text must match exactly once, so code changes that break a mutant fail loudly.
 - The fuzzer's op 15 is split by the seed byte (verify-all, plus reallocarray, memalign, valloc, pvalloc, free_sized, free_aligned_sized), so that older inputs in `tests/regressions/` keep their meaning for every other op.
 - The fuzzer's op 11 (usable size) with an odd seed byte makes the block's whole usable size part of the model, so later realloc, free_sized and recallocarray calls must keep and accept it (OBM FIX #11; `fuzz_usable_*` mutants, `tests/regressions/usable-*`). Even seeds keep the old meaning.
 - `make fuzz` (ASan+UBSan), `make tsan`, and `make fuzz-libfuzzer CC=clang` all use the OBM_PREFIX build.
