@@ -55,6 +55,6 @@
 
 ## Open items
 - Not run on FreeBSD (bare-metal host), NetBSD, Cygwin, aarch64, or 16K/64K-page kernels.
-- `tests/suid.c` is manual (needs root).
+- `tests/suid.c` is manual (needs root). It passed on Linux and FreeBSD on 2026-11-29, mutant-checked. Its "ok" message is printed even when `X` isn't set, so a run counts only with `OBSDMALLOC_OPTIONS=X` and the binary `-rwsr-xr-x root`.
 - Speed: the owner's goal is no more than 2x the native malloc. In the VM on 2026-11-29: 1.96x on 1 thread and 2.1x on 4. Threads now scale nearly linearly (0.45 s on 1 thread, 0.55 s on 4).
 - The page size is compile-time; a build that adapts at run time (several page sizes in one library) would help aarch64 distributions.
