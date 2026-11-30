@@ -17,6 +17,7 @@ core
 /tests/random_test
 /tests/random_test_fallback
 /tests/suid
+/tests/suid_check
 /tests/obmtest.conf
 /tests/preload-tmp/
 /tests/corpus/

@@ -219,15 +219,16 @@ tests/libobm_sysrandom.so: $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_sysrandom.o tests/obm_random_sysrandom.o $(LIBS)
 
-# manual (needs root): see tests/suid.c
-tests/suid: tests/suid.c libobsdmalloc.a
+# manual (needs root): see tests/suid.c.  tests/suid_check is the same
+# program, which make test runs unprivileged (tests/check_suid.sh).
+tests/suid tests/suid_check: tests/suid.c libobsdmalloc.a
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -o $@ tests/suid.c libobsdmalloc.a \
 	    $(TEST_LIBS)
 
 TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
-		tests/random_mode tests/obmtest_nopie
+		tests/random_mode tests/obmtest_nopie tests/suid_check
 TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
 		tests/libobm_pattern.so tests/libobm_hintonly.so
 
@@ -284,6 +285,7 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
 	    ./tests/pagesize_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
+	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libobsdmalloc.so libobsdmalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	LD_PRELOAD=$$lib ./tests/cxx_test || rc=1; \
