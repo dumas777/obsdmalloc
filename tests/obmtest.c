@@ -470,8 +470,15 @@ t_realloc_grows_in_place(void)
 		munmap(q, sz);
 		fill(p, sz, 5);
 		q = realloc(p, 2 * sz);
-		CHECK(q == p);
-		CHECK(check_fill(q, sz, 5));
+		CHECK(q != NULL && check_fill(q, sz, 5));
+		/*
+		 * Built as if the kernel could not refuse to replace a
+		 * mapping (libobm_hintonly.so), growing in place has only an
+		 * address hint, which ASLR may ignore (FreeBSD): then moving
+		 * is right.  Everywhere else it must grow in place.
+		 */
+		if (getenv("OBM_TEST_HINT_ONLY") == NULL)
+			CHECK(q == p);
 		free(q);
 		return;
 	}

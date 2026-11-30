@@ -258,10 +258,10 @@ test: all $(TESTS) $(TEST_SOS)
 	LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest \
 	    >/dev/null || rc=1; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest | \
-	    grep -v ' ok$$' || true; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest \
-	    >/dev/null || rc=1; \
+	OBM_TEST_HINT_ONLY=1 LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so \
+	    ./tests/obmtest | grep -v ' ok$$' || true; \
+	OBM_TEST_HINT_ONLY=1 LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so \
+	    ./tests/obmtest >/dev/null || rc=1; \
 	if $(MAKE) tests/libobm_sysrandom.so tests/random_test_sys \
 	    >/dev/null 2>&1; then \
 	    sys=$$(pwd)/tests/libobm_sysrandom.so; \
