@@ -81,25 +81,44 @@ obm_thread_id(void)
 	return tid;
 }
 
-/* The program's name, for diagnostics. */
+/* The program's name, for diagnostics: whatever the C library offers. */
+#if !OBM_HAVE_GETPROGNAME && !OBM_HAVE_INVOCATION_NAME && OBM_HAVE_PROGNAME
+extern const char *__progname;
+#endif
+
 static const char *
 obm_progname(void)
 {
-#if defined(__linux__) || defined(__CYGWIN__)
-	return program_invocation_short_name;
-#else
-	return getprogname();
+	const char *name = NULL;
+
+#if OBM_HAVE_GETPROGNAME
+	name = getprogname();
+#elif OBM_HAVE_INVOCATION_NAME
+	name = program_invocation_short_name;
+#elif OBM_HAVE_PROGNAME
+	name = __progname;
 #endif
+	return name != NULL && *name != '\0' ? name : "obsdmalloc";
 }
 
-/* issetugid(2); Linux has no such call, the kernel says it in auxv. */
+/*
+ * Is this a set-user-ID or set-group-ID program?  Then OBSDMALLOC_OPTIONS
+ * is ignored.  1 or 0 from issetugid(2) where it exists, else from the
+ * kernel's AT_SECURE (Linux: set-ID and file capabilities).  Both also
+ * cover a program that has since dropped its privileges.  -1 where there
+ * is neither: comparing the current IDs would miss exactly that program,
+ * so the caller treats "cannot tell" as set-ID (security over
+ * portability).
+ */
 static int
 obm_issetugid(void)
 {
-#if defined(__linux__)
+#if OBM_HAVE_ISSETUGID
+	return issetugid() != 0;
+#elif OBM_HAVE_GETAUXVAL
 	return getauxval(AT_SECURE) != 0;
 #else
-	return issetugid();
+	return -1;
 #endif
 }
 
@@ -287,21 +306,33 @@ obm_read_conf(char *buf, size_t *lenp)
 }
 
 /*
- * mmap(2), and on Linux OBM_MAP_CONCEAL: strip the private flag and keep
- * the mapping out of core dumps with madvise (OTTO FIX #3).
+ * mmap(2).  Where OBM_MAP_CONCEAL is a private bit (obm_port.h), strip it,
+ * and keep such a mapping out of core dumps with madvise(MADV_DONTDUMP)
+ * where that exists (OTTO FIX #3).
+ *
+ * OBM FIX (#12): where a mapping's maximum protection is fixed when it is
+ * made (NetBSD's PaX MPROTECT, on for every program by default), memory
+ * mapped PROT_NONE could never be made read/write again, and the library
+ * aborted at startup ("reservoir mprotect failed").  PROT_MPROTECT()
+ * allows read/write -- never execute -- later.
  */
 static void *
 obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
 	void *p;
 
-#if defined(OBM_CONCEAL_BY_MADVISE)
+#if defined(PROT_MPROTECT)
+	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
+#endif
+#if defined(OBM_CONCEAL_PRIVATE)
 	p = mmap(addr, len, prot, flags & ~OBM_MAP_CONCEAL, fd, off);
+#if defined(MADV_DONTDUMP)
 	if (p != MAP_FAILED && (flags & OBM_MAP_CONCEAL) &&
 	    madvise(p, len, MADV_DONTDUMP) != 0) {
 		munmap(p, len);
 		return MAP_FAILED;
 	}
+#endif
 #else
 	p = mmap(addr, len, prot, flags, fd, off);
 #endif
@@ -311,27 +342,19 @@ obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 /*
  * realloc() grows a large block in place with mmap(hint, flags), which
  * must fail rather than replace whatever is already mapped at hint.
- * The flags that say so:
- *   FreeBSD, DragonFly: MAP_FIXED | MAP_EXCL.
- *   Linux 4.17+:        MAP_FIXED | MAP_FIXED_NOREPLACE.  Older kernels
- *                       ignore the second flag and would honour plain
- *                       MAP_FIXED, so it is used only after a probe has
- *                       seen this kernel refuse to replace a mapping.
- *   Elsewhere:          none; 0 makes the address only a hint.
- * -DOBM_NO_NOREPLACE forces the last case (for testing).
+ * Candidates, whichever the headers define:
+ *   MAP_FIXED | MAP_EXCL               FreeBSD, DragonFly
+ *   MAP_FIXED | MAP_FIXED_NOREPLACE    Linux 4.17+
+ * A kernel that does not know the second flag would honour plain
+ * MAP_FIXED and replace the mapping (Linux before 4.17), so each is used
+ * only after a probe has seen this kernel refuse to replace a mapping
+ * and leave its contents alone.  With none, 0 makes the address only a
+ * hint.  -DOBM_NO_NOREPLACE forces that case (for testing).
  */
-#if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
-#define MAP_FIXED_NOREPLACE	0x100000	/* Linux 4.17 */
-#endif
-
+#if defined(MAP_EXCL) || defined(MAP_FIXED_NOREPLACE)
 static int
-obm_probe_noreplace(void)
+obm_noreplace_works(int flags)
 {
-#if defined(OBM_NO_NOREPLACE)
-	return 0;
-#elif defined(MAP_EXCL)
-	return MAP_FIXED | MAP_EXCL;
-#elif defined(__linux__)
 	size_t pg = (size_t)1 << OBM_PAGE_SHIFT;
 	int ok, saved_errno = errno;
 	char *p, *q;
@@ -342,16 +365,30 @@ obm_probe_noreplace(void)
 		return 0;
 	p[pg] = 1;
 	q = mmap(p + pg, pg, PROT_READ | PROT_WRITE,
-	    MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE, -1, 0);
-	ok = q == MAP_FAILED && errno == EEXIST && p[pg] == 1;
+	    MAP_ANON | MAP_PRIVATE | flags, -1, 0);
+	ok = q == MAP_FAILED && p[pg] == 1;
 	if (q != MAP_FAILED && q != p + pg)
 		munmap(q, pg);
 	munmap(p, 2 * pg);
 	errno = saved_errno;
-	return ok ? MAP_FIXED | MAP_FIXED_NOREPLACE : 0;
-#else
-	return 0;
+	return ok;
+}
 #endif
+
+static int
+obm_probe_noreplace(void)
+{
+#if !defined(OBM_NO_NOREPLACE)
+#if defined(MAP_EXCL)
+	if (obm_noreplace_works(MAP_FIXED | MAP_EXCL))
+		return MAP_FIXED | MAP_EXCL;
+#endif
+#if defined(MAP_FIXED_NOREPLACE)
+	if (obm_noreplace_works(MAP_FIXED | MAP_FIXED_NOREPLACE))
+		return MAP_FIXED | MAP_FIXED_NOREPLACE;
+#endif
+#endif
+	return 0;
 }
 
 
@@ -1048,10 +1085,17 @@ omalloc_init(void)
 			p = b;
 			break;
 		case 1:
-			if (!obm_issetugid())
+			j = obm_issetugid();
+			if (j == 0)
 				p = getenv("OBSDMALLOC_OPTIONS");
-			else
+			else {
+				if (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)
+					obm_errf("%s: obsdmalloc: "
+					    "OBSDMALLOC_OPTIONS ignored: this "
+					    "system cannot tell set-ID programs "
+					    "apart\n", obm_progname());
 				continue;
+			}
 			break;
 		case 2:
 			p = OBM_NAME(malloc_options);
@@ -3131,7 +3175,7 @@ obm_constructor(void)
  * is still in the delayed-free list.  With chunk canaries ('C') the bytes
  * after the request are canary, so only the requested size is usable.
  */
-#if defined(__FreeBSD__) || defined(__DragonFly__)
+#if OBM_HAVE_USABLE_CONST	/* const, unless a header says otherwise */
 #define OBM_USABLE_CONST	const
 #else
 #define OBM_USABLE_CONST

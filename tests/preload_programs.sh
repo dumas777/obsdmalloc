@@ -35,8 +35,8 @@ else
 	rc=1
 fi
 
-seq 1 200000 2>/dev/null | awk '{ print ($1 * 7919) % 100003 }' \
-    >"$tmp/nums" || true
+awk 'BEGIN { for (i = 1; i <= 200000; i++) print (i * 7919) % 100003 }' \
+    >"$tmp/nums"
 run sh			sh -c 'i=0; while [ $i -lt 200 ]; do i=$((i+1)); done; echo $i'
 run ls			ls -laR /usr/include
 run sort		sort -n "$tmp/nums"

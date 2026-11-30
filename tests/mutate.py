@@ -28,6 +28,8 @@ LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO]
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE', '-w']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
+NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
+             '-DOBM_HAVE_GETAUXVAL=0']
 
 # name, file, [(old, new), ...], check, extra compiler flags
 # check: "runner:t1,t2"   tests/obmtest -t ..., library preloaded
@@ -37,6 +39,8 @@ HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 #        "random", "random_fallback"
 #        "ext_refs"       tests/obmtest.c built with the mutated
 #                         tests/obm_ext.h, then tests/check_ext_refs.sh
+#        "env_failclosed" tests/check_env_failclosed.sh against the mutant
+#                         (built with NOSETUGID: no set-ID test available)
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
@@ -78,7 +82,7 @@ MUTANTS = [
 		wrterror(''')],
      'runner:signal_reentry', []),
     ('atfork', 'obsdmalloc.c',
-     [('''	if (first && pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
+     [('''	if (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
 	    obm_atfork_child) != 0)''', '''	if (0)''')],
      'runner:fork_threads', []),
     ('pool_index_check', 'obsdmalloc.c',
@@ -238,6 +242,14 @@ MUTANTS = [
      [('			ret = sz - mopts.malloc_guard;\n',
        '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'fuzz', []),
+    # security over portability: no set-ID test, no OBSDMALLOC_OPTIONS
+    ('setugid_guess', 'obsdmalloc.c',
+     [('#else\n\treturn -1;\n#endif\n}',
+       '#else\n\treturn getuid() != geteuid() || getgid() != getegid();\n'
+       '#endif\n}')], 'env_failclosed', NOSETUGID),
+    ('setugid_silent', 'obsdmalloc.c',
+     [('\t\t\t\tif (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)\n',
+       '\t\t\t\tif (0)\n')], 'env_failclosed', NOSETUGID),
     # preloaded tests must link where libc lacks these (NetBSD)
     ('ext_strong_usable', 'tests/obm_ext.h',
      [('	    __asm__(EXT_SYM(malloc_usable_size)) __attribute__((__weak__));',
@@ -347,6 +359,10 @@ def check(name, path, edits, how, extra):
         return run(['sh', 'tests/check_build.sh', shared(name, objs), a, '0']) != 0
     if how == 'exports':
         return run(['sh', 'tests/check_exports.sh', shared(name, objs)]) != 0
+    if how == 'env_failclosed':
+        return run(['sh', 'tests/check_env_failclosed.sh',
+                    os.path.join(REPO, 'libobsdmalloc.so'),
+                    shared(name, objs)]) != 0
     if how in ('random', 'random_fallback'):
         flags = ['-DOBM_RANDOM_FALLBACK'] if how == 'random_fallback' else []
         o = os.path.join(OUT, name + '-random.o')

@@ -41,9 +41,7 @@
  *                       obm_port.h), in which case that part is not built.
  */
 
-#include "obm_port.h"
-
-#include <signal.h>
+#include "obm_port.h"	/* every system header, <signal.h> too */
 
 /* ---- ChaCha20, keystream only (chacha_private.h) ---- */
 
@@ -400,7 +398,7 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 	if ((p = mmap(NULL, sizeof(*p), PROT_READ|PROT_WRITE, flags, -1,
 	    0)) == MAP_FAILED)
 		return (-1);
-#if defined(__linux__)
+#if defined(MADV_DONTDUMP)
 	/* keep the key out of core dumps; best effort (Linux 3.4+) */
 	(void)madvise(p, sizeof(*p), MADV_DONTDUMP);
 #endif

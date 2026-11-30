@@ -18,17 +18,77 @@
  * obm_port.h: everything that differs between the systems obsdmalloc runs
  * on, shared by obsdmalloc.c and obm_random.c.  Include it first.
  *
- * Supported: Linux (glibc and musl), FreeBSD, NetBSD, DragonFly and
- * Cygwin, with GCC or Clang (C11 plus the common GNU attributes).
- * Requirements: mmap(2), mprotect(2), POSIX threads, getentropy(3).
+ * Targets any modern POSIX system and C library, with GCC or Clang (C11
+ * plus the common GNU attributes).  Requirements: mmap(2) with MAP_ANON,
+ * mprotect(2), POSIX threads, getentropy(3) (all POSIX.1-2024).
+ *
+ * Everything optional is decided by feature, never by the system's name:
+ *   - constants a header defines (MADV_DONTDUMP, MAP_NOCORE, ...) are
+ *     tested with #ifdef;
+ *   - functions no header can reveal (issetugid, getauxval, the program's
+ *     name, arc4random) are probed by the build: the Makefile compiles
+ *     this header as a small program once per OBM_PROBE_<NAME> (below)
+ *     and records the results in obm_config.h as OBM_HAVE_<NAME>;
+ *   - whatever is missing has a portable fallback.
+ * The only system names left mark known quirks (FreeBSD's threads before
+ * libthr starts), page-size defaults and the generator policy; an unknown
+ * system always gets the portable choice.  make test builds the library
+ * once with every system name hidden (OBM_TEST_UNKNOWN_OS) to keep it so.
  */
 #ifndef OBM_PORT_H
 #define OBM_PORT_H
 
-#if defined(__linux__) || defined(__CYGWIN__)
+/*
+ * Ask every C library for all of its declarations (MAP_ANON, madvise,
+ * getauxval and the like hide behind these in some); each is ignored
+ * where it means nothing.
+ */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE		/* MAP_*, program_invocation_short_name */
+#define _GNU_SOURCE		/* glibc, musl, Cygwin */
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE		/* glibc */
+#endif
+#ifndef __EXTENSIONS__
+#define __EXTENSIONS__		/* Solaris, illumos */
+#endif
+#ifndef _ALL_SOURCE
+#define _ALL_SOURCE		/* AIX */
+#endif
+
+/*
+ * The build's probe results (see the top of this file).  A build without
+ * the Makefile has none: every OBM_HAVE_* is then 0 and the portable
+ * fallbacks are used, except as noted.
+ */
+#if !defined(OBM_PROBE) && defined(__has_include)
+#if __has_include("obm_config.h")
+#include "obm_config.h"
+#endif
+#endif
+#ifndef OBM_CONFIGURED
+#define OBM_CONFIGURED		0
+#endif
+#ifndef OBM_HAVE_ISSETUGID
+#define OBM_HAVE_ISSETUGID	0	/* issetugid(2) */
+#endif
+#ifndef OBM_HAVE_GETAUXVAL
+#define OBM_HAVE_GETAUXVAL	0	/* getauxval(AT_SECURE) */
+#endif
+#ifndef OBM_HAVE_GETPROGNAME
+#define OBM_HAVE_GETPROGNAME	0	/* getprogname(3) */
+#endif
+#ifndef OBM_HAVE_INVOCATION_NAME
+#define OBM_HAVE_INVOCATION_NAME 0	/* program_invocation_short_name */
+#endif
+#ifndef OBM_HAVE_PROGNAME
+#define OBM_HAVE_PROGNAME	0	/* extern char *__progname */
+#endif
+#ifndef OBM_HAVE_ARC4RANDOM
+#define OBM_HAVE_ARC4RANDOM	0	/* arc4random(3) in the C library */
+#endif
+#ifndef OBM_HAVE_USABLE_CONST		/* no conflicting prototype in sight */
+#define OBM_HAVE_USABLE_CONST	1
 #endif
 
 #include <sys/types.h>
@@ -48,8 +108,69 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#if defined(__linux__)
+#include <signal.h>
+#if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
+#endif
+
+/*
+ * The build's probes: each is this header compiled and linked as a
+ * program (cc -DOBM_PROBE -DOBM_PROBE_<NAME> -x c obm_port.h).  It links
+ * only if the C library has the function.  NONE must always work: if it
+ * does not, the compiler cannot build programs and the probes mean
+ * nothing, so the build stops.
+ */
+#if defined(OBM_PROBE)
+#if defined(OBM_PROBE_NONE)
+int main(void) { return 0; }
+#elif defined(OBM_PROBE_ISSETUGID)
+int main(void) { return issetugid(); }
+#elif defined(OBM_PROBE_GETAUXVAL)
+int main(void) { return getauxval(AT_SECURE) != 0; }
+#elif defined(OBM_PROBE_GETPROGNAME)
+int main(void) { return getprogname() == NULL; }
+#elif defined(OBM_PROBE_INVOCATION_NAME)
+int main(void) { return program_invocation_short_name == NULL; }
+#elif defined(OBM_PROBE_PROGNAME)
+extern const char *__progname;
+int main(void) { return __progname == NULL; }
+#elif defined(OBM_PROBE_ARC4RANDOM)
+int main(void)
+{
+	uint32_t x;
+
+	arc4random_buf(&x, sizeof(x));
+	return (int)((x ^ arc4random()) & arc4random_uniform(2));
+}
+#elif defined(OBM_PROBE_USABLE_CONST)
+size_t	malloc_usable_size(const void *);	/* clashes with no header's? */
+int main(void) { return 0; }
+#else
+#error "unknown OBM_PROBE_*"
+#endif
+#endif /* OBM_PROBE */
+
+/*
+ * Test builds only (make test: "as an unknown POSIX system"): forget which
+ * system this is, after every system header has been read, so that only
+ * the feature tests in this file and the build's probes decide.  Every
+ * system header must be included above this point.
+ */
+#ifdef OBM_TEST_UNKNOWN_OS
+#undef __linux__
+#undef __linux
+#undef linux
+#undef __gnu_linux__
+#undef __GLIBC__
+#undef __FreeBSD__
+#undef __NetBSD__
+#undef __OpenBSD__
+#undef __DragonFly__
+#undef __CYGWIN__
+#undef __APPLE__
+#undef __sun
+#undef sun
+#undef __illumos__
 #endif
 
 #if !defined(__GNUC__)
@@ -181,45 +302,55 @@ struct {								\
  * MAP_CONCEAL marks the pool used by malloc_conceal(): keep it out of
  * core dumps.  The allocator also recognises that pool by a non-zero
  * mmap flag (memory freed there is always cleared), so it must be
- * non-zero and harmless for anonymous mappings.
- *   FreeBSD, DragonFly: MAP_NOCORE does exactly this.
- *   Linux: no such mmap flag, but madvise(MADV_DONTDUMP).  OBM_MAP_CONCEAL
- *          is a private bit that obm_mmap() strips and turns into that.
- *   Others: a harmless flag; concealed memory may appear in core dumps.
+ * non-zero.
+ *   MAP_CONCEAL (OpenBSD) or MAP_NOCORE (FreeBSD, DragonFly): the flag
+ *   itself does this.
+ *   Otherwise OBM_MAP_CONCEAL is a private bit that obm_mmap() strips
+ *   before calling mmap(2), and turns into madvise(MADV_DONTDUMP) where
+ *   that exists (Linux).  Without either, concealed memory may appear in
+ *   core dumps.  The bit must differ from every flag the allocator passes.
  */
-#if defined(MAP_CONCEAL)		/* OpenBSD */
+#if defined(MAP_CONCEAL)
 #define OBM_MAP_CONCEAL		MAP_CONCEAL
 #elif defined(MAP_NOCORE)
 #define OBM_MAP_CONCEAL		MAP_NOCORE
-#elif defined(__linux__)
-#define OBM_CONCEAL_BY_MADVISE
-#define OBM_MAP_CONCEAL		0x40000000
-#if (OBM_MAP_CONCEAL & (MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANON | \
-    MAP_NORESERVE))
-#error "OBM_MAP_CONCEAL collides with a real mmap flag"
-#endif
-#elif defined(MAP_NORESERVE)		/* NetBSD, Cygwin */
-#define OBM_MAP_CONCEAL		MAP_NORESERVE
 #else
-#error "define OBM_MAP_CONCEAL: a harmless non-zero mmap(2) flag"
+#define OBM_CONCEAL_PRIVATE
+#if defined(MAP_FIXED_NOREPLACE)
+#define OBM_MAP_NOREPLACE_FLAGS	MAP_FIXED_NOREPLACE
+#else
+#define OBM_MAP_NOREPLACE_FLAGS	0
+#endif
+#if defined(MAP_EXCL)
+#define OBM_MAP_USED		(MAP_SHARED | MAP_PRIVATE | MAP_FIXED | \
+				    MAP_ANON | OBM_MAP_NOREPLACE_FLAGS | MAP_EXCL)
+#else
+#define OBM_MAP_USED		(MAP_SHARED | MAP_PRIVATE | MAP_FIXED | \
+				    MAP_ANON | OBM_MAP_NOREPLACE_FLAGS)
+#endif
+#if !(0x40000000 & OBM_MAP_USED)
+#define OBM_MAP_CONCEAL		0x40000000
+#elif !(0x20000000 & OBM_MAP_USED)
+#define OBM_MAP_CONCEAL		0x20000000
+#elif !(0x10000000 & OBM_MAP_USED)
+#define OBM_MAP_CONCEAL		0x10000000
+#else
+#error "no free mmap(2) flag bit for OBM_MAP_CONCEAL"
+#endif
 #endif
 
 /*
  * Ask the kernel to zero [p, p+len) in fork children, as OpenBSD's
  * MAP_INHERIT_ZERO does; 0 on success.  This also covers children that
  * bypass libc's fork (a raw clone system call), which skip fork handlers.
- *   Linux 4.14+: madvise(MADV_WIPEONFORK)
- *   FreeBSD 12+: minherit(INHERIT_ZERO)
- *   NetBSD 8+:   minherit(MAP_INHERIT_ZERO)
- * -DOBM_RANDOM_FALLBACK pretends it is never available (for testing).
+ * Whichever the headers offer:
+ *   madvise(MADV_WIPEONFORK)     Linux 4.14+
+ *   minherit(INHERIT_ZERO)       FreeBSD 12+
+ *   minherit(MAP_INHERIT_ZERO)   NetBSD 8+, OpenBSD
+ * Without one (or when the kernel refuses), the callers fall back to
+ * noticing a new process id.  -DOBM_RANDOM_FALLBACK pretends it is never
+ * available (for testing).
  */
-#if defined(__linux__) && !defined(MADV_WIPEONFORK)
-#define MADV_WIPEONFORK		18	/* Linux 4.14 */
-#endif
-#if defined(__linux__) && !defined(MADV_DONTDUMP)
-#define MADV_DONTDUMP		16	/* Linux 3.4 */
-#endif
-
 static inline int
 obm_wipe_on_fork(void *p, size_t len)
 {
@@ -227,11 +358,11 @@ obm_wipe_on_fork(void *p, size_t len)
 	(void)p;
 	(void)len;
 	return -1;
-#elif defined(__linux__)
+#elif defined(MADV_WIPEONFORK)
 	return madvise(p, len, MADV_WIPEONFORK);
-#elif defined(INHERIT_ZERO)		/* FreeBSD */
+#elif defined(INHERIT_ZERO)
 	return minherit(p, len, INHERIT_ZERO);
-#elif defined(MAP_INHERIT_ZERO)		/* NetBSD, OpenBSD */
+#elif defined(MAP_INHERIT_ZERO)
 	return minherit(p, len, MAP_INHERIT_ZERO);
 #else
 	(void)p;
@@ -295,8 +426,9 @@ obm_threads_ready(void)
  *                            unless the kernel offers vDSO getrandom
  *                            (glibc 2.41, Linux 6.11).
  *   OBM_SYSTEM_ARC4RANDOM=0  the embedded copy of OpenBSD's, obm_random.c
- *                            (hidden).  The default elsewhere; musl has no
- *                            arc4random.
+ *                            (hidden).  The default elsewhere: whether a
+ *                            C library's version is safe here has to be
+ *                            checked by hand, system by system.
  */
 #ifndef OBM_SYSTEM_ARC4RANDOM
 #if defined(__FreeBSD__)
@@ -324,9 +456,8 @@ struct obm_rng {
 OBM_HIDDEN int	obm_rng_buf(struct obm_rng *, void *, size_t);
 
 #if OBM_SYSTEM_ARC4RANDOM
-#if defined(__GLIBC__) && \
-    (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 36))
-#error "OBM_SYSTEM_ARC4RANDOM=1 needs glibc 2.36 or later"
+#if OBM_CONFIGURED && !OBM_HAVE_ARC4RANDOM && !defined(OBM_PROBE)
+#error "OBM_SYSTEM_ARC4RANDOM=1, but the C library has no arc4random"
 #endif
 
 static inline uint32_t
@@ -341,9 +472,16 @@ obm_arc4random_buf(void *buf, size_t n)
 	arc4random_buf(buf, n);
 }
 
+/*
+ * OBM FIX (#13): OpenBSD's contract is 0 for any bound below 2, and the
+ * allocator relies on it (its bounds can be 0).  NetBSD's libc divides by
+ * the bound and dies of SIGFPE on 0, so keep the contract here.
+ */
 static inline uint32_t
 obm_arc4random_uniform(uint32_t upper_bound)
 {
+	if (upper_bound < 2)
+		return 0;
 	return arc4random_uniform(upper_bound);
 }
 

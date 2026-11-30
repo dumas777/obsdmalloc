@@ -1,8 +1,8 @@
 # obsdmalloc
 
-OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator on Linux (glibc and musl), FreeBSD, NetBSD and Cygwin. Load it into any program with `LD_PRELOAD`, or link it in.
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD and NetBSD, and meant to build as is on others (Solaris, Cygwin, ...). Load it into any program with `LD_PRELOAD`, or link it in.
 
-Security comes first and speed second, in that order, as in OpenBSD. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set. Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
+Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set. Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
 ## Files
 
@@ -34,8 +34,10 @@ make llvm-test       # clang, clang++, ld.lld, llvm-ar, llvm-nm
 
 You need:
 - a C11 compiler with GNU attributes (GCC or Clang);
-- `make` (BSD make, or GNU make 4.0 or later);
-- POSIX threads, `mmap` and `getentropy()` (glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Cygwin 3+).
+- a `make` with POSIX.1-2024's `!=` (BSD make, or GNU make 4.0 or later; on Solaris, `gmake`);
+- POSIX threads, `mmap` with `MAP_ANON`, and `getentropy()` (all in POSIX.1-2024: glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Solaris 11.3+, Cygwin 3+).
+
+**Portability.** Nothing depends on the system's name. What headers define (dump exclusion, wipe-on-fork, mmap's no-replace flag, PaX's `PROT_MPROTECT`) is tested with `#ifdef`. Functions no header reveals (`issetugid`, `getauxval`, the program's name, `arc4random`) are probed by the build, which prints what it found (`obm_config.h: ISSETUGID=1 GETAUXVAL=0 ...`). Whatever is missing has a portable fallback, unless the fallback would be less secure: on a system with neither `issetugid()` nor `getauxval(AT_SECURE)`, `OBSDMALLOC_OPTIONS` is ignored, with a note, because the library cannot tell a set-user-ID program apart. `make test` runs the suite against a build that has been told nothing about the system it runs on, to keep it so.
 
 musl works out of the box: the library brings its own `arc4random` and list macros.
 
@@ -87,7 +89,7 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
-2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs;
+2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability);
 3. `const char *const malloc_options = "...";` defined in the program. A program that is not linked with `-lobsdmalloc` must be linked with `-rdynamic` for this to work, because otherwise it does not export the variable.
 
 ### The options file
@@ -121,14 +123,16 @@ The file is used only if it is a regular file, owned by root (or by the program'
   - in a fully static program (`-static`), where the C library can be linked statically;
   - with every uninitialised local filled with a garbage pattern;
   - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the Cygwin code paths);
+  - built as for a system it has never heard of (every system name hidden from its code);
   - with the C library's arc4random, where it has one;
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
-- the options file, a program-defined `malloc_options`, the page-size check and the export list;
+- the options file, a program-defined `malloc_options`, the page-size check, the export list, and that `OBSDMALLOC_OPTIONS` is ignored where no set-ID test exists;
+- that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
 - a C++ program;
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 56 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 58 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
@@ -141,7 +145,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, and aarch64 Alpine Linux (musl, 4 KiB pages). Not yet run on NetBSD, Cygwin, aarch64 with glibc, or 16K/64K-page kernels. Their code paths are written, but untested.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, and aarch64 Alpine Linux (musl, 4 KiB pages). On NetBSD 11.1 amd64 the portability changes have been checked with gcc and clang (preloaded base programs, the suite as a normal and as an unknown system, the build probes), but the full test targets have not been run yet. Not yet run on Solaris, Cygwin, aarch64 with glibc, or 16K/64K-page kernels.
 
 ## Acknowledgements
 
