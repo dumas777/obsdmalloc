@@ -97,6 +97,8 @@ main(int argc, char *argv[])
 	check("conf_x", "X\n", 1);
 	check("conf_x_no_newline", "X", 1);
 	check("conf_only_first_line", "J\nX\n", 0);
+	/* the README's example form: several letters, no prefix */
+	check("conf_several_options", "CGJX\n", 1);
 	/* longer than the internal buffer: truncated, never overflowed */
 	check("conf_long_line", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 	    "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n", 1);

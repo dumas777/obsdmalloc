@@ -88,6 +88,28 @@ They are read in this order, later ones adding to earlier ones:
 2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs;
 3. `const char *const malloc_options = "...";` defined in the program. A program that is not linked with `-lobsdmalloc` must be linked with `-rdynamic` for this to work, because otherwise it does not export the variable.
 
+### The options file
+
+`/etc/obsdmalloc.conf` sets options for every program that uses obsdmalloc. It takes the place of OpenBSD's `vm.malloc_conf` sysctl, but its format is simpler: the first line is just the option letters, exactly as you would write them in `OBSDMALLOC_OPTIONS`. There is no `vm.malloc_conf=` prefix and no `KEY=value` syntax, and any lines after the first are ignored.
+
+For example, to turn on canaries, guard pages and more junk filling for everything (as root):
+
+```sh
+printf 'CGJ\n' > /etc/obsdmalloc.conf
+chown root /etc/obsdmalloc.conf
+chmod 644 /etc/obsdmalloc.conf
+```
+
+The file then contains this one line:
+
+```
+CGJ
+```
+
+Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take effect, but every program prints an "unknown option" warning for each of the other characters.
+
+The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is silently ignored, because anyone who could write it could weaken every program, set-user-ID ones included.
+
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
