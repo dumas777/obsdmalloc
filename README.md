@@ -1,6 +1,8 @@
 # obsdmalloc
 
-OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD and NetBSD, and meant to build as is on others (Solaris, Cygwin, ...). Load it into any program with `LD_PRELOAD`, or link it in.
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD, NetBSD, DragonFly BSD and Solaris, and meant to build as is on others (Cygwin, ...). Load it into any program with `LD_PRELOAD`, or link it in.
+
+> **Experimental: use at your own risk.** obsdmalloc is new. Its test suite is extensive (unit tests, fuzzing, mutation testing, real programs run with it preloaded, on several systems), but an allocator sits under every program it is loaded into, and only long use in the real world shows it to be dependable. That has not happened yet. Expect bugs, try it first where a crash costs little, and report what you find: open an issue at https://github.com/dumas777/obsdmalloc/issues with the program, the system, and the message obsdmalloc printed (`program(pid) in function(): message`). It comes with no warranty: see the ISC licence in [LICENSE](LICENSE).
 
 Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set. Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
@@ -134,7 +136,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 57 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 58 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
@@ -147,7 +149,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, and aarch64 Alpine Linux (musl, 4 KiB pages). On NetBSD 11.1 amd64 the portability changes have been checked with gcc and clang (preloaded base programs, the suite as a normal and as an unknown system, the build probes), but the full test targets have not been run yet. Not yet run on Solaris, Cygwin, aarch64 with glibc, or 16K/64K-page kernels.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. Not yet run on Cygwin, aarch64 with glibc, or 16K/64K-page kernels.
 
 ## Acknowledgements
 

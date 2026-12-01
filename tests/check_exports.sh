@@ -16,12 +16,17 @@ free_sized freezero malloc malloc_conceal malloc_options
 malloc_usable_size memalign posix_memalign pvalloc realloc reallocarray
 recallocarray valloc"
 
-# defined, global symbols in the dynamic symbol table (text or data)
-actual=$($NM -D --defined-only "$lib" 2>/dev/null |
-    awk 'NF >= 3 && $2 ~ /^[A-Z]$/ && $2 != "U" { print $3 }' |
+# Defined, global symbols in the dynamic symbol table (text or data), in
+# nm's POSIX format ("name type value size"), which every nm prints the
+# same way (GNU, LLVM, BSD, Solaris).  Leave out what linkers define.
+# [[:upper:]], not [A-Z]: in some locales (Solaris') that range also
+# matches lowercase letters, the weak undefined "w" and "v".
+actual=$($NM -P -g -D "$lib" 2>/dev/null |
+    awk 'NF >= 2 && $2 ~ /^[[:upper:]]$/ && $2 != "U" { print $1 }' |
     sed 's/@.*//' |
     grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' \
-        -e '^__bss_start$' |
+        -e '^__bss_start$' -e '^_etext$' -e '^_DYNAMIC$' \
+        -e '^_GLOBAL_OFFSET_TABLE_$' -e '^_PROCEDURE_LINKAGE_TABLE_$' |
     sort -u | tr '\n' ' ')
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ')
 

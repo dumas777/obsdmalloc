@@ -15,9 +15,11 @@ want=$2
 name=${3:-check_random_source}
 NM=${NM:-nm}
 
-imports=$($NM -D --undefined-only "$lib" 2>/dev/null |
-    awk '{ print $NF }' | sed 's/@.*//' | grep '^arc4random' | sort -u |
-    tr '\n' ' ')
+# undefined symbols, in nm's POSIX format ("name type ..."; weak ones are
+# "w" or "v" in GNU and LLVM nm, "U" in Solaris')
+imports=$($NM -P -g -D "$lib" 2>/dev/null |
+    awk '$2 == "U" || $2 == "w" || $2 == "v" { print $1 }' |
+    sed 's/@.*//' | grep '^arc4random' | sort -u | tr '\n' ' ')
 case $want in
 system)
 	case " $imports" in

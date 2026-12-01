@@ -14,8 +14,9 @@ ulimit -c 0
 
 out=$(LD_PRELOAD="$lib" "$prog" 2>&1)
 rc=$?
-# 134 = 128 + SIGABRT (the shell may also report it as 262 or "Aborted")
-if [ "$rc" -eq 134 ] && echo "$out" | grep -q 'OBM_PAGE_SHIFT'; then
+# 134 = 128 + SIGABRT; ksh (Solaris' sh) reports 262 = 256 + SIGABRT
+if { [ "$rc" -eq 134 ] || [ "$rc" -eq 262 ]; } &&
+    echo "$out" | grep -q 'OBM_PAGE_SHIFT'; then
 	printf '%-24s ok\n' check_pagesize
 	exit 0
 fi

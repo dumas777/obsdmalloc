@@ -95,6 +95,21 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
 		done; rm -f obm_ldprobe.out
 LIBS =		-lpthread $(HARDEN_LINK)
+# A library built for pages larger than 4K gets its segments aligned to
+# that size, where the linker takes -z max-page-size.  Otherwise a
+# page-aligned bss can end up in a LOAD segment of its own with no file
+# data, which DragonFly's loader rejects ("mmap of data failed") before
+# the library can say anything.  Only for larger pages: the linker's own
+# default (64K on aarch64) is never lowered.
+OBM_PAGE_LDPROBE = >/dev/null 2>&1 && echo "$$f"; rm -f obm_ldprobe.out
+OBM_PAGE_LDFLAGS != s=$(OBM_PAGE_SHIFT); [ "$$s" -gt 12 ] && \
+		f="-Wl,-z,max-page-size=$$((1 << s))" && \
+		echo 'int obm_x;' | $(CC) -shared -fPIC $$f -x c \
+		-o obm_ldprobe.out - $(OBM_PAGE_LDPROBE)
+OBM_WRONG_LDFLAGS != s=$(OBM_WRONG_SHIFT); [ "$$s" -gt 12 ] && \
+		f="-Wl,-z,max-page-size=$$((1 << s))" && \
+		echo 'int obm_x;' | $(CC) -shared -fPIC $$f -x c \
+		-o obm_ldprobe.out - $(OBM_PAGE_LDPROBE)
 
 SRCS =		obsdmalloc.c obm_random.c obm_port.h obsdmalloc.h obm_config.h
 OBJS =		obsdmalloc.o obm_random.o
@@ -140,8 +155,8 @@ libobsdmalloc.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
 libobsdmalloc.so.$(SOVERSION): $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) -shared \
-	    -Wl,-h,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
+	    -shared -Wl,-h,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
 
 libobsdmalloc.so: libobsdmalloc.so.$(SOVERSION)
 	ln -sf libobsdmalloc.so.$(SOVERSION) $@
@@ -174,7 +189,7 @@ tests/libobm_wrongpage.so: $(SRCS) obm_random.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
 	    -UOBM_PAGE_SHIFT -DOBM_PAGE_SHIFT=$(OBM_WRONG_SHIFT) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_wrongpage.o
-	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
+	$(CC) $(CFLAGS) $(LDFLAGS) $(OBM_WRONG_LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_wrongpage.o obm_random.o $(LIBS)
 
 # As on a kernel that can neither refuse to replace a mapping nor wipe

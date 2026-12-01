@@ -141,10 +141,14 @@ MUTANTS = [
      'static:no_false_sharing', []),
     # found by the final security review
     ('fork_holds_locks', 'obsdmalloc.c',
-     [('\tpthread_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use',
-       '\tpthread_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
+     [('\tobm_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use',
+       '\tobm_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
        '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
      'runner:fork_stdio', []),
+    ('fork_wait_unbounded', 'obsdmalloc.c',
+     [('(t.tv_nsec - t0.tv_nsec) >= OBM_FORK_WAIT_NS)',
+       '(t.tv_nsec - t0.tv_nsec) >= OBM_FORK_WAIT_NS * 100000)')],
+     'static:static_fork_wait_bounded', []),
     ('fork_no_replace', 'obsdmalloc.c',
      [('\tif (lost != 0 && obm_is_ready()) {', '\tif (0) {')],
      'static:static_fork_busy_pool_realloc', []),

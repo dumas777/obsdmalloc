@@ -66,6 +66,13 @@ void		obm_test_set_pool_index(int, int);
 /* Also hidden: mark the calling thread's pool busy (1) or not (0). */
 void		obm_test_mark_busy(int);
 #pragma weak obm_test_mark_busy
+/*
+ * Also hidden: make each yield in fork()'s wait for busy pools also
+ * sleep this many milliseconds, as a yield to other runnable threads
+ * may take a whole time slice (Solaris).  0 = plain yields.
+ */
+void		obm_test_slow_yield(unsigned);
+#pragma weak obm_test_slow_yield
 
 #define TIMEOUT_SECS	60
 
@@ -1290,15 +1297,23 @@ child_worker(void *arg)
  * fork() while other threads hold malloc locks must not deadlock.  The
  * child runs as many threads as there can be pools, so between them they
  * take every pool lock a spinner might have held at fork time.
+ *
+ * Two spinners per CPU, up to 16: no more can be inside malloc at the
+ * moment of a fork.  More only slow fork() down where libc stops every
+ * other thread one by one first (Solaris' suspend_fork(): with 16 busy
+ * threads on 2 CPUs, this test took 50-60 s there, with or without
+ * obsdmalloc).
  */
 static void
 t_fork_threads(void)
 {
-	enum { SPIN = 16, CHILD = 32 };
-	pthread_t t[SPIN];
-	int i, status;
+	enum { SPIN_MAX = 16, CHILD = 32 };
+	pthread_t t[SPIN_MAX];
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int i, status, spin;
 
-	for (i = 0; i < SPIN; i++)
+	spin = ncpu > 0 && ncpu < SPIN_MAX / 2 ? 2 * (int)ncpu : SPIN_MAX;
+	for (i = 0; i < spin; i++)
 		CHECK(pthread_create(&t[i], NULL, spinner, NULL) == 0);
 	for (i = 0; i < 50; i++) {
 		pid_t pid = fork();
@@ -1321,7 +1336,7 @@ t_fork_threads(void)
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
 	stop_spinning = 1;
-	for (i = 0; i < SPIN; i++)
+	for (i = 0; i < spin; i++)
 		pthread_join(t[i], NULL);
 }
 
@@ -1794,6 +1809,42 @@ t_static_fork_busy_pool_free(void)
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	free(p);			/* the parent's pool is fine */
+}
+
+/*
+ * fork() waits for busy pools only briefly: the child sets aside any
+ * that are still busy, so waiting longer gains nothing.  The wait was
+ * 100 sched_yield() calls.  Where each yield gives the CPU to another
+ * runnable thread for a whole time slice (Solaris: about 80 ms with 16
+ * threads busy in malloc on 2 CPUs), one fork() took up to 8 seconds,
+ * and fork_threads ran out of time.  The hook makes each yield sleep
+ * 20 ms, as on such a system: fork() must still return within 1 s
+ * (a bound in time, not in yields).
+ */
+static void
+t_static_fork_wait_bounded(void)
+{
+	struct timespec a, b;
+	double ms;
+	int status;
+	pid_t pid;
+
+	free(malloc(1));			/* this thread's pool exists */
+	obm_test_slow_yield(20);
+	obm_test_mark_busy(1);
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	obm_test_mark_busy(0);
+	obm_test_slow_yield(0);
+	CHECK(pid > 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+	if (ms >= 1000)
+		fprintf(stderr, "fork() took %.0f ms with a busy pool\n", ms);
+	CHECK(ms < 1000);
 }
 
 static void
@@ -2589,6 +2640,8 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "static_fork_busy_pool_realloc", t_static_fork_busy_pool_realloc,
 	    NULL, E_ABORT, "busy at fork" },
+	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
+	    NULL },
 	{ "static_pool_index_high", t_static_pool_index_high, NULL, E_ABORT,
 	    "bad pool index" },
 	{ "static_pool_index_negative", t_static_pool_index_negative, NULL,

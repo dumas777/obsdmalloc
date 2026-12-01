@@ -26,8 +26,9 @@ else
 fi
 
 if [ "$hard" = 1 ]; then
-	if $NM -D --undefined-only "$so" 2>/dev/null |
-	    grep -q '__stack_chk_fail'; then
+	if $NM -P -g -D "$so" 2>/dev/null |
+	    awk '$2 == "U" { sub(/@.*/, "", $1); print $1 }' |
+	    grep -q '^__stack_chk_fail$'; then
 		printf '%-24s ok\n' check_stack_protector
 	else
 		printf '%-24s FAIL\n' check_stack_protector

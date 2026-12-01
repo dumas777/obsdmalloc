@@ -22,11 +22,17 @@ rc=0
 bad=
 
 for prog in "$@"; do
-	# undefined symbols, strong ("U") or weak ("w", "v"), maybe with a
-	# symbol version (name@GLIBC_2.2.5)
-	strong=$($NM "$prog" 2>/dev/null |
-	    awk '$1 == "U" || $1 == "w" || $1 == "v" {
-		sub(/@.*/, "", $2); print $2 }')
+	# Undefined symbols, strong ("U") or weak ("w", "v"; Solaris' nm
+	# shows both as "U"), maybe with a symbol version
+	# (name@GLIBC_2.2.5).  nm's POSIX format ("name type value size"):
+	# the default formats differ, and a line no pattern matched would
+	# pass every program (Solaris' table did).
+	strong=$($NM -P -g "$prog" 2>/dev/null |
+	    awk '$2 == "U" || $2 == "w" || $2 == "v" {
+		sub(/@.*/, "", $1); print $1 }')
+	if [ -z "$strong" ]; then
+		bad="$bad ${prog##*/}:(no undefined symbols read: is $NM an nm?)"
+	fi
 	for f in $ext; do
 		for s in $strong; do
 			[ "$s" = "$f" ] && bad="$bad ${prog##*/}:$f"

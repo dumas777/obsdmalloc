@@ -885,6 +885,20 @@ obm_test_mark_busy(int on)
 	    memory_order_release);
 }
 
+/*
+ * Test hook (hidden): each yield in fork()'s wait for busy pools also
+ * sleeps ms milliseconds (0: no sleep), as a yield may on a busy system.
+ */
+OBM_HIDDEN void	obm_test_slow_yield(unsigned);
+
+static unsigned obm_slow_yield_ms;
+
+void
+obm_test_slow_yield(unsigned ms)
+{
+	obm_slow_yield_ms = ms;
+}
+
 /* Test hook (hidden): how often the pools drew from the generator. */
 OBM_HIDDEN unsigned long	obm_test_random_refills(void);
 
@@ -2996,11 +3010,34 @@ static OBM_TLS int obm_initialising;
  * waits for a C library lock, so it cannot close a cycle.
  */
 #define OBM_FORK_SPINS		100
+/*
+ * OBM FIX (#14): the wait is bounded in time too, at 2 ms.  A yield may
+ * hand the CPU to another runnable thread for a whole time slice: on
+ * Solaris, with 16 threads busy in malloc on 2 CPUs, 100 yields made one
+ * fork() take up to 8 seconds.  Waiting longer gains nothing, since the
+ * child replaces the pools that are still busy.
+ */
+#define OBM_FORK_WAIT_NS	2000000L
+
+/* one step of fork()'s wait for busy pools */
+static void
+obm_fork_yield(void)
+{
+	sched_yield();
+#ifdef OBM_TEST_HOOKS
+	if (obm_slow_yield_ms != 0) {
+		struct timespec ts = { 0, (long)obm_slow_yield_ms * 1000000L };
+
+		nanosleep(&ts, NULL);
+	}
+#endif
+}
 
 static void
 obm_atfork_prepare(void)
 {
-	int i, spin;
+	struct timespec t0, t;
+	int i, spin, timed;
 
 	/* in a signal handler that interrupted malloc: its pool is mid-way */
 	if (obm_held != 0 || obm_initialising)
@@ -3010,8 +3047,10 @@ obm_atfork_prepare(void)
 	/*
 	 * Give pools in use a moment to finish, so that fewer are set aside
 	 * in the child.  Never wait for them: their owners may be blocked on
-	 * a lock that the C library holds across fork.
+	 * a lock that the C library holds across fork.  Without a clock,
+	 * only the count bounds the wait.
 	 */
+	timed = clock_gettime(CLOCK_MONOTONIC, &t0) == 0;
 	for (spin = 0; spin < OBM_FORK_SPINS; spin++) {
 		for (i = 0; i < OBM_MAX_POOLS; i++)
 			if (atomic_load_explicit(&obm_mutexes[i].s.busy,
@@ -3019,7 +3058,11 @@ obm_atfork_prepare(void)
 				break;
 		if (i == OBM_MAX_POOLS)
 			break;
-		sched_yield();
+		if (timed && clock_gettime(CLOCK_MONOTONIC, &t) == 0 &&
+		    (t.tv_sec - t0.tv_sec) * 1000000000L +
+		    (t.tv_nsec - t0.tv_nsec) >= OBM_FORK_WAIT_NS)
+			break;
+		obm_fork_yield();
 	}
 }
 
