@@ -31,6 +31,9 @@ static const char *self;
 enum kind { NO_FILE, REGULAR, FIFO, WRITABLE };
 
 /* Make the file (with contents conf), then see whether 'X' took effect. */
+/* OBSDMALLOC_OPTIONS for the next case's child (NULL: unset) */
+static const char *child_env;
+
 static void
 check_kind(const char *name, enum kind kind, const char *conf,
     int expect_abort)
@@ -61,6 +64,8 @@ check_kind(const char *name, enum kind kind, const char *conf,
 	pid = fork();
 	if (pid == 0) {
 		alarm(5);		/* a hang at startup fails the test */
+		if (child_env != NULL)
+			setenv("OBSDMALLOC_OPTIONS", child_env, 1);
 		execl(self, self, "child", (char *)NULL);
 		_exit(127);
 	}
@@ -111,6 +116,17 @@ main(int argc, char *argv[])
 	 * Found by review.
 	 */
 	check_kind("conf_writable_ignored", WRITABLE, "X\n", 0);
+	/*
+	 * The sources apply in order (file, then OBSDMALLOC_OPTIONS, then
+	 * malloc_options), each letter overriding the earlier ones: a user
+	 * may undo what the administrator's file turned on, and the other
+	 * way round.
+	 */
+	child_env = "x";
+	check("conf_then_env_undo", "X\n", 0);
+	child_env = "X";
+	check("conf_then_env_redo", "x\n", 1);
+	child_env = NULL;
 	unlink(OBM_MALLOC_CONF);
 	return failures != 0;
 }

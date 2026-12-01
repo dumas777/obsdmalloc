@@ -73,6 +73,15 @@ void		obm_test_mark_busy(int);
  */
 void		obm_test_slow_yield(unsigned);
 #pragma weak obm_test_slow_yield
+/*
+ * Also hidden: the options in effect, as out[0..8]: canaries, freecheck,
+ * freeunmap, guard (1 if a guard page), junk level, realloc, xmalloc,
+ * pages cached, pools.  Returns 0 before setup.
+ */
+int		obm_test_options(long *);
+#pragma weak obm_test_options
+/* this program, as run (for tests that run it again) */
+static const char *progpath = "./tests/obmtest_static";
 
 #define TIMEOUT_SECS	60
 
@@ -1134,6 +1143,36 @@ t_uaf_write(void)
 	free(q);
 }
 
+/*
+ * With U (and F, S), freed pages are made inaccessible: a read through a
+ * dangling pointer to a large block faults instead of returning stale or
+ * junk data.  The block is freed into the page cache (PROT_NONE there),
+ * or unmapped.
+ */
+static void
+uaf_read(size_t sz)
+{
+	volatile char *p = malloc(sz);
+
+	p[0] = 1;
+	free((void *)p);
+	(void)p[4096];			/* must fault */
+}
+
+/* 4 pages: the small-page cache */
+static void
+t_uaf_large_read_U(void)
+{
+	uaf_read(3 * 4096 + 100);
+}
+
+/* 64 pages: the big-page cache */
+static void
+t_uaf_big_read_U(void)
+{
+	uaf_read(64 * 4096);
+}
+
 static void
 t_guard_page(void)
 {
@@ -1847,6 +1886,74 @@ t_static_fork_wait_bounded(void)
 	CHECK(ms < 1000);
 }
 
+/*
+ * Every option letter does what it says, its lowercase undoes it, S and s
+ * set and clear the security set, and + - < > stop at their limits.  An
+ * administrator's /etc/obsdmalloc.conf turns letters on, and a later
+ * source turns them off with the lowercase: a letter that silently did
+ * nothing would go unnoticed.  Each case runs in a fresh process
+ * (options are read once), which prints what the hook reports.
+ */
+static void
+t_static_option_letters(void)
+{
+	static const struct { const char *opts, *want; } cases[] = {
+		/* canaries freecheck freeunmap guard junk realloc xmalloc
+		 * cache pools */
+		{ "",		"0 0 0 0 1 0 0 64 8" },
+		{ "C",		"1 0 0 0 1 0 0 64 8" },
+		{ "Cc",		"0 0 0 0 1 0 0 64 8" },
+		{ "F",		"0 1 1 0 1 0 0 64 8" },
+		{ "Ff",		"0 0 0 0 1 0 0 64 8" },
+		{ "Fu",		"0 1 0 0 1 0 0 64 8" },
+		{ "U",		"0 0 1 0 1 0 0 64 8" },
+		{ "Uu",		"0 0 0 0 1 0 0 64 8" },
+		{ "G",		"0 0 0 1 1 0 0 64 8" },
+		{ "Gg",		"0 0 0 0 1 0 0 64 8" },
+		{ "J",		"0 0 0 0 2 0 0 64 8" },
+		{ "JJJ",	"0 0 0 0 2 0 0 64 8" },
+		{ "j",		"0 0 0 0 0 0 0 64 8" },
+		{ "jjj",	"0 0 0 0 0 0 0 64 8" },
+		{ "R",		"0 0 0 0 1 1 0 64 8" },
+		{ "Rr",		"0 0 0 0 1 0 0 64 8" },
+		{ "X",		"0 0 0 0 1 0 1 64 8" },
+		{ "Xx",		"0 0 0 0 1 0 0 64 8" },
+		{ "S",		"1 1 1 1 2 0 0 0 8" },
+		{ "Ss",		"0 0 0 0 1 0 0 64 8" },
+		{ "CFGSU",	"1 1 1 1 2 0 0 0 8" },
+		{ "+",		"0 0 0 0 1 0 0 64 16" },
+		{ "+++",	"0 0 0 0 1 0 0 64 32" },
+		{ "-",		"0 0 0 0 1 0 0 64 4" },
+		{ "---",	"0 0 0 0 1 0 0 64 2" },
+		{ "<",		"0 0 0 0 1 0 0 32 8" },
+		{ "<<<<<<<",	"0 0 0 0 1 0 0 0 8" },
+		{ ">",		"0 0 0 0 1 0 0 128 8" },
+		{ ">>>",	"0 0 0 0 1 0 0 256 8" },
+		{ "Z",		"0 0 0 0 1 0 0 64 8" },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		char cmd[512], got[128] = "";
+		FILE *f;
+		size_t n;
+
+		snprintf(cmd, sizeof(cmd), "OBSDMALLOC_OPTIONS='%s' '%s' "
+		    "--options 2>/dev/null", cases[i].opts, progpath);
+		f = popen(cmd, "r");
+		CHECK(f != NULL);
+		n = fread(got, 1, sizeof(got) - 1, f);
+		got[n] = '\0';
+		pclose(f);
+		if (n > 0 && got[n - 1] == '\n')
+			got[n - 1] = '\0';
+		if (strcmp(got, cases[i].want) != 0)
+			fprintf(stderr, "options \"%s\": got \"%s\", want "
+			    "\"%s\"\n", cases[i].opts, got, cases[i].want);
+		CHECK(strcmp(got, cases[i].want) == 0);
+	}
+}
+
 static void
 t_static_fork_busy_pool_realloc(void)
 {
@@ -2429,9 +2536,18 @@ struct test {
 	const char	*env;		/* "NAME=value" or NULL */
 	enum expect	 expect;
 	const char	*msg;		/* required in stderr for E_ABORT */
+	/*
+	 * Option letters the test's expectation cannot hold under (it
+	 * checks a default): with any of them in OBM_TEST_OPTIONS, it is
+	 * skipped.  NULL: it holds under any options.
+	 */
+	const char	*assumes_off;
 };
 
 #define OPT(o)	"OBSDMALLOC_OPTIONS=" o
+
+/* OBM_TEST_OPTIONS, read by main() */
+static char base_opts[64];
 
 static const struct test tests[] = {
 	{ "small_sizes",	t_small_sizes,		NULL,	E_OK, NULL },
@@ -2457,8 +2573,9 @@ static const struct test tests[] = {
 	{ "realloc_preserves_G", t_realloc_preserves,	OPT("G"), E_OK, NULL },
 	{ "realloc_preserves_R", t_realloc_preserves,	OPT("R"), E_OK, NULL },
 	{ "realloc_null",	t_realloc_null,		NULL,	E_OK, NULL },
-	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL },
-	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL },
+	/* G: the guard page is where these need free space or their own page */
+	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL, "G" },
+	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL, "G" },
 	{ "memalign",		t_memalign,		NULL,	E_OK, NULL },
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },
@@ -2548,6 +2665,8 @@ static const struct test tests[] = {
 	    "recorded size" },
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,
 	    "write to free mem" },
+	{ "uaf_large_read_U",	t_uaf_large_read_U,	OPT("U"), E_SEGV, NULL },
+	{ "uaf_big_read_U",	t_uaf_big_read_U,	OPT("U"), E_SEGV, NULL },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
 	    "out of memory" },
@@ -2568,8 +2687,9 @@ static const struct test tests[] = {
 	{ "legacy_aligned_C",	t_legacy_aligned,	OPT("C"), E_OK, NULL },
 	{ "free_sized",		t_free_sized,		NULL,	E_OK, NULL },
 	{ "free_sized_C",	t_free_sized,		OPT("C"), E_OK, NULL },
+	/* C: then the message is "recorded size" (free_sized_too_big_C) */
 	{ "free_sized_too_big",	t_free_sized_too_big,	NULL,	E_ABORT,
-	    "chunk size" },
+	    "chunk size", "C" },
 	{ "free_sized_too_big_C", t_free_sized_too_big,	OPT("C"), E_ABORT,
 	    "recorded size" },
 	{ "free_sized_too_big_large", t_free_sized_too_big_large, NULL,
@@ -2615,7 +2735,7 @@ static const struct test tests[] = {
 	{ "realloc_no_canary_leak_large", t_realloc_no_canary_leak_large,
 	    OPT("C"), E_OK, NULL },
 	{ "realloc_no_canary_leak_grow", t_realloc_no_canary_leak_grow,
-	    OPT("C"), E_OK, NULL },
+	    OPT("C"), E_OK, NULL, "G" },
 	{ "realloc_no_canary_leak", t_realloc_no_canary_leak, OPT("C"), E_OK,
 	    NULL },
 	{ "recallocarray_same_size", t_recallocarray_same_size, NULL, E_OK,
@@ -2642,6 +2762,9 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "busy at fork" },
 	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
 	    NULL },
+	/* it sets options itself: no base options */
+	{ "static_option_letters", t_static_option_letters, NULL, E_OK, NULL,
+	    "CFGJRSUX<>+-" },
 	{ "static_pool_index_high", t_static_pool_index_high, NULL, E_ABORT,
 	    "bad pool index" },
 	{ "static_pool_index_negative", t_static_pool_index_negative, NULL,
@@ -2698,6 +2821,23 @@ run_one(const char *self, const struct test *t)
 	ssize_t n;
 	pid_t pid;
 
+	/*
+	 * OBM_TEST_OPTIONS: options every test runs under, before its own
+	 * (the options run of make test).  S stands for CFGJ.
+	 */
+	if (base_opts[0] != '\0' && t->assumes_off != NULL) {
+		const char *c;
+
+		for (c = t->assumes_off; *c != '\0'; c++)
+			if (strchr(base_opts, *c) != NULL ||
+			    (strchr("CFGJ", *c) != NULL &&
+			    strchr(base_opts, 'S') != NULL)) {
+				printf("%-24s skipped (assumes no %c)\n",
+				    t->name, *c);
+				return 1;
+			}
+	}
+
 	/* static_*: needs the hidden test hooks of the static suite */
 	if (strncmp(t->name, "static_", 7) == 0 &&
 	    getenv("OBM_TEST_STATIC") == NULL) {
@@ -2716,6 +2856,14 @@ run_one(const char *self, const struct test *t)
 		close(pfd[1]);
 		if (t->env != NULL)
 			putenv((char *)t->env);
+		if (base_opts[0] != '\0') {
+			static char env[128];
+			const char *own = getenv("OBSDMALLOC_OPTIONS");
+
+			snprintf(env, sizeof(env), "OBSDMALLOC_OPTIONS=%s%s",
+			    base_opts, own != NULL ? own : "");
+			putenv(env);
+		}
 		execl(self, self, t->name, (char *)NULL);
 		_exit(127);
 	}
@@ -2763,6 +2911,17 @@ main(int argc, char *argv[])
 			printf("%s\n", tests[i].name);
 		return 0;
 	}
+	progpath = argv[0];
+	/* the options in effect (static suite: the hook) */
+	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
+		long o[9];
+
+		if (obm_test_options == NULL || !obm_test_options(o))
+			return 2;
+		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0], o[1],
+		    o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+		return 0;
+	}
 	if (argc == 2) {
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
@@ -2778,6 +2937,9 @@ main(int argc, char *argv[])
 		return 2;
 	}
 
+	if (getenv("OBM_TEST_OPTIONS") != NULL)
+		snprintf(base_opts, sizeof(base_opts), "%s",
+		    getenv("OBM_TEST_OPTIONS"));
 	unsetenv("OBSDMALLOC_OPTIONS");
 	unsetenv("MALLOC_OPTIONS");
 	progname = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
@@ -2820,6 +2982,7 @@ main(int argc, char *argv[])
 		if (!run_one(argv[0], &tests[i]))
 			failures++;
 	}
-	printf("\n%zu tests, %d failed\n", NTESTS, failures);
+	printf("\n%zu tests, %d failed%s%s\n", NTESTS, failures,
+	    base_opts[0] != '\0' ? ", options " : "", base_opts);
 	return failures != 0;
 }

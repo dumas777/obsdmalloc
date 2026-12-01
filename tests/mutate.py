@@ -25,7 +25,10 @@ CC = shlex.split(os.environ.get('CC', 'cc'))
 PAGE_SHIFT = os.environ.get('OBM_PAGE_SHIFT', '12')
 LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              '-fno-strict-aliasing', '-fno-builtin',
-             '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO]
+             '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO,
+             # as the Makefile's TEST_NOCONF: never the system's options
+             # file (an administrator's CFGSU changes what tests see)
+             '-DOBM_MALLOC_CONF="/dev/null/obsdmalloc.conf"']
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE', '-w']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
@@ -145,6 +148,27 @@ MUTANTS = [
        '\tobm_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
        '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
      'runner:fork_stdio', []),
+    ('freeunmap_small', 'obsdmalloc.c',
+     [('\tif (mopts.malloc_freeunmap)\n\t\tmprotect(p, sz, PROT_NONE);',
+       '\tif (0)\n\t\tmprotect(p, sz, PROT_NONE);')],
+     'runner:uaf_large_read_U', []),
+    ('freeunmap_big', 'obsdmalloc.c',
+     [('\t\tif (mopts.malloc_freeunmap) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))',
+       '\t\tif (0) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))')],
+     'runner:uaf_big_read_U', []),
+    ('opt_U_ignored', 'obsdmalloc.c',
+     [("\tcase 'U':\n\t\tmopts.malloc_freeunmap = 1;",
+       "\tcase 'U':\n\t\t;")],
+     'static:static_option_letters', []),
+    ('opt_g_ignored', 'obsdmalloc.c',
+     [("\tcase 'g':\n\t\tmopts.malloc_guard = 0;",
+       "\tcase 'g':\n\t\t;")],
+     'static:static_option_letters', []),
+    ('opt_sources_swapped', 'obsdmalloc.c',
+     [('\t\tcase 0:\n\t\t\t/* OpenBSD: the vm.malloc_conf sysctl */',
+       '\t\tcase 1:\n\t\t\t/* OpenBSD: the vm.malloc_conf sysctl */'),
+      ('\t\tcase 1:\n\t\t\tj = obm_issetugid();',
+       '\t\tcase 0:\n\t\t\tj = obm_issetugid();')], 'conf', []),
     ('fork_wait_unbounded', 'obsdmalloc.c',
      [('(t.tv_nsec - t0.tv_nsec) >= OBM_FORK_WAIT_NS)',
        '(t.tv_nsec - t0.tv_nsec) >= OBM_FORK_WAIT_NS * 100000)')],
@@ -339,7 +363,8 @@ def check(name, path, edits, how, extra):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
-                     ['-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
+                     ['-UOBM_MALLOC_CONF',
+                      '-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
         return run(['./tests/conf_test'],
                    {'LD_PRELOAD': shared(name, objs, '-conf')}) != 0
     objs = build(name, path, edits, extra)

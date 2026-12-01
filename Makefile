@@ -358,6 +358,12 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check
+# Options users set (an administrator's /etc/obsdmalloc.conf): the suite
+# once with every security option on (S = CFGJ, no cache; U), tests that
+# check a default skipped; and a short fuzz under each set.  make fuzz
+# runs longer ones, under the sanitizers.
+TEST_OPTS_ALL =	SU
+TEST_FUZZ_OPTS = C F G J U R S CFGSU
 TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
 		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
@@ -419,6 +425,11 @@ test: all $(TESTS) $(TEST_SOS)
 	else \
 	    echo "--- no arc4random in the C library: libc variant skipped"; \
 	fi; \
+	echo "--- again, with every security option on ($(TEST_OPTS_ALL))"; \
+	OBM_TEST_OPTIONS=$(TEST_OPTS_ALL) LD_PRELOAD=$$lib ./tests/obmtest | \
+	    grep -v ' ok$$' | grep -v 'skipped (assumes' || true; \
+	OBM_TEST_OPTIONS=$(TEST_OPTS_ALL) LD_PRELOAD=$$lib ./tests/obmtest \
+	    >/dev/null || rc=1; \
 	echo "---"; \
 	NM="$(NM)" sh tests/check_random_source.sh libobsdmalloc.so \
 	    $$(./tests/random_mode) || rc=1; \
@@ -441,6 +452,12 @@ test: all $(TESTS) $(TEST_SOS)
 	    -o tests/fuzz-crash-preload.bin >/dev/null 2>&1; \
 	then printf '%-24s ok\n' fuzz_ops_preload; \
 	else printf '%-24s FAIL\n' fuzz_ops_preload; rc=1; fi; \
+	for o in $(TEST_FUZZ_OPTS); do \
+	    if OBSDMALLOC_OPTIONS=$$o LD_PRELOAD=$$lib ./tests/fuzz_ops -j 2 \
+	        -t 2 -o tests/fuzz-crash-preload-$$o.bin >/dev/null 2>&1; \
+	    then printf '%-24s ok\n' fuzz_ops_$$o; \
+	    else printf '%-24s FAIL\n' fuzz_ops_$$o; rc=1; fi; \
+	done; \
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
 	exit $$rc

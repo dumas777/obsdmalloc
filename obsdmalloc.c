@@ -899,6 +899,30 @@ obm_test_slow_yield(unsigned ms)
 	obm_slow_yield_ms = ms;
 }
 
+/*
+ * Test hook (hidden): the options in effect, as out[0..8]: canaries,
+ * freecheck, freeunmap, guard (1 if a guard page), junk level, realloc,
+ * xmalloc, pages cached, pools.  0 before setup.
+ */
+OBM_HIDDEN int	obm_test_options(long *);
+
+int
+obm_test_options(long *out)
+{
+	if (!obm_is_ready())
+		return 0;
+	out[0] = mopts.chunk_canaries != 0;
+	out[1] = mopts.malloc_freecheck;
+	out[2] = mopts.malloc_freeunmap;
+	out[3] = mopts.malloc_guard != 0;
+	out[4] = mopts.def_malloc_junk;
+	out[5] = mopts.malloc_realloc;
+	out[6] = mopts.malloc_xmalloc;
+	out[7] = mopts.def_maxcache;
+	out[8] = mopts.malloc_mutexes;
+	return 1;
+}
+
 /* Test hook (hidden): how often the pools drew from the generator. */
 OBM_HIDDEN unsigned long	obm_test_random_refills(void);
 
