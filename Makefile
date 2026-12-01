@@ -175,6 +175,19 @@ TEST_DL !=	echo 'int main(void) { return 0; }' | $(CC) -x c - -ldl \
 		rm -f obm_ldprobe.out
 TEST_LIBS =	-lpthread $(TEST_DL) $(HARDEN_LINK)
 TEST_CONF =	tests/obmtest.conf
+# The test builds read no options file: the unit tests expect the
+# defaults, and the machine's /etc/obsdmalloc.conf (the owner's has
+# CFGSU) made four of them fail.  A path that cannot exist (/dev/null is
+# not a directory).  -U first, so a -D in CPPFLAGS cannot win.
+TEST_NOCONF =	-UOBM_MALLOC_CONF \
+		-DOBM_MALLOC_CONF='"/dev/null/obsdmalloc.conf"'
+
+# The library under test: the installed one, without the options file.
+tests/libobm_test.so: $(SRCS) obm_random.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -c obsdmalloc.c -o tests/obsdmalloc_test.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
+	    -shared -o $@ tests/obsdmalloc_test.o obm_random.o $(LIBS)
 
 # Variants of the library: another options file, the wrong page size, and
 # every uninitialised local filled with a garbage pattern.
@@ -196,9 +209,9 @@ tests/libobm_wrongpage.so: $(SRCS) obm_random.o
 # memory in fork children (Cygwin, older kernels): the fallback paths.
 HINTONLY =	-DOBM_NO_NOREPLACE -DOBM_RANDOM_FALLBACK
 tests/libobm_hintonly.so: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) $(TEST_NOCONF) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_hintonly.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) $(TEST_NOCONF) \
 	    -c obm_random.c -o tests/obm_random_hintonly.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_hintonly.o tests/obm_random_hintonly.o $(LIBS)
@@ -208,9 +221,9 @@ tests/libobm_hintonly.so: $(SRCS)
 # feature tests and the build's probes may decide anything.
 UNKNOWNOS =	-DOBM_TEST_UNKNOWN_OS
 tests/libobm_unknownos.so: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(UNKNOWNOS) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(UNKNOWNOS) $(TEST_NOCONF) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_unknownos.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(UNKNOWNOS) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(UNKNOWNOS) $(TEST_NOCONF) \
 	    -c obm_random.c -o tests/obm_random_unknownos.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_unknownos.o tests/obm_random_unknownos.o $(LIBS)
@@ -220,18 +233,18 @@ tests/libobm_unknownos.so: $(SRCS)
 NOSETUGID =	-DOBM_TEST_UNKNOWN_OS -DOBM_HAVE_ISSETUGID=0 \
 		-DOBM_HAVE_GETAUXVAL=0
 tests/libobm_nosetugid.so: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(NOSETUGID) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(NOSETUGID) $(TEST_NOCONF) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_nosetugid.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(NOSETUGID) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(NOSETUGID) $(TEST_NOCONF) \
 	    -c obm_random.c -o tests/obm_random_nosetugid.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_nosetugid.o tests/obm_random_nosetugid.o $(LIBS)
 
 tests/libobm_pattern.so: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
 	    -ftrivial-auto-var-init=pattern -c obsdmalloc.c \
 	    -o tests/obsdmalloc_pattern.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
 	    -ftrivial-auto-var-init=pattern -c obm_random.c \
 	    -o tests/obm_random_pattern.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_pattern.o \
@@ -253,7 +266,7 @@ tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
 # installed library.
 tests/libobm_hooks.a: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_TEST_HOOKS \
-	    -c obsdmalloc.c -o tests/obsdmalloc_hooks.o
+	    $(TEST_NOCONF) -c obsdmalloc.c -o tests/obsdmalloc_hooks.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_TEST_HOOKS \
 	    -c obm_random.c -o tests/obm_random_hooks.o
 	rm -f $@
@@ -328,9 +341,9 @@ tests/random_mode: tests/random_mode.c obm_port.h
 
 # the library with the C library's arc4random, where libc has one
 tests/libobm_sysrandom.so: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) $(TEST_NOCONF) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_sysrandom.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(SYSRANDOM) $(TEST_NOCONF) \
 	    -c obm_random.c -o tests/obm_random_sysrandom.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_sysrandom.o tests/obm_random_sysrandom.o $(LIBS)
@@ -345,7 +358,8 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check
-TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
+TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
+		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
 		tests/libobm_unknownos.so tests/libobm_nosetugid.so
 # built only where the compiler has -ftrivial-auto-var-init (gcc 12,
@@ -353,7 +367,8 @@ TEST_SOS =	tests/libobm_conf.so tests/libobm_wrongpage.so \
 TEST_SOS_OPT =	tests/libobm_pattern.so
 
 test: all $(TESTS) $(TEST_SOS)
-	@rc=0; lib=$$(pwd)/libobsdmalloc.so; \
+	@rc=0; lib=$$(pwd)/tests/libobm_test.so; \
+	shipped=$$(pwd)/libobsdmalloc.so; \
 	LD_PRELOAD=$$lib ./tests/obmtest || rc=1; \
 	echo "--- the functions only the library has, in a non-PIE program"; \
 	LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal freezero \
@@ -417,7 +432,7 @@ test: all $(TESTS) $(TEST_SOS)
 	NM="$(NM)" sh tests/check_ext_refs.sh tests/obmtest \
 	    tests/obmtest_nopie tests/fuzz_ops tests/cxx_test || rc=1; \
 	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
-	sh tests/check_env_failclosed.sh $$lib \
+	sh tests/check_env_failclosed.sh $$shipped \
 	    $$(pwd)/tests/libobm_nosetugid.so || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libobsdmalloc.so libobsdmalloc.a \
 	    $(HARDEN_ON) || rc=1; \
