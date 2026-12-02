@@ -316,16 +316,26 @@ obm_read_conf(char *buf, size_t *lenp)
  * aborted at startup ("reservoir mprotect failed").  PROT_MPROTECT()
  * allows read/write -- never execute -- later.
  */
+static void *obm_randmap(size_t, int, int, int, off_t);
+
 static void *
 obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
-	void *p;
+	void *p = MAP_FAILED;
+	int f = flags;
 
 #if defined(PROT_MPROTECT)
 	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
 #endif
 #if defined(OBM_CONCEAL_PRIVATE)
-	p = mmap(addr, len, prot, flags & ~OBM_MAP_CONCEAL, fd, off);
+	f &= ~OBM_MAP_CONCEAL;
+#endif
+	/* option M: a random address, else where the kernel puts it */
+	if (addr == NULL)
+		p = obm_randmap(len, prot, f, fd, off);
+	if (p == MAP_FAILED)
+		p = mmap(addr, len, prot, f, fd, off);
+#if defined(OBM_CONCEAL_PRIVATE)
 #if defined(MADV_DONTDUMP)
 	if (p != MAP_FAILED && (flags & OBM_MAP_CONCEAL) &&
 	    madvise(p, len, MADV_DONTDUMP) != 0) {
@@ -333,8 +343,6 @@ obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 		return MAP_FAILED;
 	}
 #endif
-#else
-	p = mmap(addr, len, prot, flags, fd, off);
 #endif
 	return p;
 }
@@ -567,6 +575,8 @@ struct malloc_readonly {
 	struct obm_reservoir *reservoir; /* per-pool random bytes */
 	int	reservoir_wiped;	/* kernel zeroes them in fork children */
 	int	map_noreplace;		/* mmap flags: map here, never replace */
+	int	randmap;		/* M: random placement of mappings */
+	uintptr_t randmap_lo, randmap_hi; /* where (hi 0: nowhere) */
 	u_int	def_maxcache;		/* free pages we cache */
 	u_int	junk_loc;		/* variation in location of junk */
 	size_t	malloc_guard;		/* use guard pages after allocations? */
@@ -586,6 +596,114 @@ OBM_EXPORT const char *const OBM_NAME(malloc_options) __attribute__((weak));
 
 static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
     __attribute__((__format__ (printf, 2, 3)));
+
+/*
+ * OBM FIX (#15), option M (on by default): every mapping made at no
+ * particular address goes to a random one, as all mmap()s do on OpenBSD.
+ * Linux and FreeBSD randomise only where the mapping area starts and
+ * then pack mappings together: an overflow off the end of one large block
+ * ran into the next, and one leaked address gave away the others.
+ *
+ * Mappings go to random pages inside a 64 MiB window, itself at a random
+ * aligned place between 4 GiB and where the kernel puts mappings, and the
+ * window moves every 256 mappings or when two spots in it were taken.  Fully random addresses would cost a page
+ * table page for nearly every mapping (as much again as the memory, for
+ * one-page mappings) and leave the kernel unable to merge any of them.
+ * Larger mappings get an address anywhere in the range.
+ *
+ * mmap() is asked for exactly that address and never to replace what is
+ * there (mopts.map_noreplace); with no such flags it is only a hint.  A
+ * few tries, then the kernel's choice: a crowded address space, or
+ * Linux's limit on the number of mappings, never fails an allocation.
+ * Not on 32-bit systems (too little space).
+ */
+#define OBM_RWIN_SHIFT		26		/* 64 MiB windows */
+#define OBM_RWIN_USES		256		/* mappings per window */
+#define OBM_RANDMAP_TRIES	4
+
+static _Atomic(uintptr_t) obm_rwin;		/* current window, 0: none */
+static atomic_uint obm_rwin_uses;
+#ifdef OBM_TEST_HOOKS
+static int obm_randmap_fail;
+#endif
+
+/* a uniformly random page in [lo, lo + n pages) */
+static uintptr_t
+obm_random_page(uintptr_t lo, uintptr_t n)
+{
+	uint64_t r = (uint64_t)obm_arc4random() << 32 | obm_arc4random();
+
+	return lo + (uintptr_t)(r % n) * MALLOC_PAGESIZE;
+}
+
+/* Where to place mappings: from 4 GiB up to where the kernel puts them. */
+static void
+obm_randmap_setup(void)
+{
+	uintptr_t lo = (uintptr_t)1 << 32 % (sizeof(uintptr_t) * 8), hi;
+	void *k;
+
+	mopts.randmap_lo = mopts.randmap_hi = 0;
+	if (sizeof(void *) < 8)
+		return;
+	k = mmap(NULL, MALLOC_PAGESIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (k == MAP_FAILED)
+		return;
+	munmap(k, MALLOC_PAGESIZE);
+	hi = (uintptr_t)k & ~(((uintptr_t)1 << OBM_RWIN_SHIFT) - 1);
+	if (hi < lo || hi - lo < (uintptr_t)4 << OBM_RWIN_SHIFT)
+		return;
+	mopts.randmap_lo = lo;
+	mopts.randmap_hi = hi;
+}
+
+static void *
+obm_randmap(size_t len, int prot, int flags, int fd, off_t off)
+{
+	uintptr_t lo = mopts.randmap_lo, hi = mopts.randmap_hi;
+	uintptr_t win, a, wsz = (uintptr_t)1 << OBM_RWIN_SHIFT;
+	void *p;
+	int t;
+
+	if (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)
+		return MAP_FAILED;
+#ifdef OBM_TEST_HOOKS
+	if (obm_randmap_fail)
+		return MAP_FAILED;
+#endif
+	for (t = 0; t < OBM_RANDMAP_TRIES; t++) {
+		if (len > wsz / 2)
+			a = obm_random_page(lo, (hi - lo - len) /
+			    MALLOC_PAGESIZE);
+		else {
+			win = atomic_load_explicit(&obm_rwin,
+			    memory_order_relaxed);
+			/*
+			 * A new window: none yet, used up, or crowded (two
+			 * spots in it taken; one taken spot is no reason).
+			 * Windows are aligned, so that each needs at most
+			 * 32 page table pages.
+			 */
+			if (win == 0 || t > 1 ||
+			    (t == 0 && atomic_fetch_add_explicit(
+			    &obm_rwin_uses, 1, memory_order_relaxed) %
+			    OBM_RWIN_USES == 0)) {
+				win = obm_random_page(lo, (hi - lo - wsz) /
+				    MALLOC_PAGESIZE) & ~(wsz - 1);
+				atomic_store_explicit(&obm_rwin, win,
+				    memory_order_relaxed);
+			}
+			a = obm_random_page(win, (wsz - len) /
+			    MALLOC_PAGESIZE + 1);
+		}
+		p = mmap((void *)a, len, prot, flags | mopts.map_noreplace,
+		    fd, off);
+		if (p != MAP_FAILED)
+			return p;
+	}
+	return MAP_FAILED;
+}
 
 /*
  * Pool locks: OpenBSD's _MALLOC_LOCK(n), here plain pthread mutexes.
@@ -900,9 +1018,21 @@ obm_test_slow_yield(unsigned ms)
 }
 
 /*
- * Test hook (hidden): the options in effect, as out[0..8]: canaries,
+ * Test hook (hidden): make every attempt at random placement fail (1),
+ * as in a crowded address space, or not (0).
+ */
+OBM_HIDDEN void	obm_test_randmap_fail(int);
+
+void
+obm_test_randmap_fail(int on)
+{
+	obm_randmap_fail = on;
+}
+
+/*
+ * Test hook (hidden): the options in effect, as out[0..9]: canaries,
  * freecheck, freeunmap, guard (1 if a guard page), junk level, realloc,
- * xmalloc, pages cached, pools.  0 before setup.
+ * xmalloc, pages cached, pools, random placement.  0 before setup.
  */
 OBM_HIDDEN int	obm_test_options(long *);
 
@@ -920,6 +1050,7 @@ obm_test_options(long *out)
 	out[6] = mopts.malloc_xmalloc;
 	out[7] = mopts.def_maxcache;
 	out[8] = mopts.malloc_mutexes;
+	out[9] = mopts.randmap;
 	return 1;
 }
 
@@ -1072,6 +1203,12 @@ omalloc_parseopt(char opt)
 		if (mopts.def_malloc_junk < 2)
 			mopts.def_malloc_junk++;
 		break;
+	case 'm':
+		mopts.randmap = 0;
+		break;
+	case 'M':
+		mopts.randmap = 1;
+		break;
 	case 'r':
 		mopts.malloc_realloc = 0;
 		break;
@@ -1111,6 +1248,7 @@ omalloc_init(void)
 	mopts.malloc_mutexes = 8;
 	mopts.def_malloc_junk = 1;
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
+	mopts.randmap = 1;
 
 	for (i = 0; i < 3; i++) {
 		switch (i) {
@@ -1166,6 +1304,7 @@ omalloc_init(void)
 		;
 	mopts.junk_loc = obm_arc4random();
 	mopts.map_noreplace = obm_probe_noreplace();
+	obm_randmap_setup();
 	if (mopts.chunk_canaries)
 		do {
 			mopts.chunk_canaries = obm_arc4random();

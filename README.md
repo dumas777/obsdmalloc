@@ -94,6 +94,9 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 - `<` and `>`: a smaller or larger page cache;
 - `+` and `-`: more or fewer pools.
 
+One letter is obsdmalloc's own, not OpenBSD's:
+- `M`/`m`: random placement of the allocator's mappings, on by default. OpenBSD's kernel puts every `mmap()` at a random address; Linux and the other BSDs randomise only where the mapping area starts and then pack mappings next to each other, so an overflow off the end of one large block runs into the next, and one leaked address gives away the others. With `M`, obsdmalloc picks random addresses itself, wherever the kernel can map at an exact address without replacing anything (Linux 4.17+, FreeBSD, DragonFly; elsewhere the address is a hint). It costs no measurable speed; page tables grow (about 3% of the memory in use, for a heap of many large blocks), and each large block becomes a mapping of its own. `m` turns it off, for a program that runs into a limit on mappings (Linux: `vm.max_map_count`); when no random address can be had, the kernel places the mapping, so allocations never fail for want of one.
+
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
 2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability);
@@ -139,7 +142,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 63 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 66 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

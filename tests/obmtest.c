@@ -67,6 +67,12 @@ void		obm_test_set_pool_index(int, int);
 void		obm_test_mark_busy(int);
 #pragma weak obm_test_mark_busy
 /*
+ * Also hidden: make every attempt to place a mapping at a random address
+ * fail (1), as when the address space is crowded, or not (0).
+ */
+void		obm_test_randmap_fail(int);
+#pragma weak obm_test_randmap_fail
+/*
  * Also hidden: make each yield in fork()'s wait for busy pools also
  * sleep this many milliseconds, as a yield to other runnable threads
  * may take a whole time slice (Solaris).  0 = plain yields.
@@ -74,9 +80,9 @@ void		obm_test_mark_busy(int);
 void		obm_test_slow_yield(unsigned);
 #pragma weak obm_test_slow_yield
 /*
- * Also hidden: the options in effect, as out[0..8]: canaries, freecheck,
+ * Also hidden: the options in effect, as out[0..9]: canaries, freecheck,
  * freeunmap, guard (1 if a guard page), junk level, realloc, xmalloc,
- * pages cached, pools.  Returns 0 before setup.
+ * pages cached, pools, random placement (M).  Returns 0 before setup.
  */
 int		obm_test_options(long *);
 #pragma weak obm_test_options
@@ -1899,37 +1905,41 @@ t_static_option_letters(void)
 {
 	static const struct { const char *opts, *want; } cases[] = {
 		/* canaries freecheck freeunmap guard junk realloc xmalloc
-		 * cache pools */
-		{ "",		"0 0 0 0 1 0 0 64 8" },
-		{ "C",		"1 0 0 0 1 0 0 64 8" },
-		{ "Cc",		"0 0 0 0 1 0 0 64 8" },
-		{ "F",		"0 1 1 0 1 0 0 64 8" },
-		{ "Ff",		"0 0 0 0 1 0 0 64 8" },
-		{ "Fu",		"0 1 0 0 1 0 0 64 8" },
-		{ "U",		"0 0 1 0 1 0 0 64 8" },
-		{ "Uu",		"0 0 0 0 1 0 0 64 8" },
-		{ "G",		"0 0 0 1 1 0 0 64 8" },
-		{ "Gg",		"0 0 0 0 1 0 0 64 8" },
-		{ "J",		"0 0 0 0 2 0 0 64 8" },
-		{ "JJJ",	"0 0 0 0 2 0 0 64 8" },
-		{ "j",		"0 0 0 0 0 0 0 64 8" },
-		{ "jjj",	"0 0 0 0 0 0 0 64 8" },
-		{ "R",		"0 0 0 0 1 1 0 64 8" },
-		{ "Rr",		"0 0 0 0 1 0 0 64 8" },
-		{ "X",		"0 0 0 0 1 0 1 64 8" },
-		{ "Xx",		"0 0 0 0 1 0 0 64 8" },
-		{ "S",		"1 1 1 1 2 0 0 0 8" },
-		{ "Ss",		"0 0 0 0 1 0 0 64 8" },
-		{ "CFGSU",	"1 1 1 1 2 0 0 0 8" },
-		{ "+",		"0 0 0 0 1 0 0 64 16" },
-		{ "+++",	"0 0 0 0 1 0 0 64 32" },
-		{ "-",		"0 0 0 0 1 0 0 64 4" },
-		{ "---",	"0 0 0 0 1 0 0 64 2" },
-		{ "<",		"0 0 0 0 1 0 0 32 8" },
-		{ "<<<<<<<",	"0 0 0 0 1 0 0 0 8" },
-		{ ">",		"0 0 0 0 1 0 0 128 8" },
-		{ ">>>",	"0 0 0 0 1 0 0 256 8" },
-		{ "Z",		"0 0 0 0 1 0 0 64 8" },
+		 * cache pools M */
+		{ "",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "C",		"1 0 0 0 1 0 0 64 8 1" },
+		{ "Cc",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "F",		"0 1 1 0 1 0 0 64 8 1" },
+		{ "Ff",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "Fu",		"0 1 0 0 1 0 0 64 8 1" },
+		{ "U",		"0 0 1 0 1 0 0 64 8 1" },
+		{ "Uu",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "G",		"0 0 0 1 1 0 0 64 8 1" },
+		{ "Gg",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "J",		"0 0 0 0 2 0 0 64 8 1" },
+		{ "JJJ",	"0 0 0 0 2 0 0 64 8 1" },
+		{ "j",		"0 0 0 0 0 0 0 64 8 1" },
+		{ "jjj",	"0 0 0 0 0 0 0 64 8 1" },
+		{ "R",		"0 0 0 0 1 1 0 64 8 1" },
+		{ "Rr",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "X",		"0 0 0 0 1 0 1 64 8 1" },
+		{ "Xx",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "S",		"1 1 1 1 2 0 0 0 8 1" },
+		{ "Ss",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "CFGSU",	"1 1 1 1 2 0 0 0 8 1" },
+		{ "+",		"0 0 0 0 1 0 0 64 16 1" },
+		{ "+++",	"0 0 0 0 1 0 0 64 32 1" },
+		{ "-",		"0 0 0 0 1 0 0 64 4 1" },
+		{ "---",	"0 0 0 0 1 0 0 64 2 1" },
+		{ "<",		"0 0 0 0 1 0 0 32 8 1" },
+		{ "<<<<<<<",	"0 0 0 0 1 0 0 0 8 1" },
+		{ ">",		"0 0 0 0 1 0 0 128 8 1" },
+		{ ">>>",	"0 0 0 0 1 0 0 256 8 1" },
+		{ "Z",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "m",		"0 0 0 0 1 0 0 64 8 0" },
+		{ "mM",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "Sm",		"1 1 1 1 2 0 0 0 8 0" },
+		{ "ms",		"0 0 0 0 0 0 0 64 8 0" },	/* s: j too */
 	};
 	size_t i;
 
@@ -1952,6 +1962,68 @@ t_static_option_letters(void)
 			    "\"%s\"\n", cases[i].opts, got, cases[i].want);
 		CHECK(strcmp(got, cases[i].want) == 0);
 	}
+}
+
+/*
+ * Option M (the default): mappings land at random addresses, as every
+ * mmap() does on OpenBSD.  Linux and FreeBSD randomise only where the
+ * mapping area starts and then pack mappings next to each other, so an
+ * overflow off the end of one large block ran into the next, and one
+ * leaked address gave away the others.  Of 64 large blocks allocated in
+ * a row, few may lie within 1 MiB of the one before (kernel placement:
+ * all of them; random placement in 64 MiB windows: about 2).  Where
+ * there is only a hint and the kernel ignores hints (the hint-only run
+ * on FreeBSD), there is nothing to check.
+ */
+static void
+t_mmap_scattered(void)
+{
+	enum { N = 64 };
+	size_t sz = 256 * 1024;
+	char *p[N];
+	int i, close = 0;
+
+	if (getenv("OBM_TEST_HINT_ONLY") != NULL)
+		return;
+	for (i = 0; i < N; i++) {
+		p[i] = malloc(sz);
+		CHECK(p[i] != NULL);
+		p[i][0] = 1;
+	}
+	for (i = 1; i < N; i++) {
+		uintptr_t a = (uintptr_t)p[i - 1], b = (uintptr_t)p[i];
+
+		if ((a > b ? a - b : b - a) < 1024 * 1024)
+			close++;
+	}
+	if (close > 16)
+		fprintf(stderr, "%d of %d blocks next to the previous one\n",
+		    close, N - 1);
+	CHECK(close <= 16);
+	for (i = 0; i < N; i++)
+		free(p[i]);
+}
+
+/*
+ * When no random address can be had (a crowded address space, or Linux's
+ * limit on the number of mappings), the kernel places the mapping: an
+ * allocation never fails for want of a random spot.
+ */
+static void
+t_static_randmap_fallback(void)
+{
+	char *p[8];
+	int i;
+
+	obm_test_randmap_fail(1);
+	for (i = 0; i < 8; i++) {
+		p[i] = malloc(300000);
+		CHECK(p[i] != NULL);
+		memset(p[i], 1, 300000);
+	}
+	obm_test_randmap_fail(0);
+	for (i = 0; i < 8; i++)
+		free(p[i]);
 }
 
 static void
@@ -2666,6 +2738,7 @@ static const struct test tests[] = {
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,
 	    "write to free mem" },
 	{ "uaf_large_read_U",	t_uaf_large_read_U,	OPT("U"), E_SEGV, NULL },
+	{ "mmap_scattered",	t_mmap_scattered,	NULL,	E_OK, NULL },
 	{ "uaf_big_read_U",	t_uaf_big_read_U,	OPT("U"), E_SEGV, NULL },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
@@ -2762,9 +2835,11 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "busy at fork" },
 	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
 	    NULL },
+	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
+	    NULL },
 	/* it sets options itself: no base options */
 	{ "static_option_letters", t_static_option_letters, NULL, E_OK, NULL,
-	    "CFGJRSUX<>+-" },
+	    "CFGJMRSUX<>+-" },
 	{ "static_pool_index_high", t_static_pool_index_high, NULL, E_ABORT,
 	    "bad pool index" },
 	{ "static_pool_index_negative", t_static_pool_index_negative, NULL,
@@ -2914,12 +2989,12 @@ main(int argc, char *argv[])
 	progpath = argv[0];
 	/* the options in effect (static suite: the hook) */
 	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
-		long o[9];
+		long o[10];
 
 		if (obm_test_options == NULL || !obm_test_options(o))
 			return 2;
-		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0], o[1],
-		    o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0],
+		    o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9]);
 		return 0;
 	}
 	if (argc == 2) {
