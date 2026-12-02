@@ -3,6 +3,8 @@
 *.so
 *.so.*
 *.core
+# ... and compressed ones: a core holds the memory of a program
+*.core.*
 core
 /tests/obmtest
 /tests/obmtest_static
