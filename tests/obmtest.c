@@ -79,6 +79,9 @@ void		obm_test_randmap_fail(int);
  */
 void		obm_test_sealed_areas(uintptr_t *);
 #pragma weak obm_test_sealed_areas
+/* Also hidden: option M's current placement window (0: none yet). */
+uintptr_t	obm_test_randmap_window(void);
+#pragma weak obm_test_randmap_window
 /* Also hidden: option M's range, out[0..1] (both 0: none). */
 void		obm_test_randmap_range(uintptr_t *);
 #pragma weak obm_test_randmap_range
@@ -2199,6 +2202,100 @@ t_static_fork_chain(void)
 }
 
 /*
+ * Sealing refused by a sandbox: container runtimes and systemd filter
+ * system calls with seccomp, and one missing from an older filter list
+ * fails with EPERM (or EACCES), not ENOSYS.  The library must then run
+ * unsealed, as on a kernel without mseal, not abort every program at
+ * startup.  Any other failure (EINVAL: a bug) still aborts.  The static
+ * suite's hooks build reads OBM_TEST_SEAL_ERRNO and makes every sealing
+ * call fail with that errno; each case starts this program again.
+ */
+static int
+run_with_seal_errno(const char *e, char *out, size_t outsz)
+{
+	char cmd[512];
+	FILE *f;
+	size_t n;
+	int st;
+
+	snprintf(cmd, sizeof(cmd), "OBM_TEST_SEAL_ERRNO=%s '%s' "
+	    "--options 2>&1", e, progpath);
+	f = popen(cmd, "r");
+	CHECK(f != NULL);
+	n = fread(out, 1, outsz - 1, f);
+	out[n] = '\0';
+	st = pclose(f);
+	return st;
+}
+
+static void
+t_static_seal_refused(void)
+{
+	char out[512];
+	int st;
+
+	st = run_with_seal_errno("1", out, sizeof(out));	/* EPERM */
+	if (st != 0)
+		fprintf(stderr, "EPERM: status %d, output %s\n", st, out);
+	CHECK(st == 0);
+	st = run_with_seal_errno("13", out, sizeof(out));	/* EACCES */
+	CHECK(st == 0);
+	st = run_with_seal_errno("22", out, sizeof(out));	/* EINVAL */
+	CHECK(st != 0 && strstr(out, "seal") != NULL);
+}
+
+/*
+ * A fork child never seals: a sandbox is often set up after the program
+ * started (Chromium's renderers, systemd services), and one that kills a
+ * process on an unknown system call (SIGSYS) would kill the child that
+ * resets a busy pool and seals its new caches.  Here every sealing call
+ * would fail with EINVAL (and abort) from the fork on; the child must
+ * reset its busy pool and allocate without one.
+ */
+static void
+t_static_fork_no_seal(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(100));
+	setenv("OBM_TEST_SEAL_ERRNO", "22", 1);
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		free(malloc(100));
+		_exit(0);
+	}
+	unsetenv("OBM_TEST_SEAL_ERRNO");
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A fork child starts a new placement window for option M: with the
+ * parent's, an attacker who learned the parent's layout (a forking
+ * server) would know where the child's next mappings go.
+ */
+static void
+t_static_fork_new_window(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(300000));		/* a mapping: there is a window */
+	if (obm_test_randmap_window() == 0)
+		return;			/* no option M here */
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(obm_test_randmap_window() != 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
  * When no random address can be had (a crowded address space, or Linux's
  * limit on the number of mappings), the kernel places the mapping: an
  * allocation never fails for want of a random spot.
@@ -3033,6 +3130,10 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, NULL, E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
+	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
+	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
+	{ "static_fork_new_window", t_static_fork_new_window, NULL, E_OK,
+	    NULL },
 	{ "static_fork_sealed",	t_static_fork_sealed,	NULL,	E_OK, NULL },
 	{ "static_fork_chain",	t_static_fork_chain,	NULL,	E_OK, NULL },
 	/* it sets options itself: no base options */

@@ -606,32 +606,58 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * can never be raised: the options page stays read-only, and the guard
  * pages can at most be made readable, since PROT_MAX cannot say "none").  Elsewhere (NetBSD, whose PROT_MPROTECT works only in
  * mmap; Solaris, DragonFly) read-only remains plain PROT_READ, which any
- * code that can call mprotect() can undo.  A kernel without mseal
- * (ENOSYS) is no error; any other failure is.
+ * code that can call mprotect() can undo.
+ *
+ * Refused is not an error: a kernel without mseal (ENOSYS), or a sandbox
+ * that filters system calls (seccomp in containers and systemd services
+ * fails one it does not know with EPERM or EACCES) leaves the process as
+ * unsealed as one on such a kernel; aborting there killed every program.
+ * Any other failure (EINVAL, ENOMEM: a bug) aborts.  After one refusal
+ * nothing more is tried, and a fork child never seals (obm_seal_off): a
+ * sandbox set up after startup may kill a process on an unknown system
+ * call (SIGSYS), and only a child that resets a busy pool would seal.
  */
+static int obm_seal_off;
+
+static int
+obm_seal_refused(int e)
+{
+	return e == ENOSYS || e == EPERM || e == EACCES;
+}
+
 static void
 obm_seal(void *p, size_t len, int prot)
 {
-#if defined(SYS_mseal)
-	int saved_errno = errno;
+	int saved_errno = errno, r = 0;
 
+	if (obm_seal_off)
+		return;
+#if defined(SYS_mseal)
 	(void)prot;
-	if (syscall(SYS_mseal, p, len, 0) != 0 && errno != ENOSYS)
-		wrterror(NULL, "mseal %p failed", p);
-	errno = saved_errno;
+	r = syscall(SYS_mseal, p, len, 0);
 #elif defined(PROT_MAX)
 	/*
 	 * PROT_MAX(PROT_NONE) is 0, which means "no maximum": guard pages
 	 * get read-only as theirs, so they can never be made writable.
 	 */
-	if (mprotect(p, len, prot | PROT_MAX(prot != PROT_NONE ? prot :
-	    PROT_READ)) != 0)
-		wrterror(NULL, "mprotect PROT_MAX %p failed", p);
+	r = mprotect(p, len, prot | PROT_MAX(prot != PROT_NONE ? prot :
+	    PROT_READ));
 #else
 	(void)p;
 	(void)len;
 	(void)prot;
 #endif
+#ifdef OBM_TEST_HOOKS
+	if (getenv("OBM_TEST_SEAL_ERRNO") != NULL) {
+		r = -1;
+		errno = atoi(getenv("OBM_TEST_SEAL_ERRNO"));
+	}
+#endif
+	if (r != 0 && obm_seal_refused(errno))
+		obm_seal_off = 1;
+	else if (r != 0)
+		wrterror(NULL, "seal %p failed (errno %d)", p, errno);
+	errno = saved_errno;
 }
 
 /* A block with a guard page on each side, read/write in between. */
@@ -1182,6 +1208,15 @@ obm_test_sealed_areas(uintptr_t *out)
 	out[1] = sizeof(malloc_readonly);
 	out[2] = (uintptr_t)obm_pool_block;
 	out[3] = obm_pool_block_len;
+}
+
+/* Test hook (hidden): option M's current placement window. */
+OBM_HIDDEN uintptr_t	obm_test_randmap_window(void);
+
+uintptr_t
+obm_test_randmap_window(void)
+{
+	return atomic_load_explicit(&obm_rwin, memory_order_relaxed);
 }
 
 /* Test hook (hidden): option M's range, out[0..1] (both 0: none). */
@@ -3461,6 +3496,10 @@ obm_atfork_child(void)
 	}
 	obm_random_forked();
 	obm_reservoirs_forked();
+	obm_seal_off = 1;		/* see obm_seal() */
+	/* a new placement window: not the parent's (option M) */
+	atomic_store_explicit(&obm_rwin, 0, memory_order_relaxed);
+	atomic_store_explicit(&obm_rwin_uses, 0, memory_order_relaxed);
 	if (lost != 0 && obm_is_ready()) {
 		obm_reset_pools(lost);
 		obm_lost |= lost;
