@@ -307,6 +307,27 @@ CXX_EH_LIBS !=	for l in '' -lgcc_s -lunwind; do \
 		    -o obm_ldprobe.out >/dev/null 2>&1 && { echo "$$l"; break; }; \
 		done; rm -f obm_ldprobe.out
 
+# posix_spawn() with many libraries loaded (tests/check_spawn_libs.sh)
+# -ldl only where dlopen() needs it: on FreeBSD 15.1, LD_BIND_NOW=1 does not
+# bind libc's own calls in a program linked with -ldl (measured; the test
+# relies on LD_BIND_NOW).
+SPAWN_DL !=	echo 'void *dlopen(const char *, int); int main(void) { return dlopen(0, 1) == 0; }' | \
+		$(CC) -x c - -o obm_ldprobe.out >/dev/null 2>&1 || echo "$(TEST_DL)"; \
+		rm -f obm_ldprobe.out
+SPAWN_LIBS =	-lpthread $(SPAWN_DL) $(HARDEN_LINK)
+
+tests/spawn_test: tests/spawn_test.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/spawn_test.c \
+	    $(SPAWN_LIBS)
+
+tests/spawn_control: tests/spawn_test.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DSPAWN_CONTROL $(LDFLAGS) -o $@ \
+	    tests/spawn_test.c $(SPAWN_LIBS)
+
+tests/spawnlib.so: tests/spawn_test.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DSPAWN_LIB -fPIC -shared $(LDFLAGS) \
+	    -o $@ tests/spawn_test.c $(HARDEN_LINK)
+
 tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS) $(CXX_EH_LIBS)
@@ -357,7 +378,8 @@ tests/suid tests/suid_check: tests/suid.c libobsdmalloc.a
 TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
-		tests/random_mode tests/obmtest_nopie tests/suid_check
+		tests/random_mode tests/obmtest_nopie tests/suid_check \
+		tests/spawn_test tests/spawn_control
 # Options users set (an administrator's /etc/obsdmalloc.conf): the suite
 # once with every security option on (S = CFGJ, no cache; U), tests that
 # check a default skipped; and a short fuzz under each set.  make fuzz
@@ -367,7 +389,8 @@ TEST_FUZZ_OPTS = C F G J U R S CFGSU
 TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
 		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
-		tests/libobm_unknownos.so tests/libobm_nosetugid.so
+		tests/libobm_unknownos.so tests/libobm_nosetugid.so \
+		tests/spawnlib.so
 # built only where the compiler has -ftrivial-auto-var-init (gcc 12,
 # clang 8): see the test target
 TEST_SOS_OPT =	tests/libobm_pattern.so
@@ -460,6 +483,8 @@ test: all $(TESTS) $(TEST_SOS)
 	done; \
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
+	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
+	    ./tests/spawn_control tests/spawnlib.so || rc=1; \
 	exit $$rc
 
 # Mutation checks: break one protection at a time (tests/mutate.py lists

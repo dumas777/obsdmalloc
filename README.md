@@ -138,6 +138,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
 - the options file, a program-defined `malloc_options`, the page-size check, the export list, and that `OBSDMALLOC_OPTIONS` is ignored where no set-ID test exists;
 - that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
+- `posix_spawn()` from a program with 200 shared libraries loaded (`check_spawn_libs.sh`), under the default options and `CFGSU`. If it fails only with lazy binding, and the system's own malloc fails too once its block has a guard page below it (FreeBSD 15.1, PR 295991), the failure is reported as a known system bug;
 - a C++ program;
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.

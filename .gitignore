@@ -11,6 +11,8 @@ core
 /tests/opts_global
 /tests/conf_test
 /tests/pagesize_test
+/tests/spawn_test
+/tests/spawn_control
 /tests/cxx_test
 /tests/fuzz_ops
 /tests/fuzz_ops_san
