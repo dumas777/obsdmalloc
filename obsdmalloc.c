@@ -605,8 +605,9 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * ran into the next, and one leaked address gave away the others.
  *
  * Mappings go to random pages inside a 64 MiB window, itself at a random
- * aligned place between 4 GiB and where the kernel puts mappings, and the
- * window moves every 256 mappings or when two spots in it were taken.  Fully random addresses would cost a page
+ * aligned place on the larger free side of where the kernel puts mappings
+ * (obm_randmap_setup()), and the window moves every 256 mappings or when
+ * two spots in it were taken.  Fully random addresses would cost a page
  * table page for nearly every mapping (as much again as the memory, for
  * one-page mappings) and leave the kernel unable to merge any of them.
  * Larger mappings get an address anywhere in the range.
@@ -636,26 +637,120 @@ obm_random_page(uintptr_t lo, uintptr_t n)
 	return lo + (uintptr_t)(r % n) * MALLOC_PAGESIZE;
 }
 
-/* Where to place mappings: from 4 GiB up to where the kernel puts them. */
+/*
+ * Where to place mappings.  A few probe mappings show where the kernel
+ * maps (with ASLR they vary).  Linux maps from the top down: its mappings
+ * start high, and the space from 4 GiB up to them is free.  FreeBSD maps
+ * from the bottom up, starting just above the space it keeps for the data
+ * segment (brk, up to 32 GB): the free space is above its mappings, and a
+ * range below them put every mapping in the data segment's space.  So the
+ * space below is used only when the kernel maps in the upper half of the
+ * address space, and the space above otherwise.  The top of the address
+ * space comes from the kernel too (obm_va_top()): FreeBSD 15 randomises
+ * the main stack low, so the stack cannot mark it.  The range never holds
+ * this thread's stack and its growth space.
+ */
+#define OBM_RANDMAP_PROBES	4
+
+/* Whether the kernel maps a page at exactly a (and nothing was there). */
+static int
+obm_va_ok(uintptr_t a)
+{
+	void *p = mmap((void *)a, MALLOC_PAGESIZE, PROT_NONE,
+	    MAP_ANON | MAP_PRIVATE | mopts.map_noreplace, -1, 0);
+
+	if (p == MAP_FAILED)
+		return 0;
+	munmap(p, MALLOC_PAGESIZE);
+	return (uintptr_t)p == a;
+}
+
+/*
+ * The top of the address space, as the highest 64 MiB-aligned address
+ * the kernel maps at, at most 2^47 (some programs keep tags in the upper
+ * bits of pointers): the highest power of two from 2^47 down to 2^36,
+ * then narrowed down between it and the next (NetBSD's top is just under
+ * 2^47).  0 if none (the address only a hint, and ignored).
+ */
+static uintptr_t
+obm_va_top(void)
+{
+	uintptr_t wsz = (uintptr_t)1 << OBM_RWIN_SHIFT, good = 0, bad, mid;
+	int s, saved_errno = errno;
+
+	for (s = 47; s >= 36; s--)
+		if (obm_va_ok(((uintptr_t)1 << s) - wsz)) {
+			good = ((uintptr_t)1 << s) - wsz;
+			break;
+		}
+	if (good != 0 && s < 47) {
+		bad = ((uintptr_t)1 << (s + 1)) - wsz;
+		while (bad - good > wsz) {
+			mid = good + (((bad - good) / 2) & ~(wsz - 1));
+			if (obm_va_ok(mid))
+				good = mid;
+			else
+				bad = mid;
+		}
+	}
+	errno = saved_errno;
+	return good;
+}
+
 static void
 obm_randmap_setup(void)
 {
-	uintptr_t lo = (uintptr_t)1 << 32 % (sizeof(uintptr_t) * 8), hi;
-	void *k;
+	uintptr_t wsz = (uintptr_t)1 << OBM_RWIN_SHIFT, kmin = UINTPTR_MAX;
+	uintptr_t kmax = 0, lo4 = (uintptr_t)1 << 32 % (sizeof(uintptr_t) * 8);
+	uintptr_t here = (uintptr_t)&kmin, gap, top, lo, hi;
+	void *k[OBM_RANDMAP_PROBES];
+	struct rlimit rl;
+	int i, n = 0;
 
 	mopts.randmap_lo = mopts.randmap_hi = 0;
 	if (sizeof(void *) < 8)
 		return;
-	k = mmap(NULL, MALLOC_PAGESIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE,
-	    -1, 0);
-	if (k == MAP_FAILED)
+	for (i = 0; i < OBM_RANDMAP_PROBES; i++) {
+		k[i] = mmap(NULL, MALLOC_PAGESIZE, PROT_NONE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (k[i] == MAP_FAILED)
+			break;
+		n++;
+		if ((uintptr_t)k[i] < kmin)
+			kmin = (uintptr_t)k[i];
+		if ((uintptr_t)k[i] > kmax)
+			kmax = (uintptr_t)k[i];
+	}
+	for (i = 0; i < n; i++)
+		munmap(k[i], MALLOC_PAGESIZE);
+	top = obm_va_top();
+	if (n == 0 || top == 0 || kmax >= top)
 		return;
-	munmap(k, MALLOC_PAGESIZE);
-	hi = (uintptr_t)k & ~(((uintptr_t)1 << OBM_RWIN_SHIFT) - 1);
-	if (hi < lo || hi - lo < (uintptr_t)4 << OBM_RWIN_SHIFT)
-		return;
-	mopts.randmap_lo = lo;
-	mopts.randmap_hi = hi;
+	kmin &= ~(wsz - 1);
+	kmax = (kmax + 2 * wsz) & ~(wsz - 1);
+	if (kmin - lo4 > top - kmin && kmin > lo4) {
+		lo = lo4;		/* the kernel maps high: below it */
+		hi = kmin;
+	} else {
+		lo = kmax;		/* the kernel maps low: above it */
+		hi = top;
+	}
+	/* not this thread's stack, nor its growth (at least 512 MiB + 4 GiB) */
+	gap = (uintptr_t)512 << 20;
+	if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&
+	    rl.rlim_max > gap && rl.rlim_max < ((uintptr_t)1 << 40))
+		gap = (uintptr_t)rl.rlim_max;
+	gap += (uintptr_t)4 << 30;
+	if (here >= lo && here < hi) {
+		if (here - lo > hi - here)
+			hi = here > gap ? (here - gap) & ~(wsz - 1) : lo;
+		else
+			lo = (here + 2 * wsz) & ~(wsz - 1);
+	}
+	if (hi > lo && hi - lo >= 4 * wsz) {
+		mopts.randmap_lo = lo;
+		mopts.randmap_hi = hi;
+	}
 }
 
 static void *
@@ -1015,6 +1110,16 @@ void
 obm_test_slow_yield(unsigned ms)
 {
 	obm_slow_yield_ms = ms;
+}
+
+/* Test hook (hidden): option M's range, out[0..1] (both 0: none). */
+OBM_HIDDEN void	obm_test_randmap_range(uintptr_t *);
+
+void
+obm_test_randmap_range(uintptr_t *out)
+{
+	out[0] = mopts.randmap_lo;
+	out[1] = mopts.randmap_hi;
 }
 
 /*

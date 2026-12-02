@@ -72,6 +72,9 @@ void		obm_test_mark_busy(int);
  */
 void		obm_test_randmap_fail(int);
 #pragma weak obm_test_randmap_fail
+/* Also hidden: option M's range, out[0..1] (both 0: none). */
+void		obm_test_randmap_range(uintptr_t *);
+#pragma weak obm_test_randmap_range
 /*
  * Also hidden: make each yield in fork()'s wait for busy pools also
  * sleep this many milliseconds, as a yield to other runnable threads
@@ -2005,6 +2008,46 @@ t_mmap_scattered(void)
 }
 
 /*
+ * Option M's range must hold neither this thread's stack (its growth
+ * space below it) nor the space the system keeps for the data segment:
+ * from the end of the program up to its data size limit, where that is
+ * finite (FreeBSD: 32 GB).  FreeBSD maps from the bottom up, just above
+ * that space, and a range from 4 GiB up to the kernel's mappings put
+ * every mapping in it, where a program's sbrk() would run out early.
+ * FreeBSD 15 also places the main stack low (kern.elf64.aslr.stack), so
+ * the stack cannot mark the top of the address space either.
+ */
+static void
+t_static_randmap_range(void)
+{
+	extern char end;
+	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
+	struct rlimit rl;
+
+	if (sizeof(void *) < 8)
+		return;			/* no range on 32-bit systems */
+	obm_test_randmap_range(r);
+	CHECK(r[1] != 0);		/* 64-bit: there must be one */
+	CHECK(r[0] < r[1]);
+	if (r[0] <= here && here < r[1])
+		fprintf(stderr, "range %#lx..%#lx holds the stack at %#lx\n",
+		    (unsigned long)r[0], (unsigned long)r[1],
+		    (unsigned long)here);
+	CHECK(!(r[0] <= here && here < r[1]));
+	if (getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+	    rl.rlim_cur < ((uintptr_t)1 << 40)) {
+		uintptr_t d1 = d0 + (uintptr_t)rl.rlim_cur;
+
+		if (!(r[1] <= d0 || r[0] >= d1))
+			fprintf(stderr, "range %#lx..%#lx overlaps the data "
+			    "segment's space %#lx..%#lx\n", (unsigned long)r[0],
+			    (unsigned long)r[1], (unsigned long)d0,
+			    (unsigned long)d1);
+		CHECK(r[1] <= d0 || r[0] >= d1);
+	}
+}
+
+/*
  * When no random address can be had (a crowded address space, or Linux's
  * limit on the number of mappings), the kernel places the mapping: an
  * allocation never fails for want of a random spot.
@@ -2837,6 +2880,7 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
 	    NULL },
+	{ "static_randmap_range", t_static_randmap_range, NULL, E_OK, NULL },
 	/* it sets options itself: no base options */
 	{ "static_option_letters", t_static_option_letters, NULL, E_OK, NULL,
 	    "CFGJMRSUX<>+-" },
