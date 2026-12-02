@@ -72,6 +72,13 @@ void		obm_test_mark_busy(int);
  */
 void		obm_test_randmap_fail(int);
 #pragma weak obm_test_randmap_fail
+/*
+ * Also hidden: what the library seals, out[0..3]: the options page and
+ * its length, the block of pool descriptors (guard pages included) and
+ * its length.
+ */
+void		obm_test_sealed_areas(uintptr_t *);
+#pragma weak obm_test_sealed_areas
 /* Also hidden: option M's range, out[0..1] (both 0: none). */
 void		obm_test_randmap_range(uintptr_t *);
 #pragma weak obm_test_randmap_range
@@ -2048,6 +2055,150 @@ t_static_randmap_range(void)
 }
 
 /*
+ * Can this kernel lock a mapping's protection for good?  Asked of a
+ * scratch mapping, independently of the library: Linux 6.10+ mseal(2),
+ * FreeBSD's PROT_MAX.  0: the library cannot either, nothing to check.
+ */
+static int
+kernel_can_seal(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int ok = 0;
+	void *p;
+
+#if defined(SYS_mseal)
+	p = mmap(NULL, pg, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	ok = syscall(SYS_mseal, p, pg, 0) == 0 &&
+	    mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
+	if (!ok)
+		munmap(p, pg);
+#elif defined(PROT_MAX)
+	p = mmap(NULL, pg, PROT_READ | PROT_MAX(PROT_READ),
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	ok = mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
+	munmap(p, pg);
+#else
+	(void)pg;
+	(void)p;
+#endif
+	return ok;
+}
+
+/*
+ * OpenBSD makes the options page (the option values and the table of
+ * pools) and the block of pool descriptors with its guard pages immutable
+ * (mimmutable(2)): not even mprotect() can then make the page writable
+ * or the guard pages accessible.  Here: mseal(2) on Linux 6.10+,
+ * PROT_MAX on FreeBSD.  Before, read-only was only PROT_READ, which any
+ * code that could call mprotect() could undo.
+ */
+static void
+check_sealed(void)
+{
+	uintptr_t a[4];
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+
+	obm_test_sealed_areas(a);
+	CHECK(a[0] != 0 && a[2] != 0);
+	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
+		fprintf(stderr, "options page made writable again\n");
+	CHECK(mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) != 0);
+	/*
+	 * the first and last guard pages of the pool block can never be
+	 * made writable (FreeBSD's PROT_MAX cannot say "no access", so
+	 * there they may become readable at most)
+	 */
+	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
+	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
+	    PROT_READ | PROT_WRITE) != 0);
+}
+
+static void
+t_static_sealed(void)
+{
+	free(malloc(1));
+	if (!kernel_can_seal())
+		return;
+	check_sealed();
+}
+
+/*
+ * The fork child sets aside pools that were busy at the fork (OBM FIX
+ * #4).  It used to write fresh ones into the table on the options page,
+ * which therefore had to stay unsealed.  Now each busy pool's number is
+ * pointed at a spare slot set up at the start: the page stays sealed,
+ * and the child allocates as before.
+ */
+static void
+t_static_fork_sealed(void)
+{
+	char *p = malloc(100);
+	int status;
+	pid_t pid;
+
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		char *q = malloc(100);
+
+		CHECK(q != NULL && q != p);
+		memset(q, 2, 100);
+		free(q);
+		free(p);			/* the lost pool's: leaked */
+		if (kernel_can_seal())
+			check_sealed();
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	free(p);
+}
+
+/*
+ * A chain of forks, each with this thread's pool busy, deeper than there
+ * are spare slots (32 pools in all): when the spares run out, a busy
+ * pool's number goes to another live pool, never to a lost one, and
+ * allocation goes on.
+ */
+static void
+t_static_fork_chain(void)
+{
+	int depth, status;
+	pid_t pid;
+
+	for (depth = 0; depth < 40; depth++) {
+		char *q;
+
+		obm_test_mark_busy(1);
+		pid = fork();
+		obm_test_mark_busy(0);
+		CHECK(pid >= 0);
+		if (pid != 0) {
+			CHECK(waitpid(pid, &status, 0) == pid);
+			if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+				fprintf(stderr, "fork chain failed at depth "
+				    "%d\n", depth + 1);
+			_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+		}
+		q = malloc(1000);
+		CHECK(q != NULL);
+		memset(q, 3, 1000);
+		free(q);
+	}
+	/* the deepest child: allocate in every way once more */
+	free(calloc(10, 10));
+	free(malloc(100000));
+	free(ext_malloc_conceal(50));
+	_exit(failures != 0);
+}
+
+/*
  * When no random address can be had (a crowded address space, or Linux's
  * limit on the number of mappings), the kernel places the mapping: an
  * allocation never fails for want of a random spot.
@@ -2881,6 +3032,9 @@ static const struct test tests[] = {
 	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, NULL, E_OK, NULL },
+	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
+	{ "static_fork_sealed",	t_static_fork_sealed,	NULL,	E_OK, NULL },
+	{ "static_fork_chain",	t_static_fork_chain,	NULL,	E_OK, NULL },
 	/* it sets options itself: no base options */
 	{ "static_option_letters", t_static_option_letters, NULL, E_OK, NULL,
 	    "CFGJMRSUX<>+-" },

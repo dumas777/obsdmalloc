@@ -2,7 +2,7 @@
 
 OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD, NetBSD, DragonFly BSD and Solaris.  Load it into any program with `LD_PRELOAD`, or link it in.
 
-Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set. Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
+Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
 
 > **Experimental: use at your own risk.** obsdmalloc is new even if the vast majority of code isn't. Its test suite is extensive (unit tests, fuzzing, mutation testing, real programs run with it preloaded, on several systems), but an allocator sits under every program it is loaded into, and only long use in the real world shows it to be dependable. That has not happened yet. Expect bugs, try it first where a crash costs little, and report what you find: open an issue at https://github.com/dumas777/obsdmalloc/issues with the program, the system, and the message obsdmalloc printed (`program(pid) in function(): message`). It comes with no warranty: see the ISC licence in [LICENSE](LICENSE).  I am eating my own dogfood and I do preload libobsdmalloc.so for many high risk apps on my daily driver FreeBSD rig as well as the using it in the ld.so.preload, and in /etc/profile on my arm64 Alpine Linux Chromebook (I do a strip cmd to reduce size generally) but I guarantee nothing.
@@ -79,7 +79,7 @@ Behaviour differs from glibc's allocator in a few places, as on OpenBSD:
 - `malloc_usable_size()` returns the requested size when canaries (`C`) are on.
 - A pointer that is not a live allocation makes `free`, `realloc` and `malloc_usable_size` abort, and so does a double free.
 - Calling malloc from a signal handler that interrupted malloc aborts ("recursive call") instead of corrupting the heap or deadlocking.
-- `fork()` never waits for the allocator, so it cannot deadlock against the C library's own locks. In the child of a multithreaded program, a pool that another thread was using at the instant of the fork is replaced with a fresh one. `free()` of its old memory leaks it, and `realloc()` of it aborts. POSIX allows only async-signal-safe functions in such a child until it calls exec, so portable programs never notice.
+- `fork()` never waits for the allocator, so it cannot deadlock against the C library's own locks. In the child of a multithreaded program, a pool that another thread was using at the instant of the fork starts afresh. `free()` of its old memory leaks it, and `realloc()` of it aborts. POSIX allows only async-signal-safe functions in such a child until it calls exec, so portable programs never notice.
 - `mallopt`, `malloc_trim` and `mallinfo` are not provided. In glibc programs, those calls go to glibc's unused allocator and have no effect.
 
 ## Options
@@ -142,7 +142,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 67 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 70 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

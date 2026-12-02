@@ -598,6 +598,53 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
     __attribute__((__format__ (printf, 2, 3)));
 
 /*
+ * OBM FIX (#16): what OpenBSD makes immutable with mimmutable(2) -- the
+ * options page (option values, the table of pools), the block of pool
+ * descriptors with its guard pages, each pool's cache arrays -- is
+ * sealed where the kernel can: Linux 6.10+ mseal(2) (no mprotect,
+ * munmap or mmap over it any more), FreeBSD's PROT_MAX (its protection
+ * can never be raised: the options page stays read-only, and the guard
+ * pages can at most be made readable, since PROT_MAX cannot say "none").  Elsewhere (NetBSD, whose PROT_MPROTECT works only in
+ * mmap; Solaris, DragonFly) read-only remains plain PROT_READ, which any
+ * code that can call mprotect() can undo.  A kernel without mseal
+ * (ENOSYS) is no error; any other failure is.
+ */
+static void
+obm_seal(void *p, size_t len, int prot)
+{
+#if defined(SYS_mseal)
+	int saved_errno = errno;
+
+	(void)prot;
+	if (syscall(SYS_mseal, p, len, 0) != 0 && errno != ENOSYS)
+		wrterror(NULL, "mseal %p failed", p);
+	errno = saved_errno;
+#elif defined(PROT_MAX)
+	/*
+	 * PROT_MAX(PROT_NONE) is 0, which means "no maximum": guard pages
+	 * get read-only as theirs, so they can never be made writable.
+	 */
+	if (mprotect(p, len, prot | PROT_MAX(prot != PROT_NONE ? prot :
+	    PROT_READ)) != 0)
+		wrterror(NULL, "mprotect PROT_MAX %p failed", p);
+#else
+	(void)p;
+	(void)len;
+	(void)prot;
+#endif
+}
+
+/* A block with a guard page on each side, read/write in between. */
+static void
+obm_seal_guarded(char *p, size_t len)
+{
+	obm_seal(p, MALLOC_PAGESIZE, PROT_NONE);
+	obm_seal(p + MALLOC_PAGESIZE, len - 2 * MALLOC_PAGESIZE,
+	    PROT_READ | PROT_WRITE);
+	obm_seal(p + len - MALLOC_PAGESIZE, MALLOC_PAGESIZE, PROT_NONE);
+}
+
+/*
  * OBM FIX (#15), option M (on by default): every mapping made at no
  * particular address goes to a random one, as all mmap()s do on OpenBSD.
  * Linux and FreeBSD randomise only where the mapping area starts and
@@ -816,9 +863,9 @@ obm_randmap(size_t len, int prot, int flags, int fd, off_t off)
  * stream's lock, fflush(NULL) the stream list lock, NSS its database
  * lock.  A fork handler that held the pool locks closed a cycle with
  * those and deadlocked (glibc and musl alike).  Instead, each pool's
- * "busy" flag is set while its lock is held, and a fork child replaces
+ * "busy" flag is set while its lock is held, and a fork child resets
  * every pool that was busy at the moment of the fork (its state may be
- * half-updated) with a fresh one: see obm_atfork_child().
+ * half-updated), in place: see obm_atfork_child().
  *
  * The flag is set after the lock is taken and before anything in the
  * pool changes, and cleared after the last change and before unlock,
@@ -856,6 +903,9 @@ static OBM_TLS uint32_t obm_held;
  * ever leaked.  0 in a process that never had to.
  */
 static uint32_t obm_lost;
+/* the block of pool descriptors, guard pages included (test hook) */
+static void *obm_pool_block;
+static size_t obm_pool_block_len;
 
 /*
  * Mutexes and cancellation, only once the threads library can be used
@@ -1082,7 +1132,8 @@ obm_test_set_pool_index(int i, int value)
 
 /*
  * Test hook (hidden): mark the calling thread's pool busy (on = 1), as
- * if another thread were inside it, or not (0).
+ * if another thread were inside it (busy flag set, re-entry count
+ * raised), or not (0).
  */
 OBM_HIDDEN void	obm_test_mark_busy(int);
 
@@ -1094,6 +1145,11 @@ obm_test_mark_busy(int on)
 	if (!obm_is_ready())
 		return;
 	d = mopts.malloc_pool[1 + obm_thread_id() % (mopts.malloc_mutexes - 1)];
+	/* as a thread inside: busy, and the pool's re-entry count raised */
+	if (on)
+		d->active++;
+	else if (d->active > 0)
+		d->active--;
 	atomic_store_explicit(&obm_mutexes[d->mutex].s.busy, on,
 	    memory_order_release);
 }
@@ -1110,6 +1166,22 @@ void
 obm_test_slow_yield(unsigned ms)
 {
 	obm_slow_yield_ms = ms;
+}
+
+/*
+ * Test hook (hidden): what is sealed, out[0..3]: the options page and its
+ * length, the block of pool descriptors (guard pages included) and its
+ * length.
+ */
+OBM_HIDDEN void	obm_test_sealed_areas(uintptr_t *);
+
+void
+obm_test_sealed_areas(uintptr_t *out)
+{
+	out[0] = (uintptr_t)&malloc_readonly;
+	out[1] = sizeof(malloc_readonly);
+	out[2] = (uintptr_t)obm_pool_block;
+	out[3] = obm_pool_block_len;
 }
 
 /* Test hook (hidden): option M's range, out[0..1] (both 0: none). */
@@ -2263,6 +2335,7 @@ omalloc_poolsetup(struct dir_info *d, u_int i)
 			if (p == MAP_FAILED)
 				wrterror(NULL,
 				    "malloc_init mmap2 failed");
+			obm_seal(p, sz, PROT_READ | PROT_WRITE);
 			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
 				d->smallcache[j].pages = p;
 				p = (char *)p + d->smallcache[j].max *
@@ -2306,6 +2379,9 @@ _malloc_init(int from_rthreads)
 		d_avail = (roundup_sz - sz) >> MALLOC_MINSHIFT;
 		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
 		    (obm_arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
+		obm_pool_block = p;
+		obm_pool_block_len = roundup_sz + 2 * MALLOC_PAGESIZE;
+		obm_seal_guarded(p, obm_pool_block_len);
 		for (i = 0; i < mopts.malloc_mutexes; i++)
 			mopts.malloc_pool[i] = &d[i];
 		if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0) {
@@ -2313,6 +2389,8 @@ _malloc_init(int from_rthreads)
 			    PROT_READ))
 				wrterror(NULL,
 				    "malloc_init mprotect r/o failed");
+			obm_seal(&malloc_readonly, sizeof(malloc_readonly),
+			    PROT_READ);
 		}
 	}
 
@@ -3269,10 +3347,10 @@ static OBM_TLS int obm_initialising;
  * fork(2).  No pool lock is held across fork (OBM FIX #4; see the pool
  * locks above for why that deadlocked).  The child instead resets every
  * pool lock -- a thread that held one does not exist there -- and
- * replaces every pool that was busy at the moment of the fork, since its
- * state may be half-updated, with a fresh one: obm_replace_pools().  The
- * old pools are never touched again: free() of their memory leaks it,
- * realloc() and the like abort, since they would need its metadata.
+ * resets every pool that was busy at the moment of the fork, since its
+ * state may be half-updated: obm_reset_pools().  The old pool's memory
+ * is never touched again: free() of it leaks it, realloc() and the like
+ * abort, since they would need its metadata.
  *
  * The init lock is held across fork: whoever holds it (obm_init()) never
  * waits for a C library lock, so it cannot close a cycle.
@@ -3341,42 +3419,29 @@ obm_atfork_parent(void)
 }
 
 /*
- * In a fork child (single-threaded): a fresh descriptor, set up as by
- * _malloc_init(), for each pool in lost.  The table of pools is in the
- * read-only options page, opened for writing just for this.
+ * In a fork child (single-threaded): each pool in lost starts afresh in
+ * its own descriptor, wiped and set up as _malloc_init() would.  Its old
+ * state (region table, chunk lists, caches) is dropped, and that memory
+ * is leaked, never reused.  The descriptors are in the read/write middle
+ * of the sealed pool block, and the table of pools on the options page
+ * is not written: it stays sealed (OBM FIX #16).  This works at any depth
+ * of forks; replacing the descriptor with a new mapping, as before,
+ * meant writing the table.
  */
 static void
-obm_replace_pools(uint32_t lost)
+obm_reset_pools(uint32_t lost)
 {
-	size_t sz = sizeof(struct dir_info), roundup_sz = PAGEROUND(sz);
-	int ro = ((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0;
 	struct dir_info *d;
 	u_int i;
-	char *p;
 
-	if (ro && mprotect(&malloc_readonly, sizeof(malloc_readonly),
-	    PROT_READ | PROT_WRITE))
-		wrterror(NULL, "fork: mprotect r/w failed");
 	for (i = 0; i < mopts.malloc_mutexes; i++) {
 		if (!(lost & ((uint32_t)1 << i)))
 			continue;
-		/* as _malloc_init(): guard pages, random offset */
-		p = MMAPNONE(roundup_sz + 2 * MALLOC_PAGESIZE, 0);
-		if (p == MAP_FAILED)
-			wrterror(NULL, "fork: pool mmap failed");
-		if (mprotect(p + MALLOC_PAGESIZE, roundup_sz,
-		    PROT_READ | PROT_WRITE))
-			wrterror(NULL, "fork: pool mprotect failed");
-		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
-		    (obm_arc4random_uniform((roundup_sz - sz) >>
-		    MALLOC_MINSHIFT) << MALLOC_MINSHIFT));
+		d = mopts.malloc_pool[i];
+		memset(d, 0, sizeof(*d));
 		d->malloc_mt = 1;
 		omalloc_poolsetup(d, i);
-		mopts.malloc_pool[i] = d;
 	}
-	if (ro && mprotect(&malloc_readonly, sizeof(malloc_readonly),
-	    PROT_READ))
-		wrterror(NULL, "fork: mprotect r/o failed");
 }
 
 static void
@@ -3397,7 +3462,7 @@ obm_atfork_child(void)
 	obm_random_forked();
 	obm_reservoirs_forked();
 	if (lost != 0 && obm_is_ready()) {
-		obm_replace_pools(lost);
+		obm_reset_pools(lost);
 		obm_lost |= lost;
 	}
 	obm_mutex_unlock(&obm_init_lock);

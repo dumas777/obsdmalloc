@@ -95,6 +95,11 @@
 #include <sys/param.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#if defined(__has_include)
+#if __has_include(<sys/syscall.h>)
+#include <sys/syscall.h>		/* SYS_mseal (Linux 6.10+) */
+#endif
+#endif
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
