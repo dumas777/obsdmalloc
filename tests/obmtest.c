@@ -103,6 +103,9 @@ int		obm_test_options(long *);
 static const char *progpath = "./tests/obmtest_static";
 
 #define TIMEOUT_SECS	60
+/* with OBM_TEST_OPTIONS (make test: SU): without the page cache the
+ * thread tests took up to 118 s on an 8-core aarch64 Chromebook */
+#define TIMEOUT_SECS_OPTS	240
 
 static int failures;
 
@@ -3301,7 +3304,8 @@ main(int argc, char *argv[])
 				struct rlimit rl = { 0, 0 };
 
 				setrlimit(RLIMIT_CORE, &rl);
-				alarm(TIMEOUT_SECS);
+				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
+				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
 				tests[i].fn();
 				return 0;
 			}
