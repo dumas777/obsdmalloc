@@ -797,8 +797,11 @@ obm_randmap_setup(void)
 	for (i = 0; i < n; i++)
 		munmap(k[i], MALLOC_PAGESIZE);
 	top = obm_va_top();
-	if (n == 0 || top == 0 || kmax >= top)
+	if (n == 0 || top == 0)
 		return;
+	/* the kernel maps above the 2^47 cap (aarch64, 48-bit): all below it */
+	if (kmin > top)
+		kmin = top;
 	kmin &= ~(wsz - 1);
 	kmax = (kmax + 2 * wsz) & ~(wsz - 1);
 	if (kmin - lo4 > top - kmin && kmin > lo4) {

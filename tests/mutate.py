@@ -181,6 +181,14 @@ MUTANTS = [
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
       ('\tif (here >= lo && here < hi) {', '\tif (0) {')],
      'static:static_randmap_range', []),
+    # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
+    # The cap is lowered to 2^46 too, so that x86_64 shows it as well.
+    ('randmap_above_cap', 'obsdmalloc.c',
+     [('\tfor (s = 47; s >= 36; s--)', '\tfor (s = 46; s >= 36; s--)'),
+      ('\tif (good != 0 && s < 47) {', '\tif (good != 0 && s < 46) {'),
+      ('\tif (kmin > top)\n\t\tkmin = top;\n',
+       '\tif (kmax >= top)\n\t\treturn;\n')],
+     'runner:mmap_scattered', []),
     ('seal_options_off', 'obsdmalloc.c',
      [('\t\t\tobm_seal(&malloc_readonly, sizeof(malloc_readonly),\n\t\t\t    PROT_READ);',
        '')],
