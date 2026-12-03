@@ -13,6 +13,7 @@
 - Self-contained, a handful of C and H files; portable to modern C compilers and libcs; musl must work out of the box. Using mmap is fine. Windows only through Cygwin.
 - **TDD**: write the test first, see it fail for the right reason, implement, then mutation-check it (break the code and confirm the test fails).
 - **gcc and clang (GNU and LLVM tools) equally**; `make gnu-test` and `make llvm-test` must both pass on the host (glibc) and in the Alpine chroot (musl).
+- **64-bit only** (the owner's decision, 2026-12-02): 32-bit architectures are not supported, and `obm_port.h` stops the build there with `#error`. Checked by hand with `arm-linux-gnueabihf-gcc` (compiled before, refused after); `make test` has no check for it.
 - x86_64 and aarch64 matter. FreeBSD is the bare-metal host; development happens in a Linux VM, so timings there are rough.
 - Resolve every security issue found; never push upstream.
 - Portable by feature, never by system name: any modern POSIX system and C library, with gcc or clang, must build out of the box (mmap required). See the top of obm_port.h.

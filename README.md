@@ -38,6 +38,7 @@ make llvm-test       # clang, clang++, ld.lld, llvm-ar, llvm-nm
 ```
 
 You need:
+- a 64-bit system: 32-bit architectures are not supported, and the build refuses them;
 - a C11 compiler with GNU attributes (GCC or Clang);
 - a `make` with POSIX.1-2024's `!=` (BSD make, or GNU make 4.0 or later; on Solaris, `gmake`);
 - POSIX threads, `mmap` with `MAP_ANON`, and `getentropy()` (all in POSIX.1-2024: glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Solaris 11.3+, Cygwin 3+).

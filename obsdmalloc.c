@@ -689,7 +689,6 @@ obm_seal_guarded(char *p, size_t len)
  * there (mopts.map_noreplace); with no such flags it is only a hint.  A
  * few tries, then the kernel's choice: a crowded address space, or
  * Linux's limit on the number of mappings, never fails an allocation.
- * Not on 32-bit systems (too little space).
  */
 #define OBM_RWIN_SHIFT		26		/* 64 MiB windows */
 #define OBM_RWIN_USES		256		/* mappings per window */
@@ -774,15 +773,13 @@ static void
 obm_randmap_setup(void)
 {
 	uintptr_t wsz = (uintptr_t)1 << OBM_RWIN_SHIFT, kmin = UINTPTR_MAX;
-	uintptr_t kmax = 0, lo4 = (uintptr_t)1 << 32 % (sizeof(uintptr_t) * 8);
+	uintptr_t kmax = 0, lo4 = (uintptr_t)1 << 32;
 	uintptr_t here = (uintptr_t)&kmin, gap, top, lo, hi;
 	void *k[OBM_RANDMAP_PROBES];
 	struct rlimit rl;
 	int i, n = 0;
 
 	mopts.randmap_lo = mopts.randmap_hi = 0;
-	if (sizeof(void *) < 8)
-		return;
 	for (i = 0; i < OBM_RANDMAP_PROBES; i++) {
 		k[i] = mmap(NULL, MALLOC_PAGESIZE, PROT_NONE,
 		    MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -1296,10 +1293,8 @@ hash(void *p)
 	u = (uintptr_t)p >> MALLOC_PAGESHIFT;
 	sum = u;
 	sum = (sum << 7) - sum + (u >> 16);
-#ifdef __LP64__
 	sum = (sum << 7) - sum + (u >> 32);
 	sum = (sum << 7) - sum + (u >> 48);
-#endif
 	return sum;
 }
 

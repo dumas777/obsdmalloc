@@ -20,7 +20,8 @@
  *
  * Targets any modern POSIX system and C library, with GCC or Clang (C11
  * plus the common GNU attributes).  Requirements: mmap(2) with MAP_ANON,
- * mprotect(2), POSIX threads, getentropy(3) (all POSIX.1-2024).
+ * mprotect(2), POSIX threads, getentropy(3) (all POSIX.1-2024), and
+ * 64-bit pointers.
  *
  * Everything optional is decided by feature, never by the system's name:
  *   - constants a header defines (MADV_DONTDUMP, MAP_NOCORE, ...) are
@@ -117,6 +118,12 @@
 #include <signal.h>
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
+#endif
+
+/* 64-bit only, by the owner's decision: 32-bit has too little address
+ * space for random placement (option M), and is never tested. */
+#if UINTPTR_MAX < 0xffffffffffffffff
+#error "obsdmalloc supports 64-bit systems only"
 #endif
 
 /*

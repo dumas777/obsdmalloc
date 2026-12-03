@@ -2034,10 +2034,8 @@ t_static_randmap_range(void)
 	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
 	struct rlimit rl;
 
-	if (sizeof(void *) < 8)
-		return;			/* no range on 32-bit systems */
 	obm_test_randmap_range(r);
-	CHECK(r[1] != 0);		/* 64-bit: there must be one */
+	CHECK(r[1] != 0);		/* there must be one */
 	CHECK(r[0] < r[1]);
 	if (r[0] <= here && here < r[1])
 		fprintf(stderr, "range %#lx..%#lx holds the stack at %#lx\n",
