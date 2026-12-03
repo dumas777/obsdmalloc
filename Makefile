@@ -219,7 +219,9 @@ tests/libobm_hintonly.so: $(SRCS)
 # The library as if built on a system it has never heard of: the OS
 # macros are hidden from its own code (OBM_TEST_UNKNOWN_OS), so only
 # feature tests and the build's probes may decide anything.
-UNKNOWNOS =	-DOBM_TEST_UNKNOWN_OS
+# Option M's search stops at 2^46 here (OBM_VA_MAX_SHIFT), so on x86_64
+# the kernel maps above it, as 48-bit aarch64 kernels do above 2^47.
+UNKNOWNOS =	-DOBM_TEST_UNKNOWN_OS -DOBM_VA_MAX_SHIFT=46
 tests/libobm_unknownos.so: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(UNKNOWNOS) $(TEST_NOCONF) \
 	    -c obsdmalloc.c -o tests/obsdmalloc_unknownos.o

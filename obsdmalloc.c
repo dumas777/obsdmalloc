@@ -723,6 +723,9 @@ obm_random_page(uintptr_t lo, uintptr_t n)
  * this thread's stack and its growth space.
  */
 #define OBM_RANDMAP_PROBES	4
+#ifndef OBM_VA_MAX_SHIFT		/* a test build lowers it */
+#define OBM_VA_MAX_SHIFT	47
+#endif
 
 /* Whether the kernel maps a page at exactly a (and nothing was there). */
 static int
@@ -739,8 +742,9 @@ obm_va_ok(uintptr_t a)
 
 /*
  * The top of the address space, as the highest 64 MiB-aligned address
- * the kernel maps at, at most 2^47 (some programs keep tags in the upper
- * bits of pointers): the highest power of two from 2^47 down to 2^36,
+ * the kernel maps at, at most 2^47 (OBM_VA_MAX_SHIFT; some programs keep
+ * tags in the upper bits of pointers): the highest power of two from
+ * there down to 2^36,
  * then narrowed down between it and the next (NetBSD's top is just under
  * 2^47).  0 if none (the address only a hint, and ignored).
  */
@@ -750,12 +754,12 @@ obm_va_top(void)
 	uintptr_t wsz = (uintptr_t)1 << OBM_RWIN_SHIFT, good = 0, bad, mid;
 	int s, saved_errno = errno;
 
-	for (s = 47; s >= 36; s--)
+	for (s = OBM_VA_MAX_SHIFT; s >= 36; s--)
 		if (obm_va_ok(((uintptr_t)1 << s) - wsz)) {
 			good = ((uintptr_t)1 << s) - wsz;
 			break;
 		}
-	if (good != 0 && s < 47) {
+	if (good != 0 && s < OBM_VA_MAX_SHIFT) {
 		bad = ((uintptr_t)1 << (s + 1)) - wsz;
 		while (bad - good > wsz) {
 			mid = good + (((bad - good) / 2) & ~(wsz - 1));
