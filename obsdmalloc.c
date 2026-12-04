@@ -773,12 +773,64 @@ obm_va_top(void)
 	return good;
 }
 
+/*
+ * OBM FIX (#19): the space the data segment may still grow into: from
+ * the break up by the data size limit (the hard one where finite, since
+ * a program may raise its soft limit; else the soft one; else 4 GiB).
+ * Where programs sit above 4 GiB (NetBSD aarch64: 8 GiB, a 64 GiB hard
+ * limit; Linux PIE), that space was inside the range and mappings there
+ * would stop sbrk() early.  [0, 0) where there is no sbrk().
+ */
+static void
+obm_data_space(uintptr_t *a, uintptr_t *b)
+{
+	*a = *b = 0;
+#if OBM_HAVE_SBRK
+	{
+		uintptr_t lim = (uintptr_t)4 << 30, cap = (uintptr_t)1 << 40;
+		struct rlimit rl;
+		void *brk0 = sbrk(0);
+
+		if (brk0 == (void *)-1)
+			return;
+		if (getrlimit(RLIMIT_DATA, &rl) == 0) {
+			if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
+				lim = (uintptr_t)rl.rlim_max;
+			else if (rl.rlim_cur != RLIM_INFINITY &&
+			    rl.rlim_cur < cap)
+				lim = (uintptr_t)rl.rlim_cur;
+		}
+		*a = (uintptr_t)brk0;
+		*b = *a + lim;
+	}
+#endif
+}
+
+/* Keep the larger part of [*lo, *hi) outside [a, b), window-aligned. */
+static void
+obm_range_avoid(uintptr_t *lo, uintptr_t *hi, uintptr_t a, uintptr_t b,
+    uintptr_t wsz)
+{
+	uintptr_t below, above;
+
+	if (a >= b || b <= *lo || a >= *hi)
+		return;
+	a &= ~(wsz - 1);
+	b = (b + wsz - 1) & ~(wsz - 1);
+	below = a > *lo ? a - *lo : 0;
+	above = *hi > b ? *hi - b : 0;
+	if (below >= above)
+		*hi = a > *lo ? a : *lo;
+	else
+		*lo = b;
+}
+
 static void
 obm_randmap_setup(void)
 {
 	uintptr_t wsz = (uintptr_t)1 << OBM_RWIN_SHIFT, kmin = UINTPTR_MAX;
 	uintptr_t kmax = 0, lo4 = (uintptr_t)1 << 32;
-	uintptr_t here = (uintptr_t)&kmin, gap, top, lo, hi;
+	uintptr_t here = (uintptr_t)&kmin, gap, top, lo, hi, da, db;
 	void *k[OBM_RANDMAP_PROBES];
 	struct rlimit rl;
 	int i, n = 0;
@@ -812,6 +864,9 @@ obm_randmap_setup(void)
 		lo = kmax;		/* the kernel maps low: above it */
 		hi = top;
 	}
+	/* not the space the data segment (brk) may grow into */
+	obm_data_space(&da, &db);
+	obm_range_avoid(&lo, &hi, da, db, wsz);
 	/* not this thread's stack, nor its growth (at least 512 MiB + 4 GiB) */
 	gap = (uintptr_t)512 << 20;
 	if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&

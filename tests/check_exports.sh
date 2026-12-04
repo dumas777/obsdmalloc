@@ -18,7 +18,8 @@ recallocarray valloc"
 
 # Defined, global symbols in the dynamic symbol table (text or data), in
 # nm's POSIX format ("name type value size"), which every nm prints the
-# same way (GNU, LLVM, BSD, Solaris).  Leave out what linkers define.
+# same way (GNU, LLVM, BSD, Solaris).  Leave out what linkers define
+# (the __bss_*__ and __end__ markers: GNU ld on NetBSD aarch64, ARM).
 # [[:upper:]], not [A-Z]: in some locales (Solaris') that range also
 # matches lowercase letters, the weak undefined "w" and "v".
 actual=$($NM -P -g -D "$lib" 2>/dev/null |
@@ -26,7 +27,9 @@ actual=$($NM -P -g -D "$lib" 2>/dev/null |
     sed 's/@.*//' |
     grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' \
         -e '^__bss_start$' -e '^_etext$' -e '^_DYNAMIC$' \
-        -e '^_GLOBAL_OFFSET_TABLE_$' -e '^_PROCEDURE_LINKAGE_TABLE_$' |
+        -e '^_GLOBAL_OFFSET_TABLE_$' -e '^_PROCEDURE_LINKAGE_TABLE_$' \
+        -e '^__bss_start__$' -e '^__bss_end__$' -e '^_bss_end__$' \
+        -e '^__end__$' |
     sort -u | tr '\n' ' ')
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ')
 

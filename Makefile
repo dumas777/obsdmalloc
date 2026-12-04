@@ -121,7 +121,7 @@ all: libobsdmalloc.so libobsdmalloc.a
 # records which of them this compiler can build and link.  NONE must
 # work, or the probes mean nothing.
 OBM_PROBES =	ISSETUGID GETAUXVAL GETPROGNAME INVOCATION_NAME PROGNAME \
-		ARC4RANDOM USABLE_CONST
+		ARC4RANDOM USABLE_CONST SBRK
 OBM_PROBE_CC =	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) \
 		-Werror=implicit-function-declaration -DOBM_PROBE
 
@@ -275,7 +275,7 @@ tests/libobm_hooks.a: $(SRCS)
 	$(AR) rcs $@ tests/obsdmalloc_hooks.o tests/obm_random_hooks.o
 
 tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
-	    tests/libobm_hooks.a
+	    tests/libobm_hooks.a obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 

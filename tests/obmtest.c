@@ -47,6 +47,14 @@ void	 free_aligned_sized(void *, size_t, size_t);
  * (malloc_usable_size, memalign): see obm_ext.h
  */
 #include "obm_ext.h"
+#if defined(__has_include)
+#if __has_include("../obm_config.h")
+#include "../obm_config.h"	/* OBM_HAVE_SBRK */
+#endif
+#endif
+#ifndef OBM_HAVE_SBRK
+#define OBM_HAVE_SBRK	0
+#endif
 
 /*
  * Test hook, hidden in the shared library: so only the statically linked
@@ -2081,8 +2089,10 @@ t_mmap_scattered(void)
  * Option M's range must hold neither this thread's stack (its growth
  * space below it) nor the space the system keeps for the data segment:
  * from the end of the program up to its data size limit, where that is
- * finite (FreeBSD: 32 GB).  FreeBSD maps from the bottom up, just above
- * that space, and a range from 4 GiB up to the kernel's mappings put
+ * finite (FreeBSD: 32 GB; the hard limit, which a program may raise its
+ * soft one to), else 4 GiB from the break.  NetBSD aarch64 puts programs
+ * at 8 GiB, inside a range from 4 GiB up.  FreeBSD maps from the bottom
+ * up, just above that space, and a range from 4 GiB up to the kernel's mappings put
  * every mapping in it, where a program's sbrk() would run out early.
  * FreeBSD 15 also places the main stack low (kern.elf64.aslr.stack), so
  * the stack cannot mark the top of the address space either.
@@ -2091,7 +2101,8 @@ static void
 t_static_randmap_range(void)
 {
 	extern char end;
-	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
+	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end, d1 = 0;
+	uintptr_t cap = (uintptr_t)1 << 40;
 	struct rlimit rl;
 
 	free(malloc(1));	/* set up (a static DragonFly program waits) */
@@ -2103,10 +2114,18 @@ t_static_randmap_range(void)
 		    (unsigned long)r[0], (unsigned long)r[1],
 		    (unsigned long)here);
 	CHECK(!(r[0] <= here && here < r[1]));
-	if (getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-	    rl.rlim_cur < ((uintptr_t)1 << 40)) {
-		uintptr_t d1 = d0 + (uintptr_t)rl.rlim_cur;
-
+#if OBM_HAVE_SBRK
+	d0 = (uintptr_t)sbrk(0);	/* the break: Linux puts it past end */
+	d1 = d0 + ((uintptr_t)4 << 30);	/* no finite limit: 4 GiB */
+#endif
+	/* the hard limit, as a program may raise its soft one */
+	if (getrlimit(RLIMIT_DATA, &rl) == 0) {
+		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
+			d1 = d0 + (uintptr_t)rl.rlim_max;
+		else if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < cap)
+			d1 = d0 + (uintptr_t)rl.rlim_cur;
+	}
+	if (d1 != 0) {
 		if (!(r[1] <= d0 || r[0] >= d1))
 			fprintf(stderr, "range %#lx..%#lx overlaps the data "
 			    "segment's space %#lx..%#lx\n", (unsigned long)r[0],

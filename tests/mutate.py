@@ -181,6 +181,11 @@ MUTANTS = [
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
       ('\tif (here >= lo && here < hi) {', '\tif (0) {')],
      'static:static_randmap_range', []),
+    # The data segment's growth space (brk) in the range: NetBSD aarch64
+    # puts programs at 8 GiB, Linux PIE ones high.
+    ('randmap_data_in_range', 'obsdmalloc.c',
+     [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n', '')],
+     'static:static_randmap_range', []),
     # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
     # The cap is lowered to 2^46 too, as in libobm_unknownos.so, so that
     # x86_64 shows it as well.

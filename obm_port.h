@@ -88,6 +88,9 @@
 #ifndef OBM_HAVE_ARC4RANDOM
 #define OBM_HAVE_ARC4RANDOM	0	/* arc4random(3) in the C library */
 #endif
+#ifndef OBM_HAVE_SBRK
+#define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
+#endif
 #ifndef OBM_HAVE_USABLE_CONST		/* no conflicting prototype in sight */
 #define OBM_HAVE_USABLE_CONST	1
 #endif
@@ -155,6 +158,8 @@ int main(void)
 	arc4random_buf(&x, sizeof(x));
 	return (int)((x ^ arc4random()) & arc4random_uniform(2));
 }
+#elif defined(OBM_PROBE_SBRK)
+int main(void) { return sbrk(0) == (void *)-1; }
 #elif defined(OBM_PROBE_USABLE_CONST)
 size_t	malloc_usable_size(const void *);	/* clashes with no header's? */
 int main(void) { return 0; }
