@@ -26,6 +26,7 @@
 #include <sys/wait.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -403,6 +404,8 @@ t_realloc_null(void)
 #define EXACT_MAP	(MAP_FIXED | MAP_EXCL)		/* FreeBSD */
 #elif defined(MAP_FIXED_NOREPLACE)
 #define EXACT_MAP	MAP_FIXED_NOREPLACE		/* Linux 4.17 */
+#elif defined(MAP_TRYFIXED)
+#define EXACT_MAP	MAP_TRYFIXED	/* a hint, followed where free (DragonFly) */
 #else
 #define EXACT_MAP	0				/* a hint only */
 #endif
@@ -1394,6 +1397,12 @@ t_fork_threads(void)
 			_exit(0);
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			fprintf(stderr, "fork %d: child %s %d (SIGALRM %d: "
+			    "its 10 s alarm; exit 3: pthread_create)\n", i,
+			    WIFSIGNALED(status) ? "killed by signal" :
+			    "exited with", WIFSIGNALED(status) ?
+			    WTERMSIG(status) : WEXITSTATUS(status), SIGALRM);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
 	stop_spinning = 1;
@@ -2037,6 +2046,7 @@ t_static_randmap_range(void)
 	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
 	struct rlimit rl;
 
+	free(malloc(1));	/* set up (a static DragonFly program waits) */
 	obm_test_randmap_range(r);
 	CHECK(r[1] != 0);		/* there must be one */
 	CHECK(r[0] < r[1]);
@@ -2636,7 +2646,14 @@ atfork_alloc(void)
 		free(malloc(100));
 }
 
+/*
+ * Where a static program cannot call pthread_atfork() that early
+ * (DragonFly: tests/static_atfork_probe.c), the fully static suite
+ * registers the handlers in the test instead.
+ */
+#if !defined(OBM_TEST_NO_EARLY_ATFORK)
 __attribute__((constructor(101)))
+#endif
 static void
 register_atfork_early(void)
 {
@@ -2648,6 +2665,9 @@ t_fork_handlers_allocate(void)
 {
 	int i, status;
 
+#if defined(OBM_TEST_NO_EARLY_ATFORK)
+	register_atfork_early();
+#endif
 	atfork_armed = 1;
 	for (i = 0; i < 20; i++) {
 		pid_t pid = fork();
@@ -3226,6 +3246,7 @@ run_one(const char *self, const struct test *t)
 	if (pid < 0)
 		return 0;
 	if (pid == 0) {
+		(void)setpgid(0, 0);	/* its own group: see below */
 		dup2(pfd[1], STDERR_FILENO);
 		close(pfd[0]);
 		close(pfd[1]);
@@ -3243,12 +3264,51 @@ run_one(const char *self, const struct test *t)
 		_exit(127);
 	}
 	close(pfd[1]);
-	while (len < sizeof(out) - 1 &&
-	    (n = read(pfd[0], out + len, sizeof(out) - 1 - len)) > 0)
-		len += (size_t)n;
+	(void)setpgid(pid, pid);
+	/*
+	 * Read until EOF, reaping the test as it goes.  A process the test
+	 * left behind keeps the pipe open (NetBSD: a fork child stuck on the
+	 * dynamic linker's lock, with every signal blocked, so its alarm()
+	 * never fired, hung make test for 71 minutes).  So once the test has
+	 * ended, or the deadline has passed (its own alarm() did not end it),
+	 * the whole group is killed.
+	 */
+	{
+		struct pollfd pf;
+		time_t start = time(NULL);
+		long limit = 30 + (base_opts[0] != '\0' ?
+		    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
+		int reaped = 0, killed = 0;
+		char junk[512];
+
+		pf.fd = pfd[0];
+		pf.events = POLLIN;
+		for (;;) {
+			if (poll(&pf, 1, 1000) > 0) {
+				if (len < sizeof(out) - 1)
+					n = read(pfd[0], out + len,
+					    sizeof(out) - 1 - len);
+				else
+					n = read(pfd[0], junk, sizeof(junk));
+				if (n <= 0)
+					break;		/* EOF */
+				if (len < sizeof(out) - 1)
+					len += (size_t)n;
+			}
+			if (!reaped && waitpid(pid, &status, WNOHANG) == pid)
+				reaped = 1;
+			if (!killed && (reaped || time(NULL) - start > limit)) {
+				killed = 1;
+				if (kill(-pid, SIGKILL) == 0 && reaped)
+					printf("%-24s note: killed processes "
+					    "it left behind\n", t->name);
+			}
+		}
+		if (!reaped)
+			waitpid(pid, &status, 0);
+	}
 	out[len] = '\0';
 	close(pfd[0]);
-	waitpid(pid, &status, 0);
 
 	switch (t->expect) {
 	case E_OK:
@@ -3291,6 +3351,7 @@ main(int argc, char *argv[])
 	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
 		long o[10];
 
+		free(malloc(1));	/* set up, if no constructor did */
 		if (obm_test_options == NULL || !obm_test_options(o))
 			return 2;
 		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0],

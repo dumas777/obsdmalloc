@@ -402,12 +402,15 @@ obm_wipe_on_fork(void *p, size_t len)
  * crashes -- and a constructor can call malloc (found on FreeBSD 15.1: a
  * constructor's pthread_atfork() calls malloc).  No second thread can
  * exist before then, so the allocator does without its locks until it
- * can; FreeBSD's own malloc does the same.  Always ready elsewhere.
+ * can; FreeBSD's own malloc does the same.  DragonFly's libthread_xu
+ * likewise (OBM FIX #18, found on DragonFly 6.4: every fully static
+ * program crashed in obm_init()'s pthread_setcancelstate()).  Always
+ * ready elsewhere; a check on every system would cost a call per lock.
  */
 static inline int
 obm_threads_ready(void)
 {
-#if defined(__FreeBSD__)
+#if defined(__FreeBSD__) || defined(__DragonFly__)
 	return pthread_self() != NULL;
 #else
 	return 1;

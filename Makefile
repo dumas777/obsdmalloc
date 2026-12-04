@@ -279,11 +279,24 @@ tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
-# ... and in a fully static program (-static), where the toolchain can
+# ... and in a fully static program (-static), where the toolchain can.
+# Where a static program crashes calling pthread_atfork() from an early
+# constructor (DragonFly 6.4, whatever the malloc), the test registers its
+# fork handlers itself (tests/static_atfork_probe.c, run without cores).
 tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
-	    tests/libobm_hooks.a
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -static \
-	    -o $@ tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
+	    tests/libobm_hooks.a tests/static_atfork_probe.c
+	@early=; if $(CC) $(CFLAGS) $(LDFLAGS) -static -o obm_probe_static.out \
+	    tests/static_atfork_probe.c $(TEST_LIBS) >/dev/null 2>&1 && \
+	    ! (ulimit -c 0; ./obm_probe_static.out) >/dev/null 2>&1; then \
+	    early=-DOBM_TEST_NO_EARLY_ATFORK; \
+	    echo "static pthread_atfork() crashes in an early constructor:" \
+	        "$@ registers its fork handlers in the test"; \
+	fi; rm -f obm_probe_static.out; \
+	echo $(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $$early \
+	    $(LDFLAGS) -static -o $@ tests/obmtest.c tests/libobm_hooks.a \
+	    $(TEST_LIBS); \
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $$early $(LDFLAGS) \
+	    -static -o $@ tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
 # -rdynamic: export malloc_options although no linked library refers to it
 tests/opts_global: tests/opts_global.c obsdmalloc.h
@@ -400,50 +413,46 @@ TEST_SOS_OPT =	tests/libobm_pattern.so
 test: all $(TESTS) $(TEST_SOS)
 	@rc=0; lib=$$(pwd)/tests/libobm_test.so; \
 	shipped=$$(pwd)/libobsdmalloc.so; \
-	LD_PRELOAD=$$lib ./tests/obmtest || rc=1; \
+	run() { \
+	    n=$$1; shift; \
+	    if "$$@" > tests/log-$$n.txt 2>&1; then r=0; else r=$$?; fi; \
+	    if [ "$$n" = preload ]; then cat tests/log-$$n.txt; else \
+	    grep -v ' ok$$' tests/log-$$n.txt | \
+	        grep -v 'skipped (assumes' || true; fi; \
+	    [ $$r = 0 ] || { rc=1; echo "*** $$n: exit status $$r;" \
+	        "full output in tests/log-$$n.txt"; }; \
+	}; \
+	run preload env LD_PRELOAD=$$lib ./tests/obmtest; \
 	echo "--- the functions only the library has, in a non-PIE program"; \
-	LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal freezero \
-	    free_sized recallocarray legacy_aligned aligned_canary_sizes \
-	    | grep -v ' ok$$' || true; \
-	LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal freezero \
-	    free_sized recallocarray legacy_aligned aligned_canary_sizes \
-	    >/dev/null || rc=1; \
+	run nopie env LD_PRELOAD=$$lib ./tests/obmtest_nopie -t conceal \
+	    freezero free_sized recallocarray legacy_aligned \
+	    aligned_canary_sizes; \
 	echo "--- linked in (static replacement)"; \
-	OBM_TEST_STATIC=1 ./tests/obmtest_static | grep -v ' ok$$' || true; \
-	OBM_TEST_STATIC=1 ./tests/obmtest_static >/dev/null || rc=1; \
+	run static env OBM_TEST_STATIC=1 ./tests/obmtest_static; \
 	if $(MAKE) tests/obmtest_fullstatic >/dev/null 2>&1; then \
 	    echo "--- fully static program (-static)"; \
-	    OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic | \
-	        grep -v ' ok$$' || true; \
-	    OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic >/dev/null || rc=1; \
+	    run fullstatic env OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic; \
 	else \
 	    echo "--- no static C library: fully static run skipped"; \
 	fi; \
 	if $(MAKE) tests/libobm_pattern.so >/dev/null 2>&1; then \
 	    echo "--- again, uninitialised locals filled with a pattern"; \
-	    LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest | \
-	        grep -v ' ok$$' || true; \
-	    LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so ./tests/obmtest \
-	        >/dev/null || rc=1; \
+	    run pattern env LD_PRELOAD=$$(pwd)/tests/libobm_pattern.so \
+	        ./tests/obmtest; \
 	else \
 	    echo "--- no -ftrivial-auto-var-init in $(CC): pattern run skipped"; \
 	fi; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
-	OBM_TEST_HINT_ONLY=1 LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so \
-	    ./tests/obmtest | grep -v ' ok$$' || true; \
-	OBM_TEST_HINT_ONLY=1 LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so \
-	    ./tests/obmtest >/dev/null || rc=1; \
+	run hintonly env OBM_TEST_HINT_ONLY=1 \
+	    LD_PRELOAD=$$(pwd)/tests/libobm_hintonly.so ./tests/obmtest; \
 	echo "--- again, built as for an unknown POSIX system"; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_unknownos.so ./tests/obmtest | \
-	    grep -v ' ok$$' || true; \
-	LD_PRELOAD=$$(pwd)/tests/libobm_unknownos.so ./tests/obmtest \
-	    >/dev/null || rc=1; \
+	run unknownos env LD_PRELOAD=$$(pwd)/tests/libobm_unknownos.so \
+	    ./tests/obmtest; \
 	if $(MAKE) tests/libobm_sysrandom.so tests/random_test_sys \
 	    >/dev/null 2>&1; then \
 	    sys=$$(pwd)/tests/libobm_sysrandom.so; \
 	    echo "--- again, with the C library's arc4random"; \
-	    LD_PRELOAD=$$sys ./tests/obmtest | grep -v ' ok$$' || true; \
-	    LD_PRELOAD=$$sys ./tests/obmtest >/dev/null || rc=1; \
+	    run sysrandom env LD_PRELOAD=$$sys ./tests/obmtest; \
 	    NM="$(NM)" sh tests/check_random_source.sh $$sys system \
 	        check_random_system || rc=1; \
 	    OBM_TEST_LABEL="libc: " ./tests/random_test_sys || rc=1; \
@@ -451,10 +460,8 @@ test: all $(TESTS) $(TEST_SOS)
 	    echo "--- no arc4random in the C library: libc variant skipped"; \
 	fi; \
 	echo "--- again, with every security option on ($(TEST_OPTS_ALL))"; \
-	OBM_TEST_OPTIONS=$(TEST_OPTS_ALL) LD_PRELOAD=$$lib ./tests/obmtest | \
-	    grep -v ' ok$$' | grep -v 'skipped (assumes' || true; \
-	OBM_TEST_OPTIONS=$(TEST_OPTS_ALL) LD_PRELOAD=$$lib ./tests/obmtest \
-	    >/dev/null || rc=1; \
+	run options env OBM_TEST_OPTIONS=$(TEST_OPTS_ALL) LD_PRELOAD=$$lib \
+	    ./tests/obmtest; \
 	echo "---"; \
 	NM="$(NM)" sh tests/check_random_source.sh libobsdmalloc.so \
 	    $$(./tests/random_mode) || rc=1; \
@@ -573,13 +580,13 @@ install: all
 
 clean:
 	rm -f obm_config.h obm_config.h.tmp obm_probe.out obm_ldprobe.out \
-	    obm_ldprobe.o
+	    obm_ldprobe.o obm_probe_static.out
 	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
-	    tests/libobm_hooks.a
+	    tests/libobm_hooks.a tests/log-*.txt
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi

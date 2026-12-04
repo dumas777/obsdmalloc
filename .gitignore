@@ -27,6 +27,7 @@ core
 /tests/corpus/
 /tests/fuzz-crash-*.bin
 /tests/last-*.log
+/tests/log-*.txt
 crash-*
 fuzz-*.log
 /tests/random_test_sys
@@ -41,3 +42,4 @@ __pycache__/
 /obm_probe.out
 /obm_ldprobe.out
 /obm_ldprobe.o
+/obm_probe_static.out

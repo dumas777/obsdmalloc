@@ -830,6 +830,20 @@ obm_randmap_setup(void)
 	}
 }
 
+/*
+ * OBM FIX (#17): with only a hint (no never-replace flag: NetBSD,
+ * DragonFly), only the exact address counts; anything else is unmapped
+ * and the next spot tried.  DragonFly ignores a plain hint below where it
+ * puts its own mappings and packs the mapping after the last one, so
+ * option M silently did nothing there; MAP_TRYFIXED (DragonFly, NetBSD)
+ * asks it to follow the hint wherever it is free.
+ */
+#if defined(MAP_TRYFIXED)
+#define OBM_MAP_TRYFIXED	MAP_TRYFIXED
+#else
+#define OBM_MAP_TRYFIXED	0
+#endif
+
 static void *
 obm_randmap(size_t len, int prot, int flags, int fd, off_t off)
 {
@@ -869,10 +883,13 @@ obm_randmap(size_t len, int prot, int flags, int fd, off_t off)
 			a = obm_random_page(win, (wsz - len) /
 			    MALLOC_PAGESIZE + 1);
 		}
-		p = mmap((void *)a, len, prot, flags | mopts.map_noreplace,
-		    fd, off);
-		if (p != MAP_FAILED)
+		p = mmap((void *)a, len, prot, flags | mopts.map_noreplace |
+		    OBM_MAP_TRYFIXED, fd, off);
+		if (p == (void *)a)
 			return p;
+		/* a hint the kernel did not follow: not random (OBM FIX #17) */
+		if (p != MAP_FAILED)
+			munmap(p, len);
 	}
 	return MAP_FAILED;
 }
@@ -3574,11 +3591,18 @@ obm_register_atfork_late(void)
 		wrterror(NULL, "pthread_atfork failed: fork() would be unsafe");
 }
 
+/*
+ * Before the threads library is ready (obm_threads_ready()), leave the
+ * setup to the first allocation.  OBM FIX (#18): in a static program on
+ * DragonFly 6.4 a constructor that calls open() -- here, for the options
+ * file -- crashes until libthread_xu has set itself up, whatever the
+ * malloc.
+ */
 __attribute__((__constructor__))
 static void
 obm_constructor(void)
 {
-	if (!obm_is_ready())
+	if (!obm_is_ready() && obm_threads_ready())
 		obm_init();
 }
 
