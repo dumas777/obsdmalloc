@@ -1346,6 +1346,9 @@ spinner(void *arg)
 	return NULL;
 }
 
+/* progress of fork_threads' child, for its alarm's report */
+static int child_created, child_done;
+
 static void *
 child_worker(void *arg)
 {
@@ -1354,7 +1357,47 @@ child_worker(void *arg)
 	(void)arg;
 	for (j = 0; j < 1000; j++)
 		free(malloc((size_t)j * 13));
+	__atomic_fetch_add(&child_done, 1, __ATOMIC_RELAXED);
 	return NULL;
+}
+
+static char *
+fmt_int(char *p, int v)
+{
+	char d[12];
+	int n = 0;
+
+	do
+		d[n++] = (char)('0' + v % 10);
+	while ((v /= 10) > 0 && n < 11);
+	while (n > 0)
+		*p++ = d[--n];
+	return p;
+}
+
+/*
+ * The child's work takes milliseconds: at 10 s it is stuck.  Say how far
+ * it got, then abort, so that a core (where enabled) shows every thread.
+ */
+static void
+child_alarm(int sig)
+{
+	char buf[128], *p = buf;
+	static const char a[] = "fork_threads child stuck: ",
+	    b[] = " threads created, ", c[] = " finished\n";
+
+	(void)sig;
+	memcpy(p, a, sizeof(a) - 1);
+	p = fmt_int(p + sizeof(a) - 1,
+	    __atomic_load_n(&child_created, __ATOMIC_RELAXED));
+	memcpy(p, b, sizeof(b) - 1);
+	p = fmt_int(p + sizeof(b) - 1,
+	    __atomic_load_n(&child_done, __ATOMIC_RELAXED));
+	memcpy(p, c, sizeof(c) - 1);
+	p += sizeof(c) - 1;
+	(void)write(STDERR_FILENO, buf, (size_t)(p - buf));
+	signal(SIGABRT, SIG_DFL);
+	abort();
 }
 
 /*
@@ -1387,22 +1430,27 @@ t_fork_threads(void)
 			pthread_t c[CHILD];
 			int j;
 
+			signal(SIGALRM, child_alarm);
 			alarm(10);
-			for (j = 0; j < CHILD; j++)
+			for (j = 0; j < CHILD; j++) {
 				if (pthread_create(&c[j], NULL, child_worker,
 				    NULL) != 0)
 					_exit(3);
+				__atomic_fetch_add(&child_created, 1,
+				    __ATOMIC_RELAXED);
+			}
 			for (j = 0; j < CHILD; j++)
 				pthread_join(c[j], NULL);
 			_exit(0);
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-			fprintf(stderr, "fork %d: child %s %d (SIGALRM %d: "
-			    "its 10 s alarm; exit 3: pthread_create)\n", i,
+			fprintf(stderr, "fork %d: child %s %d (SIGABRT %d: "
+			    "stuck at its 10 s alarm; exit 3: "
+			    "pthread_create)\n", i,
 			    WIFSIGNALED(status) ? "killed by signal" :
 			    "exited with", WIFSIGNALED(status) ?
-			    WTERMSIG(status) : WEXITSTATUS(status), SIGALRM);
+			    WTERMSIG(status) : WEXITSTATUS(status), SIGABRT);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
 	stop_spinning = 1;
