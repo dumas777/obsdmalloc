@@ -7,7 +7,7 @@
   - `obm_random.c` is arc4random.c rev 1.58, arc4random_uniform.c rev 1.3 and chacha_private.h rev 1.3, merged. It is hidden: `obm_arc4random*`.
   - Git history: the first commit has the unmodified OpenBSD files, and the second has ottomalloc's fixes applied. Diff against those to see every change made to OpenBSD's code.
 - Fix markers: `OTTO FIX (#n)` fixes came from ottomalloc (the owner's side-by-side port of the same malloc.c); `OBM FIX (#n)` fixes were made here. SECURITY.md lists them all. Every fix has a test.
-- Separate from ottomalloc (~/dev/Malloc-Implementations-OpenBSD-) and arc4random-musl (~/dev/arc4random-musl). The code was taken from them, but nothing is shared at build time.
+- Separate from ottomalloc (~/dev/Malloc-Implementations-Ottomalloc) and arc4random-musl (~/dev/obsdarc4random). The code was taken from them, but nothing is shared at build time.
 
 ## Requirements (from the owner)
 - Self-contained, a handful of C and H files; portable to modern C compilers and libcs; musl must work out of the box. Using mmap is fine. Windows only through Cygwin.
