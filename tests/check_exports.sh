@@ -9,6 +9,7 @@
 [ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
 p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=${1:-libobsdmalloc.so}
+name=${2:-check_exports}
 NM=${NM:-nm}
 
 expected="aligned_alloc calloc calloc_conceal free free_aligned_sized
@@ -34,10 +35,10 @@ actual=$($NM -P -g -D "$lib" 2>/dev/null |
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ')
 
 if [ "$actual" = "$want" ]; then
-	printf '%-24s ok\n' check_exports
+	printf '%-24s ok\n' "$name"
 	exit 0
 fi
-printf '%-24s FAIL\n' check_exports
+printf '%-24s FAIL\n' "$name"
 echo "    expected: $want"
 echo "    actual:   $actual"
 exit 1

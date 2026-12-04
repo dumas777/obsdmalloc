@@ -94,6 +94,16 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 		    echo 'int obm_x;' | $(CC) -shared -fPIC $$f -x c \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
 		done; rm -f obm_ldprobe.out
+# The shared library's version script (obm_exports.map, below): GNU ld
+# and lld take it as is, Solaris ld only with -z gnu-version-script-compat.
+# Where neither works, the exports rest on visibility alone.
+OBM_EXPORT_LDFLAGS != echo '{ global: obm_x; local: *; };' > obm_ldprobe.map; \
+		for f in '' -Wl,-z,gnu-version-script-compat; do \
+		    echo 'int obm_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f \
+		    -Wl,--version-script=obm_ldprobe.map -x c \
+		    -o obm_ldprobe.out - >/dev/null 2>&1 && \
+		    { echo "$$f -Wl,--version-script=obm_exports.map"; break; }; \
+		done; rm -f obm_ldprobe.map obm_ldprobe.out
 LIBS =		-lpthread $(HARDEN_LINK)
 # A library built for pages larger than 4K gets its segments aligned to
 # that size, where the linker takes -z max-page-size.  Otherwise a
@@ -154,12 +164,28 @@ libobsdmalloc.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS)
 
-libobsdmalloc.so.$(SOVERSION): $(OBJS)
+libobsdmalloc.so.$(SOVERSION): $(OBJS) obm_exports.map
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
-	    -shared -Wl,-h,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
+	    $(OBM_EXPORT_LDFLAGS) -shared \
+	    -Wl,-h,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
 
 libobsdmalloc.so: libobsdmalloc.so.$(SOVERSION)
 	ln -sf libobsdmalloc.so.$(SOVERSION) $@
+
+# The library's exports, enforced by the linker as well as by visibility
+# (OBM FIX #20):
+# a toolchain can link objects of its own into every shared library, and
+# their symbols are exported (clang on Solaris adds values-Xa.o and
+# values-xpg6.o: __xpg4, __xpg6, _lib_version, which pick libc's
+# standards mode).  tests/check_exports.sh holds the same list.
+OBM_API =	aligned_alloc calloc calloc_conceal free free_aligned_sized \
+		free_sized freezero malloc malloc_conceal malloc_options \
+		malloc_usable_size memalign posix_memalign pvalloc realloc \
+		reallocarray recallocarray valloc
+obm_exports.map: Makefile
+	{ echo '{'; echo '  global:'; \
+	  for s in $(OBM_API); do echo "    $$s;"; done; \
+	  echo '  local: *;'; echo '};'; } > $@
 
 # --- tests ---------------------------------------------------------------
 #
@@ -384,6 +410,16 @@ tests/libobm_sysrandom.so: $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ \
 	    tests/obsdmalloc_sysrandom.o tests/obm_random_sysrandom.o $(LIBS)
 
+# Linked as libobsdmalloc.so is, plus an object that exports a symbol of
+# its own, as a toolchain's start-up objects can: check_exports must not
+# see it.
+tests/libobm_leak.so: $(OBJS) obm_exports.map
+	echo 'int obm_export_leak = 1;' | $(CC) $(CFLAGS) -fPIC -x c -c - \
+	    -o tests/export_leak.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
+	    $(OBM_EXPORT_LDFLAGS) -shared -o $@ $(OBJS) tests/export_leak.o \
+	    $(LIBS)
+
 # manual (needs root): see tests/suid.c.  tests/suid_check is the same
 # program, which make test runs unprivileged (tests/check_suid.sh).
 tests/suid tests/suid_check: tests/suid.c libobsdmalloc.a
@@ -405,7 +441,7 @@ TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
 		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
 		tests/libobm_unknownos.so tests/libobm_nosetugid.so \
-		tests/spawnlib.so
+		tests/spawnlib.so tests/libobm_leak.so
 # built only where the compiler has -ftrivial-auto-var-init (gcc 12,
 # clang 8): see the test target
 TEST_SOS_OPT =	tests/libobm_pattern.so
@@ -472,6 +508,8 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
 	    ./tests/pagesize_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_exports.sh tests/libobm_leak.so \
+	    check_exports_leak || rc=1; \
 	NM="$(NM)" sh tests/check_ext_refs.sh tests/obmtest \
 	    tests/obmtest_nopie tests/fuzz_ops tests/cxx_test || rc=1; \
 	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
@@ -580,7 +618,7 @@ install: all
 
 clean:
 	rm -f obm_config.h obm_config.h.tmp obm_probe.out obm_ldprobe.out \
-	    obm_ldprobe.o obm_probe_static.out
+	    obm_ldprobe.o obm_probe_static.out obm_exports.map obm_ldprobe.map
 	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
