@@ -596,11 +596,15 @@ reenter(int sig)
 static void
 t_signal_reentry(void)
 {
-	struct itimerval it = { { 0, 50 }, { 0, 50 } };
+	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
 	int i;
 
 	/* CPU-time timer: the runner's alarm() stays as the hang watchdog,
-	 * and a thread blocked on a lock gets no further SIGPROFs */
+	 * and a thread blocked on a lock gets no further SIGPROFs.  10 ms,
+	 * one clock tick at hz=100: below that, FreeBSD 15.1 (VM, hz=100)
+	 * sometimes stopped the timer after one or two signals, and the loop
+	 * ran out with no re-entry (5 of 300 runs at 50 us, 0 of 300 here).
+	 * No kernel sends SIGPROF more often than its clock ticks anyway. */
 	signal(SIGPROF, reenter);
 	setitimer(ITIMER_PROF, &it, NULL);
 	for (i = 0; i < 100000000; i++)
