@@ -41,7 +41,7 @@ You need:
 - a 64-bit system: 32-bit architectures are not supported, and the build refuses them;
 - a C11 compiler with GNU attributes (GCC or Clang);
 - a `make` with POSIX.1-2024's `!=` (BSD make, or GNU make 4.0 or later; on Solaris, `gmake`);
-- POSIX threads, `mmap` with `MAP_ANON`, and `getentropy()` (all in POSIX.1-2024: glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Solaris 11.3+, Cygwin 3+).
+- POSIX threads, `mmap` with `MAP_ANON`, and `getentropy()` (all in POSIX.1-2024: glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Solaris 11.3+).
 
 **Portability.** Nothing depends on the system's name. What headers define (dump exclusion, wipe-on-fork, mmap's no-replace flag, PaX's `PROT_MPROTECT`) is tested with `#ifdef`. Functions no header reveals (`issetugid`, `getauxval`, the program's name, `arc4random`) are probed by the build, which prints what it found (`obm_config.h: ISSETUGID=1 GETAUXVAL=0 ...`). Whatever is missing has a portable fallback, unless the fallback would be less secure: on a system with neither `issetugid()` nor `getauxval(AT_SECURE)`, `OBSDMALLOC_OPTIONS` is ignored, with a note, because the library cannot tell a set-user-ID program apart. `make test` runs the suite against a build that has been told nothing about the system it runs on, to keep it so.
 
@@ -52,7 +52,7 @@ Where the C library has no stack-protector support of its own (Solaris: it is in
 **Random numbers.** By default the allocator uses the C library's `arc4random(3)` on FreeBSD, whose libc has OpenBSD's design, and the embedded copy (`obm_random.c`) everywhere else. To choose explicitly:
 
 ```sh
-make OBM_SYSTEM_ARC4RANDOM=1   # the C library's: FreeBSD, NetBSD, Cygwin, glibc 2.36+
+make OBM_SYSTEM_ARC4RANDOM=1   # the C library's: FreeBSD, NetBSD, glibc 2.36+
 make OBM_SYSTEM_ARC4RANDOM=0   # the embedded one (musl has no arc4random)
 ```
 
@@ -133,7 +133,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
   - linked in statically;
   - in a fully static program (`-static`), where the C library can be linked statically;
   - with every uninitialised local filled with a garbage pattern;
-  - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the Cygwin code paths);
+  - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the code paths for kernels without either);
   - built as for a system it has never heard of (every system name hidden from its code);
   - with the C library's arc4random, where it has one;
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
@@ -157,7 +157,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. Not yet run on Cygwin, aarch64 with glibc, or 16K/64K-page kernels.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. Not yet run on aarch64 with glibc, or 16K/64K-page kernels.
 
 ## Acknowledgements
 

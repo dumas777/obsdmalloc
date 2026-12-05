@@ -45,7 +45,7 @@
  * where it means nothing.
  */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE		/* glibc, musl, Cygwin */
+#define _GNU_SOURCE		/* glibc, musl */
 #endif
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE		/* glibc */
@@ -184,7 +184,6 @@ int main(void) { return 0; }
 #undef __NetBSD__
 #undef __OpenBSD__
 #undef __DragonFly__
-#undef __CYGWIN__
 #undef __APPLE__
 #undef __sun
 #undef sun
@@ -236,9 +235,7 @@ int main(void) { return 0; }
  * refuses to run on a mismatch (see obm_init()).
  */
 #ifndef OBM_PAGE_SHIFT
-#if defined(__CYGWIN__)
-#define OBM_PAGE_SHIFT		16	/* Windows allocation granularity */
-#elif defined(__sparc64__) || defined(__sparc__) || defined(__alpha__)
+#if defined(__sparc64__) || defined(__sparc__) || defined(__alpha__)
 #define OBM_PAGE_SHIFT		13
 #elif defined(__powerpc64__) && defined(__linux__)
 #define OBM_PAGE_SHIFT		16

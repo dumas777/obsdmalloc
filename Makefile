@@ -232,7 +232,7 @@ tests/libobm_wrongpage.so: $(SRCS) obm_random.o
 	    tests/obsdmalloc_wrongpage.o obm_random.o $(LIBS)
 
 # As on a kernel that can neither refuse to replace a mapping nor wipe
-# memory in fork children (Cygwin, older kernels): the fallback paths.
+# memory in fork children (older kernels): the fallback paths.
 HINTONLY =	-DOBM_NO_NOREPLACE -DOBM_RANDOM_FALLBACK
 tests/libobm_hintonly.so: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(HINTONLY) $(TEST_NOCONF) \
