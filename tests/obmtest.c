@@ -2394,6 +2394,33 @@ t_static_fork_chain(void)
 }
 
 /*
+ * An options file that is there but cannot be read warns (conf_test),
+ * but a missing one is the normal case and says nothing, also when a
+ * directory on its path is a file (ENOTDIR): every program would print
+ * the warning.  The test builds read /dev/null/obsdmalloc.conf, which is
+ * just that, so this program, started again, must write nothing on
+ * stderr while the library sets itself up.
+ */
+static void
+t_conf_notdir_silent(void)
+{
+	char cmd[512], out[512];
+	FILE *f;
+	size_t n;
+
+	snprintf(cmd, sizeof(cmd), "'%s' --options 2>&1 >/dev/null",
+	    progpath);
+	f = popen(cmd, "r");
+	CHECK(f != NULL);
+	n = fread(out, 1, sizeof(out) - 1, f);
+	out[n] = '\0';
+	(void)pclose(f);	/* 2 when preloaded: no options hook */
+	if (n != 0)
+		fprintf(stderr, "unexpected output at startup: %s", out);
+	CHECK(n == 0);
+}
+
+/*
  * Sealing refused by a sandbox: container runtimes and systemd filter
  * system calls with seccomp, and one missing from an older filter list
  * fails with EPERM (or EACCES), not ENOSYS.  The library must then run
@@ -3321,6 +3348,7 @@ static const struct test tests[] = {
 	{ "raw_clone_first_choices", t_raw_clone_first_choices, NULL, E_OK, NULL },
 #endif
 	{ "fork_stdio",		t_fork_stdio,		NULL,	E_OK, NULL },
+	{ "conf_notdir_silent",	t_conf_notdir_silent,	NULL,	E_OK, NULL },
 	{ "fork_nss",		t_fork_nss,		NULL,	E_OK, NULL },
 	{ "static_fork_busy_pool_free", t_static_fork_busy_pool_free, NULL,
 	    E_OK, NULL },

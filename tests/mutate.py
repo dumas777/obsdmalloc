@@ -188,6 +188,10 @@ MUTANTS = [
     ('conf_unreadable_silent', 'obsdmalloc.c',
      [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
        '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+    # ... but a missing one, also behind a file on its path, says nothing
+    ('conf_notdir_warns', 'obsdmalloc.c',
+     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n',
+       '\t\tif (errno != ENOENT)\n')], 'runner:conf_notdir_silent', []),
     ('randmap_off', 'obsdmalloc.c',
      [('\tif (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)\n\t\treturn MAP_FAILED;',
        '\treturn MAP_FAILED;')],
