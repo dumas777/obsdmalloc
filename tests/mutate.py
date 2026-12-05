@@ -149,6 +149,20 @@ MUTANTS = [
        '\tobm_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
        '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
      'runner:fork_stdio', []),
+    # OBM FIX (#21): libthr allocating inside pthread_self() (MidnightBSD)
+    ('self_allocs_recurse', 'obm_port.h',
+     [('\tif (obm_in_self)\n\t\treturn 0;\n', '')],
+     'static:static_self_allocs', []),
+    # OBM FIX (#21): the generator's lock, too, waits for the threads library
+    ('random_lock_unguarded', 'obm_random.c',
+     [('\tif (obm_threads_ready())\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);',
+       '\tif (1)\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);')],
+     'static:static_self_allocs', []),
+    # found by review: once ready, the threads library is not asked again
+    ('threads_up_not_kept', 'obm_port.h',
+     [('\tatomic_store_explicit(&obm_threads_up, 1, memory_order_relaxed);\n',
+       '')],
+     'static:static_threads_ready_once', []),
     ('freeunmap_small', 'obsdmalloc.c',
      [('\tif (mopts.malloc_freeunmap)\n\t\tmprotect(p, sz, PROT_NONE);',
        '\tif (0)\n\t\tmprotect(p, sz, PROT_NONE);')],
@@ -170,6 +184,10 @@ MUTANTS = [
        '\t\tcase 1:\n\t\t\t/* OpenBSD: the vm.malloc_conf sysctl */'),
       ('\t\tcase 1:\n\t\t\tj = obm_issetugid();',
        '\t\tcase 0:\n\t\t\tj = obm_issetugid();')], 'conf', []),
+    # an options file that is there but unreadable must not go unnoticed
+    ('conf_unreadable_silent', 'obsdmalloc.c',
+     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
+       '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
     ('randmap_off', 'obsdmalloc.c',
      [('\tif (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)\n\t\treturn MAP_FAILED;',
        '\treturn MAP_FAILED;')],
@@ -368,11 +386,15 @@ def build(name, path, edits, extra, defs=()):
     s = mutated(name, path, edits)
     mut = os.path.join(OUT, '%s-%s' % (name, path))
     open(mut, 'w').write(s)
+    # a mutated obm_port.h is read first (-include); its include guard
+    # then makes the sources' own #include "obm_port.h" a no-op
+    pre = ['-include', mut] if path == 'obm_port.h' else []
     objs = []
     for f in ('obsdmalloc.c', 'obm_random.c'):
         src = mut if f == path else os.path.join(REPO, f)
         o = os.path.join(OUT, '%s-%s.o' % (name, f[:-2]))
-        sh(CC + LIB_FLAGS + list(extra) + list(defs) + ['-c', src, '-o', o])
+        sh(CC + LIB_FLAGS + pre + list(extra) + list(defs) +
+           ['-c', src, '-o', o])
         objs.append(o)
     return objs
 

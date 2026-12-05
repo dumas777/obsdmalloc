@@ -123,6 +123,64 @@ obm_issetugid(void)
 }
 
 /*
+ * open(2), read(2), write(2) and close(2) for the allocator.  OBM FIX
+ * (#21): before the threads library is ready (obm_threads_ready()), as
+ * system calls: these are cancellation points, and the threads library's
+ * wrappers for them need the current thread.  MidnightBSD 4.0's libthr
+ * calls calloc() while it sets itself up, and the setup that follows
+ * crashed in open() of the options file.  Leaving the options out there
+ * instead would weaken every program without a word.
+ */
+#if OBM_THREADS_LATE && defined(SYS_openat) && defined(SYS_read) && \
+    defined(SYS_write) && defined(SYS_close)
+#define OBM_RAW_IO	(!obm_threads_ready())
+#else
+#define OBM_RAW_IO	0
+#endif
+
+static int
+obm_open(const char *path, int flags)
+{
+#if OBM_THREADS_LATE && defined(SYS_openat)
+	if (OBM_RAW_IO)
+		return (int)syscall(SYS_openat, AT_FDCWD, path, flags, 0);
+#endif
+	return open(path, flags);
+}
+
+static ssize_t
+obm_read(int fd, void *buf, size_t len)
+{
+#if OBM_THREADS_LATE && defined(SYS_read)
+	if (OBM_RAW_IO)
+		return (ssize_t)syscall(SYS_read, fd, buf, len);
+#endif
+	return read(fd, buf, len);
+}
+
+static ssize_t
+obm_write(int fd, const void *buf, size_t len)
+{
+#if OBM_THREADS_LATE && defined(SYS_write)
+	if (OBM_RAW_IO)
+		return (ssize_t)syscall(SYS_write, fd, buf, len);
+#endif
+	return write(fd, buf, len);
+}
+
+static void
+obm_close(int fd)
+{
+#if OBM_THREADS_LATE && defined(SYS_close)
+	if (OBM_RAW_IO) {
+		(void)syscall(SYS_close, fd);
+		return;
+	}
+#endif
+	(void)close(fd);
+}
+
+/*
  * Diagnostics.  printf-style formatting into a stack buffer, then
  * write(2): no stdio and no allocation, because errors are reported with
  * a pool lock held (and stdio might call malloc).  Supports what the
@@ -235,7 +293,7 @@ obm_verrf(const char *fmt, va_list ap)
 		}
 	}
 	for (off = 0; off < len; ) {
-		ssize_t n = write(STDERR_FILENO, buf + off, len - off);
+		ssize_t n = obm_write(STDERR_FILENO, buf + off, len - off);
 
 		if (n < 0 && errno == EINTR)
 			continue;
@@ -263,10 +321,23 @@ obm_errf(const char *fmt, ...)
  * no such file.  Every program reads this at startup, so a FIFO or device
  * here must not hang them all (OTTO FIX #4): it is opened without blocking
  * and read only if it is a regular file.
+ *
+ * A file that is there but cannot be opened or read (a confined SELinux
+ * domain without read access to it, a mode that leaves the user out) is
+ * left out with a warning on stderr: its options, often security options,
+ * must not vanish without a word.  A missing file (ENOENT, or ENOTDIR from
+ * a path component) is the normal case and says nothing.
  */
 #ifndef OBM_MALLOC_CONF
 #define OBM_MALLOC_CONF		"/etc/obsdmalloc.conf"
 #endif
+
+static void
+obm_conf_unreadable(int err)
+{
+	obm_errf("%s: cannot read %s (error %d); its options are not in "
+	    "effect\n", obm_progname(), OBM_MALLOC_CONF, err);
+}
 
 static int
 obm_read_conf(char *buf, size_t *lenp)
@@ -277,10 +348,13 @@ obm_read_conf(char *buf, size_t *lenp)
 
 	if (*lenp == 0)
 		return -1;
-	fd = open(OBM_MALLOC_CONF, O_RDONLY | O_CLOEXEC | O_NONBLOCK |
+	fd = obm_open(OBM_MALLOC_CONF, O_RDONLY | O_CLOEXEC | O_NONBLOCK |
 	    O_NOCTTY);
-	if (fd < 0)
+	if (fd < 0) {
+		if (errno != ENOENT && errno != ENOTDIR)
+			obm_conf_unreadable(errno);
 		return -1;
+	}
 	/*
 	 * Only a regular file (OTTO FIX #4), owned by root or by this
 	 * program's effective user, and not writable by group or others:
@@ -290,13 +364,15 @@ obm_read_conf(char *buf, size_t *lenp)
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
 	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-		close(fd);
+		obm_close(fd);
 		return -1;
 	}
 	do
-		n = read(fd, buf, *lenp - 1);
+		n = obm_read(fd, buf, *lenp - 1);
 	while (n < 0 && errno == EINTR);
-	close(fd);
+	if (n < 0)
+		obm_conf_unreadable(errno);
+	obm_close(fd);
 	if (n < 0)
 		return -1;
 	buf[n] = '\0';
@@ -1254,6 +1330,71 @@ obm_test_mark_busy(int on)
 		d->active--;
 	atomic_store_explicit(&obm_mutexes[d->mutex].s.busy, on,
 	    memory_order_release);
+}
+
+/*
+ * Test hooks (hidden): the allocator's pthread_self() (obm_port.h).  With
+ * OBM_TEST_SELF_ALLOCS set, its first call allocates before it returns, as
+ * MidnightBSD's libthr does while it sets itself up (and, as there, it
+ * counts as set up only once that allocation has returned).
+ * obm_test_self_allocs() says how many times it allocated, and
+ * obm_test_self_calls() how many times it was called.  While it is
+ * setting up, any pthread call the library makes aborts
+ * (obm_test_pthread_call(), from the macros in obm_port.h): libthr would
+ * start its setup again.
+ */
+OBM_HIDDEN int	obm_test_self_allocs(void);
+
+static _Atomic int obm_self_allocs = -1;	/* -1: not read yet */
+static void *obm_self_kept;
+static volatile int obm_self_setting_up;
+static _Atomic long obm_self_calls;
+
+void
+obm_test_pthread_call(const char *fn)
+{
+	if (obm_self_setting_up) {
+		obm_errf("%s: %s called while the threads library was being "
+		    "set up\n", obm_progname(), fn);
+		abort();
+	}
+}
+
+pthread_t
+obm_test_pthread_self(void)
+{
+	int s = atomic_load_explicit(&obm_self_allocs, memory_order_relaxed);
+
+	atomic_fetch_add_explicit(&obm_self_calls, 1, memory_order_relaxed);
+	if (s < 0) {
+		s = getenv("OBM_TEST_SELF_ALLOCS") != NULL ? 0 : 2;
+		atomic_store_explicit(&obm_self_allocs, s,
+		    memory_order_relaxed);
+	}
+	if (s == 0) {
+		obm_self_setting_up = 1;
+		obm_self_kept = calloc(1, 64);	/* kept, as libthr does */
+		obm_self_setting_up = 0;
+		atomic_store_explicit(&obm_self_allocs, 1,
+		    memory_order_relaxed);
+	}
+	return pthread_self();
+}
+
+OBM_HIDDEN long	obm_test_self_calls(void);
+
+long
+obm_test_self_calls(void)
+{
+	return atomic_load_explicit(&obm_self_calls, memory_order_relaxed);
+}
+
+int
+obm_test_self_allocs(void)
+{
+	int s = atomic_load_explicit(&obm_self_allocs, memory_order_relaxed);
+
+	return s == 1 ? 1 : 0;
 }
 
 /*

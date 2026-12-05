@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,7 +29,13 @@ static const char *self;
  * by address: a compiler may give an identical string literal the same
  * address, as clang did.)
  */
-enum kind { NO_FILE, REGULAR, FIFO, WRITABLE };
+enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP };
+
+/*
+ * What the library says when the file is there but cannot be read: only
+ * then (a missing file is the normal case, and says nothing).
+ */
+#define WARNING	"its options are not in effect"
 
 /* Make the file (with contents conf), then see whether 'X' took effect. */
 /* OBSDMALLOC_OPTIONS for the next case's child (NULL: unset) */
@@ -38,11 +45,24 @@ static void
 check_kind(const char *name, enum kind kind, const char *conf,
     int expect_abort)
 {
-	int status, aborted;
+	int status, aborted, warned, fds[2];
+	char err[4096];
+	size_t len = 0;
+	ssize_t n;
 	pid_t pid;
 
 	unlink(OBM_MALLOC_CONF);
-	if (kind == FIFO) {
+	if (kind == LOOP) {
+		/* a link to itself: open() fails with ELOOP, even for root */
+		const char *base = strrchr(OBM_MALLOC_CONF, '/');
+
+		base = base != NULL ? base + 1 : OBM_MALLOC_CONF;
+		if (symlink(base, OBM_MALLOC_CONF) != 0) {
+			perror("symlink");
+			failures++;
+			return;
+		}
+	} else if (kind == FIFO) {
 		if (mkfifo(OBM_MALLOC_CONF, 0600) != 0) {
 			perror("mkfifo");
 			failures++;
@@ -59,20 +79,46 @@ check_kind(const char *name, enum kind kind, const char *conf,
 		fputs(conf, f);
 		fclose(f);
 		/* as an administrator's file would be, whatever the umask */
-		chmod(OBM_MALLOC_CONF, kind == WRITABLE ? 0666 : 0644);
+		chmod(OBM_MALLOC_CONF, kind == WRITABLE ? 0666 :
+		    kind == UNREADABLE ? 0 : 0644);
+		if (kind == UNREADABLE && access(OBM_MALLOC_CONF, R_OK) == 0) {
+			/* root (or a user namespace's) reads it all the same */
+			printf("%-24s skipped (file readable at mode 0)\n", name);
+			return;
+		}
+	}
+	if (pipe(fds) != 0) {
+		perror("pipe");
+		failures++;
+		return;
 	}
 	pid = fork();
 	if (pid == 0) {
 		alarm(5);		/* a hang at startup fails the test */
+		close(fds[0]);
+		dup2(fds[1], STDERR_FILENO);
 		if (child_env != NULL)
 			setenv("OBSDMALLOC_OPTIONS", child_env, 1);
 		execl(self, self, "child", (char *)NULL);
 		_exit(127);
 	}
+	close(fds[1]);
+	while ((n = read(fds[0], err + len, sizeof(err) - 1 - len)) > 0 ||
+	    (n < 0 && errno == EINTR))
+		if (n > 0)
+			len += (size_t)n;
+	close(fds[0]);
+	err[len] = '\0';
 	waitpid(pid, &status, 0);
 	aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-	if (aborted == expect_abort && (aborted || (WIFEXITED(status) &&
-	    WEXITSTATUS(status) == 0)))
+	/* warned exactly when the file is there but cannot be read */
+	warned = strstr(err, WARNING) != NULL;
+	if (warned != (kind == UNREADABLE || kind == LOOP)) {
+		printf("%-24s FAIL\n    %s warning; stderr: %s\n", name,
+		    warned ? "unexpected" : "no", err);
+		failures++;
+	} else if (aborted == expect_abort && (aborted ||
+	    (WIFEXITED(status) && WEXITSTATUS(status) == 0)))
 		printf("%-24s ok\n", name);
 	else {
 		printf("%-24s FAIL\n", name);
@@ -116,6 +162,13 @@ main(int argc, char *argv[])
 	 * Found by review.
 	 */
 	check_kind("conf_writable_ignored", WRITABLE, "X\n", 0);
+	/*
+	 * A file that is there but cannot be read (a confined SELinux domain,
+	 * a mode that leaves the user out) is left out with a warning: never
+	 * silently, as if there were no file.  The owner's choice, 2026-12-05.
+	 */
+	check_kind("conf_unreadable_warns", UNREADABLE, "X\n", 0);
+	check_kind("conf_loop_warns", LOOP, NULL, 0);
 	/*
 	 * The sources apply in order (file, then OBSDMALLOC_OPTIONS, then
 	 * malloc_options), each letter overriding the earlier ones: a user

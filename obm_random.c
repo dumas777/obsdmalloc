@@ -43,6 +43,16 @@
 
 #include "obm_port.h"	/* every system header, <signal.h> too */
 
+#if OBM_THREADS_LATE
+/*
+ * See obm_threads_ready() (obm_port.h).  Defined here, not in
+ * obsdmalloc.c: programs that link only this file (tests/random_test) use
+ * it too, through _ARC4_LOCK.
+ */
+OBM_TLS int obm_in_self;
+_Atomic int obm_threads_up;
+#endif
+
 /* ---- ChaCha20, keystream only (chacha_private.h) ---- */
 
 typedef unsigned char u8;
@@ -362,14 +372,23 @@ static struct _rsx {
  * state is zeroed by _rs_forkdetect() when getpid() changes or the
  * allocator's fork handler has run (obm_random_forked()).
  *
- * Locking.  One mutex, OpenBSD's _ARC4_LOCK.  The allocator only calls in
- * here with one of its own locks held, and its fork handler holds all of
- * those across fork(), so no other thread can hold this one then; the
- * child reinitialises it anyway.
+ * Locking.  One mutex, OpenBSD's _ARC4_LOCK.  The fork child
+ * reinitialises it (obm_random_forked()): another thread may have held it
+ * at fork().  Like the allocator's own locks, it is taken only once the
+ * threads library can be used (obm_threads_ready(), obm_port.h).  OBM FIX
+ * (#21): on MidnightBSD a lock taken while libthr was still setting
+ * itself up started that setup again, and its calloc() aborted ("malloc
+ * called while it was being set up"), with this generator chosen.
  */
 static pthread_mutex_t arc4random_mtx = PTHREAD_MUTEX_INITIALIZER;
-#define _ARC4_LOCK()		pthread_mutex_lock(&arc4random_mtx)
-#define _ARC4_UNLOCK()		pthread_mutex_unlock(&arc4random_mtx)
+#define _ARC4_LOCK()	do {						\
+	if (obm_threads_ready())					\
+		pthread_mutex_lock(&arc4random_mtx);			\
+} while (0)
+#define _ARC4_UNLOCK()	do {						\
+	if (obm_threads_ready())					\
+		pthread_mutex_unlock(&arc4random_mtx);			\
+} while (0)
 
 static int	rs_wipeonfork;		/* the kernel zeroes state in children */
 static pid_t	rs_pid;			/* fallback: owner of the state */

@@ -169,6 +169,23 @@ int main(void) { return 0; }
 #endif /* OBM_PROBE */
 
 /*
+ * Does the threads library set itself up late, so that the allocator must
+ * ask whether it is ready (obm_threads_ready() below)?  A quirk of the
+ * system's threads library, not a feature, and decided before the system
+ * is forgotten (OBM_TEST_UNKNOWN_OS): no build of the library, that one
+ * included, can run in a program on these systems without it (MidnightBSD
+ * 4.0: every program crashed, OBM FIX #21).
+ */
+#ifndef OBM_THREADS_LATE
+#if defined(__FreeBSD__) || defined(__DragonFly__) || \
+    defined(OBM_TEST_HOOKS)
+#define OBM_THREADS_LATE	1
+#else
+#define OBM_THREADS_LATE	0
+#endif
+#endif
+
+/*
  * Test builds only (make test: "as an unknown POSIX system"): forget which
  * system this is, after every system header has been read, so that only
  * the feature tests in this file and the build's probes decide.  Every
@@ -181,6 +198,7 @@ int main(void) { return 0; }
 #undef __gnu_linux__
 #undef __GLIBC__
 #undef __FreeBSD__
+#undef __MidnightBSD__
 #undef __NetBSD__
 #undef __OpenBSD__
 #undef __DragonFly__
@@ -408,12 +426,73 @@ obm_wipe_on_fork(void *p, size_t len)
  * likewise (OBM FIX #18, found on DragonFly 6.4: every fully static
  * program crashed in obm_init()'s pthread_setcancelstate()).  Always
  * ready elsewhere; a check on every system would cost a call per lock.
+ * Test-hook builds check everywhere, through a stand-in for pthread_self()
+ * (obm_test_pthread_self(), static_self_allocs).
+ *
+ * OBM FIX (#21): pthread_self() itself may allocate.  MidnightBSD 4.0's
+ * libthr sets itself up on its first call, with calloc(), and counts as
+ * set up only once that returns: calloc() called obm_init(), which called
+ * pthread_self() again, until the stack ran out (SIGBUS in every program).
+ * While this thread is inside pthread_self(), the threads library is not
+ * ready yet: what it allocates there is served without locks, and the
+ * allocator's open/read/write/close are made as system calls (obm_open()
+ * and the others in obsdmalloc.c): libthr's wrappers for these
+ * cancellation points need the current thread, and crashed there.
  */
+
+#if defined(OBM_TEST_HOOKS)
+OBM_HIDDEN pthread_t	obm_test_pthread_self(void);
+#define OBM_PTHREAD_SELF()	obm_test_pthread_self()
+/*
+ * And every pthread call the library makes is checked: none may come
+ * while the stand-in is still setting the threads library up (aborts).
+ * MidnightBSD's libthr starts its setup again on any such call.
+ */
+OBM_HIDDEN void		obm_test_pthread_call(const char *);
+#define pthread_mutex_lock(m)	\
+	(obm_test_pthread_call("pthread_mutex_lock"), pthread_mutex_lock(m))
+#define pthread_mutex_unlock(m)	\
+	(obm_test_pthread_call("pthread_mutex_unlock"), \
+	    pthread_mutex_unlock(m))
+#define pthread_setcancelstate(s, o)	\
+	(obm_test_pthread_call("pthread_setcancelstate"), \
+	    pthread_setcancelstate(s, o))
+#define pthread_atfork(p, a, c)	\
+	(obm_test_pthread_call("pthread_atfork"), pthread_atfork(p, a, c))
+#else
+#define OBM_PTHREAD_SELF()	pthread_self()
+#endif
+
+#if OBM_THREADS_LATE
+/*
+ * Both defined in obm_random.c, one of each for every file.  Once the
+ * threads library has been seen ready (obm_threads_up), it is never asked
+ * again: the "not ready" answer is kept to its one-time setup, before a
+ * second thread can exist.  Asking on every lock set obm_in_self around
+ * each call, and a signal handler that allocated in that moment took no
+ * lock while other threads ran (found by review).
+ */
+extern OBM_TLS int	obm_in_self OBM_HIDDEN;	/* in pthread_self() */
+extern _Atomic int	obm_threads_up OBM_HIDDEN;
+#endif
+
 static inline int
 obm_threads_ready(void)
 {
-#if defined(__FreeBSD__) || defined(__DragonFly__)
-	return pthread_self() != NULL;
+#if OBM_THREADS_LATE
+	pthread_t self;
+
+	if (atomic_load_explicit(&obm_threads_up, memory_order_relaxed))
+		return 1;
+	if (obm_in_self)
+		return 0;
+	obm_in_self = 1;
+	self = OBM_PTHREAD_SELF();
+	obm_in_self = 0;
+	if (self == (pthread_t)0)
+		return 0;
+	atomic_store_explicit(&obm_threads_up, 1, memory_order_relaxed);
+	return 1;
 #else
 	return 1;
 #endif

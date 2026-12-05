@@ -102,6 +102,16 @@ void		obm_test_randmap_range(uintptr_t *);
 void		obm_test_slow_yield(unsigned);
 #pragma weak obm_test_slow_yield
 /*
+ * Also hidden: how many times the stand-in for pthread_self() allocated,
+ * as MidnightBSD's libthr does while it sets itself up on its first call
+ * (only with OBM_TEST_SELF_ALLOCS set).
+ */
+int		obm_test_self_allocs(void);
+#pragma weak obm_test_self_allocs
+/* and how many times it has been called */
+long		obm_test_self_calls(void);
+#pragma weak obm_test_self_calls
+/*
  * Also hidden: the options in effect, as out[0..9]: canaries, freecheck,
  * freeunmap, guard (1 if a guard page), junk level, realloc, xmalloc,
  * pages cached, pools, random placement (M).  Returns 0 before setup.
@@ -1868,7 +1878,12 @@ t_fork_stdio(void)
 {
 	pthread_t a, b;
 
-	io_file = fopen("/etc/passwd", "r");
+	/*
+	 * Any file will do: read our own program, which whatever runs this
+	 * test can read.  Not /etc/passwd: a confined SELinux domain
+	 * (Fedora's container_t) may not read it.
+	 */
+	io_file = fopen(progpath, "r");
 	CHECK(io_file != NULL);
 	CHECK(pthread_create(&a, NULL, io_reader, NULL) == 0);
 	CHECK(pthread_create(&b, NULL, io_flusher, NULL) == 0);
@@ -1944,6 +1959,71 @@ t_static_fork_busy_pool_free(void)
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	free(p);			/* the parent's pool is fine */
+}
+
+/*
+ * OBM FIX (#21): the threads library may allocate while it answers the
+ * allocator's own pthread_self() (MidnightBSD 4.0's libthr sets itself up
+ * lazily, with calloc).  That allocation must be served, not recurse until
+ * the stack runs out: SIGBUS in every program there.  The hook allocates
+ * as libthr does, before returning; then malloc and fork must still work.
+ */
+static void
+t_static_self_allocs(void)
+{
+	pid_t pid;
+	int status;
+	char *p;
+
+	CHECK(obm_test_self_allocs != NULL);
+	CHECK(obm_test_self_allocs() == 1);
+	p = malloc(100);
+	CHECK(p != NULL);
+	memset(p, 1, 100);
+	free(p);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		free(malloc(100));
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * Once the threads library has been seen ready, the allocator never asks
+ * pthread_self() again (OBM FIX #21, found by review): asking set a
+ * thread-local "inside pthread_self()" flag around every lock, and a
+ * signal handler that allocated in that moment took no lock while other
+ * threads ran.  The stand-in counts its calls; none may follow, in this
+ * thread or a new one.
+ */
+static void *
+alloc_some(void *arg)
+{
+	int i;
+
+	(void)arg;
+	for (i = 0; i < 1000; i++)
+		free(malloc((size_t)(i % 300) + 1));
+	return NULL;
+}
+
+static void
+t_static_threads_ready_once(void)
+{
+	pthread_t t;
+	long n;
+
+	CHECK(obm_test_self_calls != NULL);
+	free(malloc(10));
+	n = obm_test_self_calls();
+	CHECK(n >= 1);
+	alloc_some(NULL);
+	CHECK(pthread_create(&t, NULL, alloc_some, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(obm_test_self_calls() == n);
 }
 
 /*
@@ -3223,6 +3303,10 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "busy at fork" },
 	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
 	    NULL },
+	{ "static_threads_ready_once", t_static_threads_ready_once, NULL, E_OK,
+	    NULL },
+	{ "static_self_allocs",	t_static_self_allocs, "OBM_TEST_SELF_ALLOCS=1",
+	    E_OK, NULL },
 	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, NULL, E_OK, NULL },
