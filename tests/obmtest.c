@@ -596,29 +596,54 @@ t_aligned_alloc(void)
  * mutex, because the lock is taken before upstream's recursion check.  It
  * now aborts with "recursive call".
  */
+static volatile sig_atomic_t reenter_signals;
+
 static void
 reenter(int sig)
 {
 	(void)sig;
+	reenter_signals++;
 	free(malloc(100));
 }
+
+/*
+ * Ends when a signal lands inside malloc or free, the handler re-enters,
+ * and the library aborts.  The test counts signals, not loop iterations:
+ * with a fixed number of iterations it failed now and then on a FreeBSD
+ * 15.1 VM among other busy VMs (1 of 60 runs, 2026-12-05), when too few
+ * signals came for one to land inside the allocator.  Now only
+ * REENTRY_SIGNALS signals without a re-entry fail it, and a slow or
+ * stalled timer only makes it take longer (the runner's alarm bounds it).
+ */
+#define REENTRY_SIGNALS	500
 
 static void
 t_signal_reentry(void)
 {
 	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
-	int i;
+	sig_atomic_t seen = 0;
+	unsigned long i;
 
 	/* CPU-time timer: the runner's alarm() stays as the hang watchdog,
 	 * and a thread blocked on a lock gets no further SIGPROFs.  10 ms,
 	 * one clock tick at hz=100: below that, FreeBSD 15.1 (VM, hz=100)
-	 * sometimes stopped the timer after one or two signals, and the loop
-	 * ran out with no re-entry (5 of 300 runs at 50 us, 0 of 300 here).
-	 * No kernel sends SIGPROF more often than its clock ticks anyway. */
+	 * sometimes stopped the timer after one or two signals (5 of 300
+	 * runs at 50 us).  No kernel sends SIGPROF more often than its clock
+	 * ticks anyway. */
 	signal(SIGPROF, reenter);
 	setitimer(ITIMER_PROF, &it, NULL);
-	for (i = 0; i < 100000000; i++)
-		free(malloc(1 + (size_t)i % 5000));
+	for (i = 0; reenter_signals < REENTRY_SIGNALS; i++) {
+		free(malloc(1 + (size_t)(i % 5000)));
+		if ((i & 0xfffff) == 0xfffff) {
+			/* no signal for 2^20 rounds: the timer stalled */
+			if (reenter_signals == seen)
+				setitimer(ITIMER_PROF, &it, NULL);
+			seen = reenter_signals;
+		}
+	}
+	fprintf(stderr, "%d signals, none re-entered malloc\n",
+	    (int)reenter_signals);
+	CHECK(0);
 }
 
 static void
