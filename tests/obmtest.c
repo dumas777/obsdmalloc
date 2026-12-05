@@ -1117,18 +1117,23 @@ t_overflow_canary_large(void)
  * value, so an overflow that writes canary bytes it has seen (or one
  * guessed value) everywhere passes the check.  Here, copy the second
  * canary byte over the first: undetectable upstream, caught when each
- * byte differs.  64 tries, so a chance match cannot hide it.
+ * byte differs.  64 tries, so a chance match cannot hide it: all 64
+ * blocks are live at once, so each is at its own address.  Freed and
+ * allocated again, a large block came back from the page cache at the
+ * same address every time, so the 64 tries were one, and 1 run in 256
+ * passed by chance (3 of 400 on FreeBSD arm64, 2026-12-04).
  */
 static void
 canary_copy(size_t size)
 {
+	char *p[64];
 	int i;
 
+	for (i = 0; i < 64; i++)
+		CHECK((p[i] = malloc(size)) != NULL);
 	for (i = 0; i < 64; i++) {
-		char *p = malloc(size);
-
-		p[size] = p[size + 1];
-		free(p);
+		p[i][size] = p[i][size + 1];
+		free(p[i]);
 	}
 }
 

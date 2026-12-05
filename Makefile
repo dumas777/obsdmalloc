@@ -339,14 +339,23 @@ tests/pagesize_test: tests/pagesize_test.c
 # C++ exceptions that run destructors need _Unwind_Resume.  Some compiler
 # drivers leave its library to an indirect dependency, which lld does not
 # search (NetBSD's clang++ with lld): add -lgcc_s or -lunwind, whichever
-# this toolchain needs.  (\043 is '#': a literal one would start a comment.)
-CXX_EH_LIBS !=	for l in '' -lgcc_s -lunwind; do \
+# this toolchain needs.  The program must also run: a compiler installed
+# apart from the system (FreeBSD's ports gcc) links its own libstdc++,
+# which then finds the system's older libgcc_s at run time ("version
+# GCC_4.5.0 ... not found" on FreeBSD arm64), so failing that, add a run
+# path to the directory of the compiler's libstdc++.  (\043 is '#': a
+# literal one would start a comment.)
+CXX_EH_LIBS !=	d=$$($(CXX) -print-file-name=libstdc++.so 2>/dev/null); \
+		case "$$d" in /*) d="-Wl,-rpath,$${d%/*}" ;; *) d= ;; esac; \
+		for r in '' "$$d"; do for l in '' -lgcc_s -lunwind; do \
 		    printf '\043include <string>\nstatic void f(const char *s) \
 		    { std::string a(s); if (*s == 0) throw 1; }\nint main(int c, \
 		    char **v) { try { f(v[0]); } catch (int) { return 1; } \
-		    return c - 1; }\n' | $(CXX) $(LDFLAGS) -x c++ - $$l \
-		    -o obm_ldprobe.out >/dev/null 2>&1 && { echo "$$l"; break; }; \
-		done; rm -f obm_ldprobe.out
+		    return c - 1; }\n' | $(CXX) $(LDFLAGS) -x c++ - $$l $$r \
+		    -o obm_ldprobe.out >/dev/null 2>&1 && \
+		    ./obm_ldprobe.out >/dev/null 2>&1 && \
+		    { echo "$$l $$r"; break 2; }; \
+		done; done; rm -f obm_ldprobe.out
 
 # posix_spawn() with many libraries loaded (tests/check_spawn_libs.sh)
 # -ldl only where dlopen() needs it: on FreeBSD 15.1, LD_BIND_NOW=1 does not
