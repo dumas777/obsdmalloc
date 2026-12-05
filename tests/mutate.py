@@ -277,7 +277,7 @@ MUTANTS = [
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
     ('cancel_in_error', 'obsdmalloc.c',
-     [('\t(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);\n\tif (in_error++ == 0) {',
+     [('\t(void)obm_disable_cancel();\n\tif (in_error++ == 0) {',
        '\tif (in_error++ == 0) {')],
      'runner:cancel_during_error', []),
     ('conf_writable', 'obsdmalloc.c',
@@ -287,7 +287,11 @@ MUTANTS = [
      [('\tif (check_align && (alignment == 0 ||', '\tif (check_align && alignment != 0 && (0 ||')],
      'runner:free_aligned_sized_zero', []),
     ('hooks_shipped', 'obsdmalloc.c',
-     [('#ifdef OBM_TEST_HOOKS\n', '#if 1\n')], 'build', []),
+     # as if the shipped build defined OBM_TEST_HOOKS: every block from
+     # the first hook state on (the hook functions use that state)
+     [('#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;',
+       '#define OBM_TEST_HOOKS 1\n#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;')],
+     'build', []),
     # bugs planted for the fuzzer
     ('fuzz_valloc', 'obsdmalloc.c',
      [('return OBM_NAME(memalign)(MALLOC_PAGESIZE, size);\n}\n\nOBM_EXPORT void *\n'
