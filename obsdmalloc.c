@@ -1081,8 +1081,11 @@ static OBM_TLS uint32_t obm_held;
  * ever leaked.  0 in a process that never had to.
  */
 static uint32_t obm_lost;
-/* the block of pool descriptors, guard pages included (test hook) */
+/* the block of pool descriptors, guard pages included (its address only
+ * for a test hook: clang 23 warns of a variable that nothing reads) */
+#ifdef OBM_TEST_HOOKS
 static void *obm_pool_block;
+#endif
 static size_t obm_pool_block_len;
 
 /*
@@ -1346,7 +1349,7 @@ obm_test_mark_busy(int on)
 OBM_HIDDEN int	obm_test_self_allocs(void);
 
 static _Atomic int obm_self_allocs = -1;	/* -1: not read yet */
-static void *obm_self_kept;
+static void *volatile obm_self_kept;	/* written only: it keeps a block */
 static volatile int obm_self_setting_up;
 static _Atomic long obm_self_calls;
 
@@ -1675,7 +1678,7 @@ omalloc_init(void)
 	mopts.malloc_mutexes = 8;
 	mopts.def_malloc_junk = 1;
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
-	mopts.randmap = 1;
+	mopts.randmap = OBM_RANDMAP_DEFAULT;	/* M (OBM FIX #22) */
 
 	for (i = 0; i < 3; i++) {
 		switch (i) {
@@ -2629,7 +2632,9 @@ _malloc_init(int from_rthreads)
 		d_avail = (roundup_sz - sz) >> MALLOC_MINSHIFT;
 		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
 		    (obm_arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
+#ifdef OBM_TEST_HOOKS
 		obm_pool_block = p;
+#endif
 		obm_pool_block_len = roundup_sz + 2 * MALLOC_PAGESIZE;
 		obm_seal_guarded(p, obm_pool_block_len);
 		for (i = 0; i < mopts.malloc_mutexes; i++)

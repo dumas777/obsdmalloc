@@ -13,6 +13,7 @@ core
 /tests/pagesize_test
 /tests/spawn_test
 /tests/spawn_control
+/tests/arc4_fork_control
 /tests/cxx_test
 /tests/fuzz_ops
 /tests/fuzz_ops_san

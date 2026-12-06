@@ -305,12 +305,22 @@ tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
-# ... and in a fully static program (-static), where the toolchain can.
+# ... and in a fully static program (-static), where the toolchain can,
+# and where its static programs run: on GNU/Hurd (glibc 2.43, clang 23,
+# GNU ld) every static program clang links is killed (SIGKILL) at once,
+# whatever the malloc, while gcc's run; a trivial one is tried first.
 # Where a static program crashes calling pthread_atfork() from an early
 # constructor (DragonFly 6.4, whatever the malloc), the test registers its
 # fork handlers itself (tests/static_atfork_probe.c, run without cores).
 tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	    tests/libobm_hooks.a tests/static_atfork_probe.c
+	@echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) \
+	    -static -x c -o obm_probe_static.out - $(TEST_LIBS) \
+	    >/dev/null 2>&1 || exit 1; \
+	if ! (ulimit -c 0; ./obm_probe_static.out) >/dev/null 2>&1; then \
+	    rm -f obm_probe_static.out; \
+	    echo "a static program from $(CC) does not run here"; exit 1; \
+	fi; rm -f obm_probe_static.out
 	@early=; if $(CC) $(CFLAGS) $(LDFLAGS) -static -o obm_probe_static.out \
 	    tests/static_atfork_probe.c $(TEST_LIBS) >/dev/null 2>&1 && \
 	    ! (ulimit -c 0; ./obm_probe_static.out) >/dev/null 2>&1; then \
@@ -332,6 +342,11 @@ tests/opts_global: tests/opts_global.c obsdmalloc.h
 tests/conf_test: tests/conf_test.c obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) \
 	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -o $@ tests/conf_test.c
+
+# the control for check_pagesize.sh
+tests/early_abort.so: tests/early_abort.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ \
+	    tests/early_abort.c
 
 tests/pagesize_test: tests/pagesize_test.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/pagesize_test.c
@@ -405,6 +420,13 @@ tests/random_test_sys: tests/random_test.c $(SRCS)
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(SYSRANDOM) $(LDFLAGS) -o $@ \
 	    tests/random_test.c $(TEST_LIBS)
 
+# Does libc's own arc4random() work in a fork child of a threaded
+# program?  No: GNU/Hurd's glibc 2.43.  Then the libc variant of make test
+# skips fork_threads, with a note (see the program).
+tests/arc4_fork_control: tests/arc4_fork_control.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ \
+	    tests/arc4_fork_control.c $(TEST_LIBS)
+
 # which generator obm_port.h picks for this build
 tests/random_mode: tests/random_mode.c obm_port.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
@@ -450,7 +472,7 @@ TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
 		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
 		tests/libobm_unknownos.so tests/libobm_nosetugid.so \
-		tests/spawnlib.so tests/libobm_leak.so
+		tests/spawnlib.so tests/libobm_leak.so tests/early_abort.so
 # built only where the compiler has -ftrivial-auto-var-init (gcc 12,
 # clang 8): see the test target
 TEST_SOS_OPT =	tests/libobm_pattern.so
@@ -478,7 +500,8 @@ test: all $(TESTS) $(TEST_SOS)
 	    echo "--- fully static program (-static)"; \
 	    run fullstatic env OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic; \
 	else \
-	    echo "--- no static C library: fully static run skipped"; \
+	    echo "--- no static C library, or its static programs do not run" \
+	        "(GNU/Hurd with clang): fully static run skipped"; \
 	fi; \
 	if $(MAKE) tests/libobm_pattern.so >/dev/null 2>&1; then \
 	    echo "--- again, uninitialised locals filled with a pattern"; \
@@ -494,10 +517,12 @@ test: all $(TESTS) $(TEST_SOS)
 	run unknownos env LD_PRELOAD=$$(pwd)/tests/libobm_unknownos.so \
 	    ./tests/obmtest; \
 	if $(MAKE) tests/libobm_sysrandom.so tests/random_test_sys \
-	    >/dev/null 2>&1; then \
+	    tests/arc4_fork_control >/dev/null 2>&1; then \
 	    sys=$$(pwd)/tests/libobm_sysrandom.so; \
 	    echo "--- again, with the C library's arc4random"; \
-	    run sysrandom env LD_PRELOAD=$$sys ./tests/obmtest; \
+	    hangs=; ./tests/arc4_fork_control || hangs=1; \
+	    run sysrandom env OBM_TEST_LIBC_FORK_HANGS=$$hangs \
+	        LD_PRELOAD=$$sys ./tests/obmtest; \
 	    NM="$(NM)" sh tests/check_random_source.sh $$sys system \
 	        check_random_system || rc=1; \
 	    OBM_TEST_LABEL="libc: " ./tests/random_test_sys || rc=1; \
@@ -515,7 +540,7 @@ test: all $(TESTS) $(TEST_SOS)
 	LD_PRELOAD=$$lib ./tests/opts_global || rc=1; \
 	LD_PRELOAD=$$(pwd)/tests/libobm_conf.so ./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh $$(pwd)/tests/libobm_wrongpage.so \
-	    ./tests/pagesize_test || rc=1; \
+	    ./tests/pagesize_test $$(pwd)/tests/early_abort.so || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libobsdmalloc.so || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh tests/libobm_leak.so \
 	    check_exports_leak || rc=1; \
@@ -549,7 +574,7 @@ PYTHON ?=	python3
 MUTANTS ?=
 
 mutate: all tests/obmtest tests/conf_test tests/opts_global \
-	    tests/pagesize_test tests/fuzz_ops
+	    tests/pagesize_test tests/fuzz_ops tests/early_abort.so
 	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
 	    MUTANTS="$(MUTANTS)" \
 	    $(PYTHON) tests/mutate.py
@@ -633,6 +658,7 @@ clean:
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
+	    tests/arc4_fork_control \
 	    tests/libobm_hooks.a tests/log-*.txt
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*

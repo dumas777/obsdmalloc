@@ -617,24 +617,61 @@ reenter(int sig)
  */
 #define REENTRY_SIGNALS	500
 
+/*
+ * Where there is no ITIMER_PROF (GNU/Hurd: setitimer() fails with ENOSYS
+ * for it), a thread sends the SIGPROFs to the main thread instead, every
+ * 10 ms.  Before, the test ignored the failure and looped without a
+ * signal until the runner's alarm killed it.  ITIMER_REAL is no
+ * substitute: its SIGALRM is the runner's watchdog.
+ */
+static pthread_t reentry_target;
+
+static void *
+reentry_ticker(void *arg)
+{
+	struct timespec ts = { 0, 10000000 };
+
+	(void)arg;
+	for (;;) {
+		nanosleep(&ts, NULL);
+		pthread_kill(reentry_target, SIGPROF);
+	}
+	return NULL;
+}
+
 static void
 t_signal_reentry(void)
 {
 	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
 	sig_atomic_t seen = 0;
 	unsigned long i;
+	int ticker = 0;
+	pthread_t t;
 
 	/* CPU-time timer: the runner's alarm() stays as the hang watchdog,
 	 * and a thread blocked on a lock gets no further SIGPROFs.  10 ms,
 	 * one clock tick at hz=100: below that, FreeBSD 15.1 (VM, hz=100)
 	 * sometimes stopped the timer after one or two signals (5 of 300
 	 * runs at 50 us).  No kernel sends SIGPROF more often than its clock
-	 * ticks anyway. */
+	 * ticks anyway.  OBM_TEST_REENTRY_TICKER=1 uses the thread anyway,
+	 * so that it is tested where ITIMER_PROF works too. */
 	signal(SIGPROF, reenter);
-	setitimer(ITIMER_PROF, &it, NULL);
+	if (getenv("OBM_TEST_REENTRY_TICKER") != NULL ||
+	    setitimer(ITIMER_PROF, &it, NULL) != 0) {
+		sigset_t set;
+
+		/* only the main thread takes SIGPROF */
+		sigemptyset(&set);
+		sigaddset(&set, SIGPROF);
+		reentry_target = pthread_self();
+		pthread_sigmask(SIG_BLOCK, &set, NULL);
+		CHECK(pthread_create(&t, NULL, reentry_ticker, NULL) == 0);
+		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+		ticker = 1;
+	}
 	for (i = 0; reenter_signals < REENTRY_SIGNALS; i++) {
 		free(malloc(1 + (size_t)(i % 5000)));
-		if ((i & 0xfffff) == 0xfffff) {
+		if (!ticker && (i & 0xfffff) == 0xfffff) {
 			/* no signal for 2^20 rounds: the timer stalled */
 			if (reenter_signals == seen)
 				setitimer(ITIMER_PROF, &it, NULL);
@@ -2095,42 +2132,55 @@ t_static_fork_wait_bounded(void)
  * nothing would go unnoticed.  Each case runs in a fresh process
  * (options are read once), which prints what the hook reports.
  */
+/*
+ * Option M's default, the test's own copy of the rule in obm_port.h
+ * (OBM_RANDMAP_DEFAULT): off on GNU/Hurd, where GNU Mach keeps a
+ * process's page tables until it exits and random placement used up its
+ * kernel map (OBM FIX #22); on everywhere else.
+ */
+#if defined(__gnu_hurd__)
+#define WANT_M	"0"
+#else
+#define WANT_M	"1"
+#endif
+
 static void
 t_static_option_letters(void)
 {
 	static const struct { const char *opts, *want; } cases[] = {
 		/* canaries freecheck freeunmap guard junk realloc xmalloc
 		 * cache pools M */
-		{ "",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "C",		"1 0 0 0 1 0 0 64 8 1" },
-		{ "Cc",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "F",		"0 1 1 0 1 0 0 64 8 1" },
-		{ "Ff",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "Fu",		"0 1 0 0 1 0 0 64 8 1" },
-		{ "U",		"0 0 1 0 1 0 0 64 8 1" },
-		{ "Uu",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "G",		"0 0 0 1 1 0 0 64 8 1" },
-		{ "Gg",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "J",		"0 0 0 0 2 0 0 64 8 1" },
-		{ "JJJ",	"0 0 0 0 2 0 0 64 8 1" },
-		{ "j",		"0 0 0 0 0 0 0 64 8 1" },
-		{ "jjj",	"0 0 0 0 0 0 0 64 8 1" },
-		{ "R",		"0 0 0 0 1 1 0 64 8 1" },
-		{ "Rr",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "X",		"0 0 0 0 1 0 1 64 8 1" },
-		{ "Xx",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "S",		"1 1 1 1 2 0 0 0 8 1" },
-		{ "Ss",		"0 0 0 0 1 0 0 64 8 1" },
-		{ "CFGSU",	"1 1 1 1 2 0 0 0 8 1" },
-		{ "+",		"0 0 0 0 1 0 0 64 16 1" },
-		{ "+++",	"0 0 0 0 1 0 0 64 32 1" },
-		{ "-",		"0 0 0 0 1 0 0 64 4 1" },
-		{ "---",	"0 0 0 0 1 0 0 64 2 1" },
-		{ "<",		"0 0 0 0 1 0 0 32 8 1" },
-		{ "<<<<<<<",	"0 0 0 0 1 0 0 0 8 1" },
-		{ ">",		"0 0 0 0 1 0 0 128 8 1" },
-		{ ">>>",	"0 0 0 0 1 0 0 256 8 1" },
-		{ "Z",		"0 0 0 0 1 0 0 64 8 1" },
+		{ "",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "C",		"1 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "Cc",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "F",		"0 1 1 0 1 0 0 64 8 " WANT_M },
+		{ "Ff",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "Fu",		"0 1 0 0 1 0 0 64 8 " WANT_M },
+		{ "U",		"0 0 1 0 1 0 0 64 8 " WANT_M },
+		{ "Uu",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "G",		"0 0 0 1 1 0 0 64 8 " WANT_M },
+		{ "Gg",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "J",		"0 0 0 0 2 0 0 64 8 " WANT_M },
+		{ "JJJ",	"0 0 0 0 2 0 0 64 8 " WANT_M },
+		{ "j",		"0 0 0 0 0 0 0 64 8 " WANT_M },
+		{ "jjj",	"0 0 0 0 0 0 0 64 8 " WANT_M },
+		{ "R",		"0 0 0 0 1 1 0 64 8 " WANT_M },
+		{ "Rr",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "X",		"0 0 0 0 1 0 1 64 8 " WANT_M },
+		{ "Xx",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "S",		"1 1 1 1 2 0 0 0 8 " WANT_M },
+		{ "Ss",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "CFGSU",	"1 1 1 1 2 0 0 0 8 " WANT_M },
+		{ "+",		"0 0 0 0 1 0 0 64 16 " WANT_M },
+		{ "+++",	"0 0 0 0 1 0 0 64 32 " WANT_M },
+		{ "-",		"0 0 0 0 1 0 0 64 4 " WANT_M },
+		{ "---",	"0 0 0 0 1 0 0 64 2 " WANT_M },
+		{ "<",		"0 0 0 0 1 0 0 32 8 " WANT_M },
+		{ "<<<<<<<",	"0 0 0 0 1 0 0 0 8 " WANT_M },
+		{ ">",		"0 0 0 0 1 0 0 128 8 " WANT_M },
+		{ ">>>",	"0 0 0 0 1 0 0 256 8 " WANT_M },
+		{ "Z",		"0 0 0 0 1 0 0 64 8 " WANT_M },
+		{ "M",		"0 0 0 0 1 0 0 64 8 1" },
 		{ "m",		"0 0 0 0 1 0 0 64 8 0" },
 		{ "mM",		"0 0 0 0 1 0 0 64 8 1" },
 		{ "Sm",		"1 1 1 1 2 0 0 0 8 0" },
@@ -2427,17 +2477,19 @@ t_conf_notdir_silent(void)
  * unsealed, as on a kernel without mseal, not abort every program at
  * startup.  Any other failure (EINVAL: a bug) still aborts.  The static
  * suite's hooks build reads OBM_TEST_SEAL_ERRNO and makes every sealing
- * call fail with that errno; each case starts this program again.
+ * call fail with that errno; each case starts this program again.  The
+ * errno goes by its macro's value, never a number written here: GNU/Hurd's
+ * EPERM is 0x40000001, and "1" made the library abort there.
  */
 static int
-run_with_seal_errno(const char *e, char *out, size_t outsz)
+run_with_seal_errno(int e, char *out, size_t outsz)
 {
 	char cmd[512];
 	FILE *f;
 	size_t n;
 	int st;
 
-	snprintf(cmd, sizeof(cmd), "OBM_TEST_SEAL_ERRNO=%s '%s' "
+	snprintf(cmd, sizeof(cmd), "OBM_TEST_SEAL_ERRNO=%d '%s' "
 	    "--options 2>&1", e, progpath);
 	f = popen(cmd, "r");
 	CHECK(f != NULL);
@@ -2453,13 +2505,13 @@ t_static_seal_refused(void)
 	char out[512];
 	int st;
 
-	st = run_with_seal_errno("1", out, sizeof(out));	/* EPERM */
+	st = run_with_seal_errno(EPERM, out, sizeof(out));
 	if (st != 0)
 		fprintf(stderr, "EPERM: status %d, output %s\n", st, out);
 	CHECK(st == 0);
-	st = run_with_seal_errno("13", out, sizeof(out));	/* EACCES */
+	st = run_with_seal_errno(EACCES, out, sizeof(out));
 	CHECK(st == 0);
-	st = run_with_seal_errno("22", out, sizeof(out));	/* EINVAL */
+	st = run_with_seal_errno(EINVAL, out, sizeof(out));
 	CHECK(st != 0 && strstr(out, "seal") != NULL);
 }
 
@@ -2474,11 +2526,13 @@ t_static_seal_refused(void)
 static void
 t_static_fork_no_seal(void)
 {
+	char e[16];
 	int status;
 	pid_t pid;
 
 	free(malloc(100));
-	setenv("OBM_TEST_SEAL_ERRNO", "22", 1);
+	snprintf(e, sizeof(e), "%d", EINVAL);
+	setenv("OBM_TEST_SEAL_ERRNO", e, 1);
 	obm_test_mark_busy(1);
 	pid = fork();
 	obm_test_mark_busy(0);
@@ -3258,7 +3312,8 @@ static const struct test tests[] = {
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,
 	    "write to free mem" },
 	{ "uaf_large_read_U",	t_uaf_large_read_U,	OPT("U"), E_SEGV, NULL },
-	{ "mmap_scattered",	t_mmap_scattered,	NULL,	E_OK, NULL },
+	/* about M: asked for, whatever the default (off on GNU/Hurd) */
+	{ "mmap_scattered",	t_mmap_scattered,	OPT("M"), E_OK, NULL },
 	{ "uaf_big_read_U",	t_uaf_big_read_U,	OPT("U"), E_SEGV, NULL },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
@@ -3362,11 +3417,12 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
 	    NULL },
-	{ "static_randmap_range", t_static_randmap_range, NULL, E_OK, NULL },
+	{ "static_randmap_range", t_static_randmap_range, OPT("M"), E_OK,
+	    NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
-	{ "static_fork_new_window", t_static_fork_new_window, NULL, E_OK,
+	{ "static_fork_new_window", t_static_fork_new_window, OPT("M"), E_OK,
 	    NULL },
 	{ "static_fork_sealed",	t_static_fork_sealed,	NULL,	E_OK, NULL },
 	{ "static_fork_chain",	t_static_fork_chain,	NULL,	E_OK, NULL },
@@ -3450,6 +3506,21 @@ run_one(const char *self, const struct test *t)
 	if (strncmp(t->name, "static_", 7) == 0 &&
 	    getenv("OBM_TEST_STATIC") == NULL) {
 		printf("%-24s skipped (static suite only)\n", t->name);
+		return 1;
+	}
+
+	/*
+	 * make test's libc variant, where the C library's own arc4random()
+	 * hangs in the child of a fork made while other threads call it
+	 * (tests/arc4_fork_control.c; GNU/Hurd's glibc).  obsdmalloc's fork
+	 * child handler draws random bytes, so only the test that forks
+	 * while other threads run is left out.
+	 */
+	if (strcmp(t->name, "fork_threads") == 0 &&
+	    getenv("OBM_TEST_LIBC_FORK_HANGS") != NULL &&
+	    getenv("OBM_TEST_LIBC_FORK_HANGS")[0] != '\0') {
+		printf("%-24s skipped (the C library's arc4random hangs "
+		    "after fork)\n", t->name);
 		return 1;
 	}
 

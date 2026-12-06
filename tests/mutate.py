@@ -98,6 +98,13 @@ MUTANTS = [
     ('pagesize', 'obsdmalloc.c',
      [('if (pg <= 0 || (unsigned long)pg != MALLOC_PAGESIZE) {', 'if (0) {')],
      'pagesize', []),
+    # the refusal must end the program as abort() does (check_pagesize
+    # compares with tests/early_abort.so): not an ordinary exit
+    ('pagesize_exit', 'obsdmalloc.c',
+     [('''			    obm_progname(), (unsigned long)MALLOC_PAGESIZE, pg);
+			abort();''', '''			    obm_progname(), (unsigned long)MALLOC_PAGESIZE, pg);
+			_exit(127);''')],
+     'pagesize', []),
     ('options_global', 'obsdmalloc.c',
      [('p = OBM_NAME(malloc_options);', 'p = NULL;')], 'opts_global', []),
     ('export_extra', 'obsdmalloc.c',
@@ -465,7 +472,8 @@ def check(name, path, edits, how, extra):
                    for o in ('', 'C'))
     if how == 'pagesize':
         return run(['sh', 'tests/check_pagesize.sh', shared(name, objs),
-                    './tests/pagesize_test']) != 0
+                    './tests/pagesize_test',
+                    os.path.abspath('tests/early_abort.so')]) != 0
     if how == 'opts_global':
         return run(['./tests/opts_global'],
                    {'LD_PRELOAD': shared(name, objs)}) != 0

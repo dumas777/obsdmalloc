@@ -186,6 +186,28 @@ int main(void) { return 0; }
 #endif
 
 /*
+ * Option M's default (random placement of mappings).  OBM FIX (#22): off
+ * on GNU/Hurd.  GNU Mach frees a process's page tables only when it exits
+ * (not on munmap), and its slab keeps the memory even then: each new
+ * 64 MiB window costs up to 32 page table pages, and with M, a program
+ * that maps and unmaps a lot (U, or simply a long run) took 400 MB of
+ * them.  Twice the whole system hung soon after (2026-12-05; which
+ * kernel resource ran out was not found; GNU Mach's "no more room in"
+ * console messages are another matter: a program asking for more address
+ * space than it has).  A system's quirk, not a feature (no
+ * program can see when page tables are freed), so by name, by the
+ * owner's decision; decided before the system is forgotten
+ * (OBM_TEST_UNKNOWN_OS).  M still turns it on there.
+ */
+#ifndef OBM_RANDMAP_DEFAULT
+#if defined(__gnu_hurd__)
+#define OBM_RANDMAP_DEFAULT	0
+#else
+#define OBM_RANDMAP_DEFAULT	1
+#endif
+#endif
+
+/*
  * Test builds only (make test: "as an unknown POSIX system"): forget which
  * system this is, after every system header has been read, so that only
  * the feature tests in this file and the build's probes decide.  Every
