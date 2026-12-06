@@ -61,23 +61,97 @@ obm_is_ready(void)
 
 static void	obm_init(void);
 static void	obm_register_atfork_late(void);
+#if OBM_MALLOC_ZONE
+static void	obm_zone_register(void);
+static malloc_zone_t *obm_zone_other(const void *);
+#endif
 
 /* The fork handlers still have to be registered: see obm_init(). */
 static atomic_int obm_atfork_pending;
 
 /*
+ * Per-thread variables: OBM_THREAD_VAR(type, name) at file scope, read
+ * with obm_tget(name) and written with obm_tset(name, value).  They are
+ * _Thread_local, or one pthread key each where that would allocate
+ * (OBM_TSD_KEYS, see obm_port.h); a key holds a word, so the type must
+ * fit in one.  Keys are made on first use, from whichever thread gets
+ * there first.
+ */
+#if OBM_TSD_KEYS
+static pthread_mutex_t obm_tsd_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+obm_tsd_make(pthread_key_t *key, atomic_int *made)
+{
+	static const char msg[] = "obsdmalloc: pthread_key_create failed\n";
+
+	pthread_mutex_lock(&obm_tsd_lock);
+	if (!atomic_load_explicit(made, memory_order_relaxed)) {
+		if (pthread_key_create(key, NULL) != 0) {
+			/* nothing else can report it: that needs these */
+			(void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+			abort();
+		}
+		atomic_store_explicit(made, 1, memory_order_release);
+	}
+	pthread_mutex_unlock(&obm_tsd_lock);
+}
+
+static inline uintptr_t
+obm_tsd_get(pthread_key_t *key, atomic_int *made)
+{
+	if (!atomic_load_explicit(made, memory_order_acquire))
+		obm_tsd_make(key, made);
+	return (uintptr_t)pthread_getspecific(*key);
+}
+
+static inline void
+obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
+{
+	if (!atomic_load_explicit(made, memory_order_acquire))
+		obm_tsd_make(key, made);
+	(void)pthread_setspecific(*key, (void *)v);
+}
+
+#define OBM_THREAD_VAR(type, name)					\
+	static pthread_key_t name##_key;				\
+	static atomic_int name##_made;					\
+	static inline type						\
+	name##_get(void)						\
+	{								\
+		return (type)obm_tsd_get(&name##_key, &name##_made);	\
+	}								\
+	static inline void						\
+	name##_set(type v)						\
+	{								\
+		obm_tsd_set(&name##_key, &name##_made, (uintptr_t)v);	\
+	}								\
+	_Static_assert(sizeof(type) <= sizeof(uintptr_t), #name)
+#define obm_tget(name)		name##_get()
+#define obm_tset(name, v)	name##_set(v)
+#else
+#define OBM_THREAD_VAR(type, name)	static OBM_TLS type name
+#define obm_tget(name)		(name)
+#define obm_tset(name, v)	((void)((name) = (v)))
+#endif
+
+/*
  * OpenBSD spreads threads over the pools by kernel thread id.  Any small
  * per-thread number does that job: hand out sequential ones.
  */
+OBM_THREAD_VAR(unsigned int, obm_tid);
+
 static inline unsigned int
 obm_thread_id(void)
 {
 	static atomic_uint next_tid;
-	static OBM_TLS unsigned int tid;
+	unsigned int tid = obm_tget(obm_tid);
 
-	if (tid == 0)
+	if (tid == 0) {
 		tid = atomic_fetch_add_explicit(&next_tid, 1,
 		    memory_order_relaxed) + 1;
+		obm_tset(obm_tid, tid);
+	}
 	return tid;
 }
 
@@ -997,7 +1071,19 @@ static union obm_mutex obm_mutexes[OBM_MAX_POOLS]
 #error "obm_mutexes needs OBM_MAX_POOLS initialisers"
 #endif
 
-static OBM_TLS uint32_t obm_held;
+OBM_THREAD_VAR(uint32_t, obm_held);
+
+/*
+ * Set on the thread that holds every pool lock across fork()
+ * (obm_zone_fork_prepare()): that thread may still allocate, without
+ * taking the locks again.  See there.
+ */
+#if OBM_MALLOC_ZONE
+OBM_THREAD_VAR(int, obm_fork_owner);
+#define obm_fork_holds()	(obm_tget(obm_fork_owner) != 0)
+#else
+#define obm_fork_holds()	0
+#endif
 
 /*
  * Pools replaced in a fork child because they were busy at the fork (bit
@@ -1066,11 +1152,12 @@ obm_lock(int n)
 
 	obm_check_index(n);
 	bit = (uint32_t)1 << n;
-	if (obm_held & bit)
+	if (obm_tget(obm_held) & bit)
 		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
 		    "recursive call");
-	obm_held |= bit;
-	obm_mutex_lock(&obm_mutexes[n].s.m);
+	obm_tset(obm_held, obm_tget(obm_held) | bit);
+	if (!obm_fork_holds())
+		obm_mutex_lock(&obm_mutexes[n].s.m);
 	atomic_store_explicit(&obm_mutexes[n].s.busy, 1, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);	/* busy, then changes */
 }
@@ -1097,8 +1184,9 @@ obm_unlock(int n)
 	obm_check_index(n);
 	/* the changes, then not busy */
 	atomic_store_explicit(&obm_mutexes[n].s.busy, 0, memory_order_release);
-	obm_mutex_unlock(&obm_mutexes[n].s.m);
-	obm_held &= ~((uint32_t)1 << n);
+	if (!obm_fork_holds())
+		obm_mutex_unlock(&obm_mutexes[n].s.m);
+	obm_tset(obm_held, obm_tget(obm_held) & ~((uint32_t)1 << n));
 }
 
 #define obm_lock_pool(d)	obm_lock(obm_pool_index(d))
@@ -1402,10 +1490,12 @@ getconcealpool(void)
  * which formats on the stack and write(2)s.  An error while reporting
  * an error (re-entry on the same thread) skips straight to abort().
  */
+OBM_THREAD_VAR(int, obm_in_error);
+
 static OBM_NORETURN void
 wrterror(struct dir_info *d, const char *msg, ...)
 {
-	static OBM_TLS int	in_error;
+	int		in_error = obm_tget(obm_in_error);
 	va_list		ap;
 
 	/*
@@ -1413,13 +1503,30 @@ wrterror(struct dir_info *d, const char *msg, ...)
 	 * the thread here, with a pool lock held and the error ignored.
 	 */
 	(void)obm_disable_cancel();
-	if (in_error++ == 0) {
+	obm_tset(obm_in_error, in_error + 1);
+	if (in_error == 0) {
 		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
 		    (d != NULL && d->func) ? d->func : "unknown");
 		va_start(ap, msg);
 		obm_verrf(msg, ap);
 		va_end(ap);
 		obm_errf("\n");
+	}
+	/*
+	 * abort() signals the calling thread.  Darwin's kernel refuses to
+	 * signal a thread with a cancellation request pending (ESRCH, even
+	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
+	 * not SIGABRT (cancel_during_error).  Such a thread signals the
+	 * process instead, and gives another thread time to take the
+	 * signal: abort() right away trapped first, now and then.
+	 */
+	if (obm_threads_ready() && pthread_kill(pthread_self(), 0) != 0) {
+		struct timespec ts = { 0, 10 * 1000 * 1000 };
+		int i;
+
+		(void)kill(getpid(), SIGABRT);
+		for (i = 0; i < 100; i++)	/* at most a second */
+			(void)nanosleep(&ts, NULL);
 	}
 	abort();
 }
@@ -2776,8 +2883,8 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	}
 }
 
-OBM_EXPORT void
-OBM_NAME(free)(void *ptr)
+static void
+obm_free(void *ptr)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -2799,6 +2906,20 @@ OBM_NAME(free)(void *ptr)
 	d->active--;
 	obm_unlock_pool(d);
 	errno = saved_errno;
+}
+
+OBM_EXPORT void
+OBM_NAME(free)(void *ptr)
+{
+#if OBM_MALLOC_ZONE
+	malloc_zone_t *z = obm_zone_other(ptr);
+
+	if (z != NULL) {
+		malloc_zone_free(z, ptr);
+		return;
+	}
+#endif
+	obm_free(ptr);
 }
 
 OBM_EXPORT void
@@ -3040,8 +3161,8 @@ done:
 	return ret;
 }
 
-OBM_EXPORT void *
-OBM_NAME(realloc)(void *ptr, size_t size)
+static void *
+obm_realloc(void *ptr, size_t size)
 {
 	struct dir_info *d;
 	void *r;
@@ -3051,6 +3172,18 @@ OBM_NAME(realloc)(void *ptr, size_t size)
 	r = orealloc(&d, ptr, size);
 	EPILOGUE()
 	return r;
+}
+
+OBM_EXPORT void *
+OBM_NAME(realloc)(void *ptr, size_t size)
+{
+#if OBM_MALLOC_ZONE
+	malloc_zone_t *z = obm_zone_other(ptr);
+
+	if (z != NULL)
+		return malloc_zone_realloc(z, ptr, size);
+#endif
+	return obm_realloc(ptr, size);
 }
 
 /*
@@ -3450,7 +3583,7 @@ OBM_NAME(aligned_alloc)(size_t alignment, size_t size)
 /* ------------------------------------------------------------------ */
 
 static pthread_mutex_t obm_init_lock = PTHREAD_MUTEX_INITIALIZER;
-static OBM_TLS int obm_initialising;
+OBM_THREAD_VAR(int, obm_initialising);
 
 /*
  * fork(2).  No pool lock is held across fork (OBM FIX #4; see the pool
@@ -3495,7 +3628,7 @@ obm_atfork_prepare(void)
 	int i, spin, timed;
 
 	/* in a signal handler that interrupted malloc: its pool is mid-way */
-	if (obm_held != 0 || obm_initialising)
+	if (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))
 		wrterror(NULL, "fork() called while malloc was active (from "
 		    "a signal handler?)");
 	obm_mutex_lock(&obm_init_lock);
@@ -3594,11 +3727,11 @@ obm_init(void)
 
 	/* open(2), read(2) are cancellation points; not with a lock held */
 	cancel = obm_disable_cancel();
-	if (obm_initialising)
+	if (obm_tget(obm_initialising))
 		wrterror(NULL, "malloc called while it was being set up");
 	obm_mutex_lock(&obm_init_lock);
 	if (!atomic_load_explicit(&obm_ready, memory_order_relaxed)) {
-		obm_initialising = 1;
+		obm_tset(obm_initialising, 1);
 		pg = sysconf(_SC_PAGESIZE);
 		if (pg <= 0 || (unsigned long)pg != MALLOC_PAGESIZE) {
 			obm_errf("%s: obsdmalloc was built for %lu-byte pages, "
@@ -3609,7 +3742,7 @@ obm_init(void)
 		}
 		_malloc_init(1);
 		atomic_store_explicit(&obm_ready, 1, memory_order_release);
-		obm_initialising = 0;
+		obm_tset(obm_initialising, 0);
 		first = 1;
 	}
 	obm_mutex_unlock(&obm_init_lock);
@@ -3621,9 +3754,14 @@ obm_init(void)
 	 * pool registers them (obm_register_atfork_late()).
 	 */
 	if (first) {
+#if OBM_MALLOC_ZONE
+		/* the zone's lock hooks are the fork handlers: see there */
+		obm_zone_register();
+#else
 		atomic_store_explicit(&obm_atfork_pending, 1,
 		    memory_order_relaxed);
 		obm_register_atfork_late();
+#endif
 	}
 	obm_restore_cancel(cancel);
 	errno = saved_errno;
@@ -3677,6 +3815,29 @@ obm_constructor(void)
 #define OBM_USABLE_CONST
 #endif
 
+/*
+ * What malloc_usable_size() reports for p in the large block of region
+ * r (REALSIZE sz) into *usable; 0 if p is not where that block starts.
+ * OBM FIX (#11): exactly what orealloc() keeps when it moves the block
+ * (its datasz), never the page's slack.  SQLite sizes arrays by this and
+ * lost their tail.
+ */
+static int
+obm_large_usable(struct region_info *r, const void *p, size_t sz,
+    size_t *usable)
+{
+	if (!MALLOC_MOVE_COND(sz)) {
+		if (r->p != p)
+			return 0;
+		*usable = REQSIZE(r, sz);
+	} else {
+		if (p != MALLOC_MOVE(r->p, sz))
+			return 0;
+		*usable = sz - mopts.malloc_guard;
+	}
+	return 1;
+}
+
 OBM_EXPORT size_t
 OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 {
@@ -3692,6 +3853,10 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 
 	if (p == NULL)
 		return 0;
+#if OBM_MALLOC_ZONE
+	if (obm_zone_other(p) != NULL)
+		return malloc_size(p);
+#endif
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "malloc_usable_size() called before allocation");
@@ -3720,19 +3885,10 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 	} else {
 		if (sz < mopts.malloc_guard)
 			wrterror(pool, "guard size");
-		/*
-		 * OBM FIX (#11): report exactly what orealloc() keeps when
-		 * it moves the block (its datasz), never the page's slack.
-		 * SQLite sizes arrays by this and lost their tail.
-		 */
-		if (!MALLOC_MOVE_COND(sz)) {
-			if (r->p != p)
-				wrterror(pool, "bogus pointer %p", p);
-			ret = REQSIZE(r, sz);
-		} else {
-			if (p != MALLOC_MOVE(r->p, sz))
+		if (!obm_large_usable(r, p, sz, &ret)) {
+			if (MALLOC_MOVE_COND(sz))
 				wrterror(pool, "bogus moved pointer %p", p);
-			ret = sz - mopts.malloc_guard;
+			wrterror(pool, "bogus pointer %p", p);
 		}
 	}
 	if (d != pool) {
@@ -3851,3 +4007,405 @@ OBM_NAME(free_aligned_sized)(void *ptr, size_t alignment, size_t size)
 {
 	obm_free_checked(ptr, size, 1, alignment, "free_aligned_sized");
 }
+
+#if OBM_MALLOC_ZONE
+/* ------------------------------------------------------------------ */
+/* The default malloc zone (Darwin's libmalloc)                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * libSystem's malloc() and friends hand every request to the default
+ * zone, the first in libmalloc's list, so the library is a zone (see
+ * obm_port.h), put first by obm_zone_register() once obm_init() is done.
+ * Blocks allocated before that (by the loader and libSystem's set-up)
+ * stay in the system's zone: free() and realloc() find a block's zone by
+ * asking each zone's size() in turn, so obm_zone_size() must answer 0
+ * for any pointer outside the pools, quickly and without aborting.
+ */
+
+/*
+ * 0 if p is in none of the pools; otherwise what malloc_usable_size()
+ * reports for it, but at least 1 (libmalloc reads 0 as "not this
+ * zone's": a zero-size block must still come back here).  A pointer that
+ * is in a pool but bogus (inside a block, already freed) is claimed too,
+ * with 1, so that free() reaches ofree() and its diagnostics.
+ */
+static size_t
+obm_zone_owned(const void *cp)
+{
+	void *p = (void *)(uintptr_t)cp;
+	struct dir_info *pool;
+	struct region_info *r;
+	struct chunk_info *info;
+	uintptr_t offset;
+	uint32_t chunknum;
+	size_t sz, ret = 0;
+	u_int i, k, n;
+
+	if (p == NULL || !obm_is_ready())
+		return 0;
+	/*
+	 * libSystem's free() asks this for every block: start with the
+	 * calling thread's pool, which most blocks a thread frees are from.
+	 */
+	n = mopts.malloc_mutexes;
+	i = (u_int)obm_pool_index(getpool());
+	for (k = 0; k < n && ret == 0; k++, i = (i + 1) % n) {
+		pool = mopts.malloc_pool[i];
+		obm_lock_pool(pool);
+		r = find(pool, p);
+		if (r != NULL) {
+			REALSIZE(sz, r);
+			ret = 1;
+			if (sz > MALLOC_MAXCHUNK) {
+				if (!obm_large_usable(r, p, sz, &ret))
+					ret = 1;
+			} else if (sz > 0) {
+				info = (struct chunk_info *)r->size;
+				offset = (uintptr_t)p & MALLOC_PAGEMASK;
+				chunknum = offset / B2ALLOC(info->bucket);
+				if (info->canary == (u_short)pool->canary1 &&
+				    chunknum < info->total &&
+				    offset == chunknum * B2ALLOC(info->bucket) &&
+				    !CHUNK_FREE(info, chunknum))
+					ret = mopts.chunk_canaries ?
+					    info->bits[info->offset + chunknum] :
+					    sz;
+			}
+			if (ret == 0)
+				ret = 1;
+		}
+		obm_unlock_pool(pool);
+	}
+	return ret;
+}
+
+static size_t
+obm_zone_size(malloc_zone_t *zone, const void *p)
+{
+	(void)zone;
+	return obm_zone_owned(p);
+}
+
+static void *
+obm_zone_malloc(malloc_zone_t *zone, size_t size)
+{
+	(void)zone;
+	return OBM_NAME(malloc)(size);
+}
+
+static void *
+obm_zone_calloc(malloc_zone_t *zone, size_t nmemb, size_t size)
+{
+	(void)zone;
+	return OBM_NAME(calloc)(nmemb, size);
+}
+
+static void *
+obm_zone_valloc(malloc_zone_t *zone, size_t size)
+{
+	(void)zone;
+	return OBM_NAME(valloc)(size);
+}
+
+static void
+obm_zone_free(malloc_zone_t *zone, void *p)
+{
+	(void)zone;
+	obm_free(p);
+}
+
+/* libmalloc passes the size it got from size(): free() checks enough. */
+static void
+obm_zone_free_definite_size(malloc_zone_t *zone, void *p, size_t size)
+{
+	(void)zone;
+	(void)size;
+	obm_free(p);
+}
+
+static void *
+obm_zone_realloc(malloc_zone_t *zone, void *p, size_t size)
+{
+	(void)zone;
+	return obm_realloc(p, size);
+}
+
+static void *
+obm_zone_memalign(malloc_zone_t *zone, size_t alignment, size_t size)
+{
+	void *p;
+
+	(void)zone;
+	return OBM_NAME(posix_memalign)(&p, alignment, size) == 0 ? p : NULL;
+}
+
+static unsigned
+obm_zone_batch_malloc(malloc_zone_t *zone, size_t size, void **results,
+    unsigned n)
+{
+	unsigned i;
+
+	(void)zone;
+	for (i = 0; i < n; i++)
+		if ((results[i] = OBM_NAME(malloc)(size)) == NULL)
+			break;
+	return i;
+}
+
+static void
+obm_zone_batch_free(malloc_zone_t *zone, void **p, unsigned n)
+{
+	unsigned i;
+
+	(void)zone;
+	for (i = 0; i < n; i++)
+		obm_free(p[i]);
+}
+
+static boolean_t
+obm_zone_claimed_address(malloc_zone_t *zone, void *p)
+{
+	(void)zone;
+	return obm_zone_owned(p) != 0;
+}
+
+/* nothing is given back on request, and the zone is never destroyed */
+static size_t
+obm_zone_pressure_relief(malloc_zone_t *zone, size_t goal)
+{
+	(void)zone;
+	(void)goal;
+	return 0;
+}
+
+static void
+obm_zone_destroy(malloc_zone_t *zone)
+{
+	(void)zone;
+}
+
+/*
+ * Introspection (heap tools, statistics) is not offered: the block list
+ * would hand out where every allocation is.
+ *
+ * Fork: libSystem's fork() runs its own child hooks first (libmalloc's,
+ * then libc's, libdispatch's, ...), and they allocate; pthread_atfork()
+ * handlers run last.  A child handler registered there came too late:
+ * the child had already used a pool that was busy at the fork ("recursive
+ * call", fork_threads).  libmalloc calls every zone's force_lock() just
+ * before the fork system call, force_unlock() in the parent and
+ * reinit_lock() in the child before anyone else: those are the library's
+ * fork handlers here, in place of pthread_atfork().
+ *
+ * And here prepare takes every pool lock, as OpenBSD (and libmalloc, for
+ * its own zones) do, instead of setting busy pools aside in the child:
+ * the other threads keep running while xnu copies the address space, so
+ * the child's copy of a pool descriptor and of its busy flag can come
+ * from different moments (found: a pool idle by its flag, but with a
+ * thread inside by the descriptor).  Holding the locks is safe here, as
+ * it is not elsewhere (OBM FIX #4): libmalloc's step is the last before
+ * the system call, after libc's and every handler that may allocate, and
+ * a thread inside the allocator waits on no lock of libc's, so it always
+ * finishes.  The child re-initialises every pool lock
+ * (obm_atfork_child()); with all of them held no pool was busy.
+ *
+ * But PureDarwin's libSystem (unlike Apple's, which runs them first)
+ * runs the program's pthread_atfork() prepare handlers after libmalloc's
+ * step, and its parent handlers before libmalloc's parent step: a
+ * handler that allocates then runs with every lock held by its own
+ * thread (fork_handlers_allocate; libmalloc's own zones trap there).
+ * The forking thread is marked as holding them (obm_fork_owner), and
+ * allocates without locking: no other thread can be inside a pool.
+ */
+static kern_return_t
+obm_zone_enumerator(task_t task, void *context, unsigned type_mask,
+    vm_address_t zone_address, memory_reader_t reader,
+    vm_range_recorder_t recorder)
+{
+	(void)task;
+	(void)context;
+	(void)type_mask;
+	(void)zone_address;
+	(void)reader;
+	(void)recorder;
+	return KERN_SUCCESS;
+}
+
+static size_t
+obm_zone_good_size(malloc_zone_t *zone, size_t size)
+{
+	(void)zone;
+	return size;
+}
+
+static boolean_t
+obm_zone_check(malloc_zone_t *zone)
+{
+	(void)zone;
+	return 1;
+}
+
+static void
+obm_zone_print(malloc_zone_t *zone, boolean_t verbose)
+{
+	(void)zone;
+	(void)verbose;
+}
+
+static void
+obm_zone_log(malloc_zone_t *zone, void *address)
+{
+	(void)zone;
+	(void)address;
+}
+
+static void
+obm_zone_fork_prepare(malloc_zone_t *zone)
+{
+	int i;
+
+	(void)zone;
+	/* in a signal handler that interrupted malloc: its pool is mid-way */
+	if (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))
+		wrterror(NULL, "fork() called while malloc was active (from "
+		    "a signal handler?)");
+	obm_mutex_lock(&obm_init_lock);
+	for (i = 0; i < OBM_MAX_POOLS; i++)
+		obm_mutex_lock(&obm_mutexes[i].s.m);
+	obm_tset(obm_fork_owner, 1);
+}
+
+static void
+obm_zone_fork_parent(malloc_zone_t *zone)
+{
+	int i;
+
+	(void)zone;
+	obm_tset(obm_fork_owner, 0);
+	for (i = OBM_MAX_POOLS - 1; i >= 0; i--)
+		obm_mutex_unlock(&obm_mutexes[i].s.m);
+	obm_mutex_unlock(&obm_init_lock);
+}
+
+static void
+obm_zone_fork_child(malloc_zone_t *zone)
+{
+	(void)zone;
+	obm_tset(obm_fork_owner, 0);
+	obm_atfork_child();
+}
+
+static void
+obm_zone_statistics(malloc_zone_t *zone, malloc_statistics_t *stats)
+{
+	(void)zone;
+	memset(stats, 0, sizeof(*stats));
+}
+
+static boolean_t
+obm_zone_locked(malloc_zone_t *zone)
+{
+	(void)zone;
+	return 0;
+}
+
+/* Read-only: function pointers are a target for whoever corrupts memory. */
+static const struct malloc_introspection_t obm_zone_introspect = {
+	.enumerator =		obm_zone_enumerator,
+	.good_size =		obm_zone_good_size,
+	.check =		obm_zone_check,
+	.print =		obm_zone_print,
+	.log =			obm_zone_log,
+	.force_lock =		obm_zone_fork_prepare,
+	.force_unlock =		obm_zone_fork_parent,
+	.statistics =		obm_zone_statistics,
+	.zone_locked =		obm_zone_locked,
+	.reinit_lock =		obm_zone_fork_child,	/* version 9 and up */
+};
+
+static const malloc_zone_t obm_zone = {
+	.size =			obm_zone_size,
+	.malloc =		obm_zone_malloc,
+	.calloc =		obm_zone_calloc,
+	.valloc =		obm_zone_valloc,
+	.free =			obm_zone_free,
+	.realloc =		obm_zone_realloc,
+	.destroy =		obm_zone_destroy,
+	.zone_name =		"obsdmalloc",
+	.batch_malloc =		obm_zone_batch_malloc,
+	.batch_free =		obm_zone_batch_free,
+	.introspect =		(struct malloc_introspection_t *)
+				    (uintptr_t)&obm_zone_introspect,
+	.version =		10,	/* up to claimed_address */
+	.memalign =		obm_zone_memalign,
+	.free_definite_size =	obm_zone_free_definite_size,
+	.pressure_relief =	obm_zone_pressure_relief,
+	.claimed_address =	obm_zone_claimed_address,
+};
+
+/*
+ * A program linked with the library calls its free(), realloc() and
+ * malloc_usable_size() directly, not through libmalloc, which would find
+ * the block's zone: a block of another zone (made before the library's
+ * set-up, or by a zone the program created) must go back to its own.
+ * NULL for the library's blocks, and for pointers no zone claims, which
+ * the library then diagnoses.  The zone's own entry points come from
+ * libmalloc, which has already done this, so they skip it.
+ */
+static malloc_zone_t *
+obm_zone_other(const void *p)
+{
+	vm_address_t *zones;
+	malloc_zone_t *z;
+	unsigned int i, n;
+
+	if (p == NULL)
+		return NULL;
+	/*
+	 * Not malloc_zone_from_ptr(): it asks the library's zone first, and
+	 * obm_zone_size() locks every pool in turn: on every free(), it
+	 * nearly doubled threads_stress's time.  The other zones' size()
+	 * is cheap, and a pointer none of them claims is the library's to
+	 * find (or diagnose).
+	 */
+	if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &n) !=
+	    KERN_SUCCESS)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		z = (malloc_zone_t *)zones[i];
+		if (z != &obm_zone && z->size(z, p) != 0)
+			return z;
+	}
+	return NULL;
+}
+
+/*
+ * Register the zone and make it the default.  libmalloc has no call for
+ * that, but unregistering a zone moves the last one into its place: so
+ * the zone in front is unregistered and registered again (to the back)
+ * until the library's is in front, as jemalloc does.
+ */
+static void
+obm_zone_register(void)
+{
+	malloc_zone_t *z = (malloc_zone_t *)(uintptr_t)&obm_zone, *front;
+	vm_address_t *zones;
+	unsigned int n, i;
+
+	malloc_zone_register(z);
+	for (i = 0; i < 16; i++) {
+		zones = NULL;
+		n = 0;
+		if (malloc_get_all_zones(mach_task_self(), NULL, &zones,
+		    &n) != KERN_SUCCESS || n == 0)
+			break;
+		front = (malloc_zone_t *)zones[0];
+		if (front == z)
+			return;
+		malloc_zone_unregister(front);
+		malloc_zone_register(front);
+	}
+	wrterror(NULL, "cannot make obsdmalloc the default malloc zone");
+}
+#endif /* OBM_MALLOC_ZONE */

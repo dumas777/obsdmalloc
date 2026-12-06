@@ -1,8 +1,12 @@
 /*
  * The functions only the library provides (the OpenBSD extensions, C23's
  * free_sized/free_aligned_sized), and those some C libraries lack
- * (pvalloc: musl; memalign and malloc_usable_size: NetBSD), for the test
- * programs.  From here on their names call through pointers, set when the
+ * (pvalloc: musl; memalign and malloc_usable_size: NetBSD; reallocarray:
+ * Darwin), for the test
+ * programs.  And aligned_alloc: Darwin's libSystem checks its arguments
+ * itself (C11: the size a multiple of the alignment) before any malloc
+ * zone sees the call, so a program calling it by name gets libSystem's
+ * rules, not the library's (OBM FIX: any size).  From here on their names call through pointers, set when the
  * program starts.  Include this after every system header and every other
  * declaration of these functions.
  *
@@ -35,6 +39,8 @@ void	*malloc_conceal(size_t);
 void	*calloc_conceal(size_t, size_t);
 void	 freezero(void *, size_t);
 void	*recallocarray(void *, size_t, size_t, size_t);
+void	*reallocarray(void *, size_t, size_t);
+void	*aligned_alloc(size_t, size_t);
 void	*pvalloc(size_t);
 void	 free_sized(void *, size_t);
 void	 free_aligned_sized(void *, size_t, size_t);
@@ -65,6 +71,8 @@ static void	*(*ext_malloc_conceal)(size_t);
 static void	*(*ext_calloc_conceal)(size_t, size_t);
 static void	 (*ext_freezero)(void *, size_t);
 static void	*(*ext_recallocarray)(void *, size_t, size_t, size_t);
+static void	*(*ext_reallocarray)(void *, size_t, size_t);
+static void	*(*ext_aligned_alloc)(size_t, size_t);
 static void	*(*ext_pvalloc)(size_t);
 static void	 (*ext_free_sized)(void *, size_t);
 static void	 (*ext_free_aligned_sized)(void *, size_t, size_t);
@@ -84,6 +92,8 @@ ext_resolve(void)
 	EXT_RESOLVE(calloc_conceal);
 	EXT_RESOLVE(freezero);
 	EXT_RESOLVE(recallocarray);
+	EXT_RESOLVE(reallocarray);
+	EXT_RESOLVE(aligned_alloc);
 	EXT_RESOLVE(pvalloc);
 	EXT_RESOLVE(free_sized);
 	EXT_RESOLVE(free_aligned_sized);
@@ -95,6 +105,8 @@ ext_resolve(void)
 #define calloc_conceal		(*ext_calloc_conceal)
 #define freezero		(*ext_freezero)
 #define recallocarray		(*ext_recallocarray)
+#define reallocarray		(*ext_reallocarray)
+#define aligned_alloc		(*ext_aligned_alloc)
 #define pvalloc			(*ext_pvalloc)
 #define free_sized		(*ext_free_sized)
 #define free_aligned_sized	(*ext_free_aligned_sized)

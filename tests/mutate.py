@@ -80,7 +80,7 @@ MUTANTS = [
 	    madvise(p, len, MADV_DONTDUMP) != 0) {''', '\tif (0) {')],
      'runner:conceal_nodump', []),
     ('recursion', 'obsdmalloc.c',
-     [('''	if (obm_held & bit)
+     [('''	if (obm_tget(obm_held) & bit)
 		wrterror(''', '''	if (0)
 		wrterror(''')],
      'runner:signal_reentry', []),
@@ -277,8 +277,8 @@ MUTANTS = [
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
     ('cancel_in_error', 'obsdmalloc.c',
-     [('\t(void)obm_disable_cancel();\n\tif (in_error++ == 0) {',
-       '\tif (in_error++ == 0) {')],
+     [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
+       '\tobm_tset(obm_in_error, in_error + 1);')],
      'runner:cancel_during_error', []),
     ('conf_writable', 'obsdmalloc.c',
      [('\t    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {', '\t    0) {')],
@@ -307,20 +307,20 @@ MUTANTS = [
      [('ofree(&d, ptr, 0, 1, sz);', 'ofree(&d, ptr, 0, 1, sz + 1);')], 'fuzz', []),
     # OBM FIX (#11): usable size must be what realloc keeps
     ('usable_page_slack', 'obsdmalloc.c',
-     [('			ret = REQSIZE(r, sz);\n',
-       '			ret = PAGEROUND(sz) - mopts.malloc_guard;\n')],
+     [('		*usable = REQSIZE(r, sz);\n',
+       '		*usable = PAGEROUND(sz) - mopts.malloc_guard;\n')],
      'runner:usable_realloc,usable_realloc_R,usable_realloc_G', []),
     ('usable_move_slack', 'obsdmalloc.c',
-     [('			ret = sz - mopts.malloc_guard;\n',
-       '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
+     [('		*usable = sz - mopts.malloc_guard;\n',
+       '		*usable = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'runner:usable_realloc,usable_realloc_R', []),
     # ... and the fuzzer must find the same bugs on its own
     ('fuzz_usable_page_slack', 'obsdmalloc.c',
-     [('			ret = REQSIZE(r, sz);\n',
-       '			ret = PAGEROUND(sz) - mopts.malloc_guard;\n')], 'fuzz', []),
+     [('		*usable = REQSIZE(r, sz);\n',
+       '		*usable = PAGEROUND(sz) - mopts.malloc_guard;\n')], 'fuzz', []),
     ('fuzz_usable_move_slack', 'obsdmalloc.c',
-     [('			ret = sz - mopts.malloc_guard;\n',
-       '			ret = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
+     [('		*usable = sz - mopts.malloc_guard;\n',
+       '		*usable = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'fuzz', []),
     # security over portability: no set-ID test, no OBSDMALLOC_OPTIONS
     ('setugid_guess', 'obsdmalloc.c',
@@ -335,6 +335,60 @@ MUTANTS = [
      [('#ifdef OBM_EXT_LINKED\n#ifdef __cplusplus',
        '#if 1\n#ifdef __cplusplus'),
       ('#endif /* OBM_EXT_LINKED */', '#endif')], 'ext_refs', []),
+]
+
+# The malloc zone (OBM_MALLOC_ZONE: Darwin) is compiled nowhere else, so
+# these mutants cannot be checked here: "make mutate" only makes sure each
+# still applies (matches exactly once).  They are run on Darwin by a
+# driver that builds each one, as for MUTANTS, and runs the named tests
+# there ("runner:": the library inserted with DYLD_INSERT_LIBRARIES).
+# Every one was caught there on 2026-12-06 (PureDarwin 26.5, arm64).
+ZONE_MUTANTS = [
+    # size() claims every pointer: libSystem's free() hands another
+    # zone's block to the library, which aborts on it
+    ('zone_claims_all', 'obsdmalloc.c',
+     [('\t\tobm_unlock_pool(pool);\n\t}\n\treturn ret;\n}',
+       '\t\tobm_unlock_pool(pool);\n\t}\n\treturn 1;\n}')],
+     'runner:zone_foreign', []),
+    # a pointer in a pool but not to a live block (and a zero-size block)
+    # is left to libmalloc, which aborts with its own report, not the
+    # library's diagnostics
+    ('zone_bogus_unclaimed', 'obsdmalloc.c',
+     [('\t\t\tret = 1;\n\t\t\tif (sz > MALLOC_MAXCHUNK) {',
+       '\t\t\tif (sz > MALLOC_MAXCHUNK) {'),
+      ('\t\t\tif (ret == 0)\n\t\t\t\tret = 1;\n', '')],
+     'runner:free_interior_chunk,zone_malloc_size', []),
+    # the library's own free() no longer returns other zones' blocks
+    ('zone_other_none', 'obsdmalloc.c',
+     [('\tif (p == NULL)\n\t\treturn NULL;\n\t/*\n\t * Not malloc_zone_from_ptr()',
+       '\tif (1)\n\t\treturn NULL;\n\t/*\n\t * Not malloc_zone_from_ptr()')],
+     'static:zone_foreign', []),
+    # registered, but left behind the system's zone
+    ('zone_not_first', 'obsdmalloc.c',
+     [('\t\tif (front == z)\n\t\t\treturn;', '\t\tif (1)\n\t\t\treturn;')],
+     'runner:zone_default,libc_uses_us', []),
+    # fork() without the pool locks held
+    ('zone_fork_nolocks', 'obsdmalloc.c',
+     [('\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n\t\tobm_mutex_lock(&obm_mutexes[i].s.m);\n'
+       '\tobm_tset(obm_fork_owner, 1);',
+       '\tobm_tset(obm_fork_owner, 1);'),
+      ('\tfor (i = OBM_MAX_POOLS - 1; i >= 0; i--)\n'
+       '\t\tobm_mutex_unlock(&obm_mutexes[i].s.m);\n', '')],
+     'static:fork_threads', []),
+    # the forking thread takes the locks it holds again
+    ('zone_fork_owner_locks', 'obsdmalloc.c',
+     [('\tif (!obm_fork_holds())\n\t\tobm_mutex_lock(',
+       '\tif (1)\n\t\tobm_mutex_lock(')],
+     'static:fork_handlers_allocate', []),
+    # abort() from a thread with a cancellation request pending
+    ('zone_abort_cancelled', 'obsdmalloc.c',
+     [('\t\t(void)kill(getpid(), SIGABRT);\n', '\t\t;\n')],
+     'runner:cancel_during_error', []),
+    # _Thread_local per-thread variables: the loader mallocs their block
+    ('zone_tls', 'obm_port.h',
+     [('#if OBM_MALLOC_ZONE\n#define OBM_TSD_KEYS\t\t1',
+       '#if 0\n#define OBM_TSD_KEYS\t\t1')],
+     'runner:threads_stress', []),
 ]
 
 
@@ -468,6 +522,8 @@ def check(name, path, edits, how, extra):
 def main():
     only = os.environ.get('MUTANTS', '').split() or sys.argv[1:]
     os.makedirs(OUT, exist_ok=True)
+    for name, path, edits, how, extra in ZONE_MUTANTS:
+        mutated(name, path, edits)		# exits if it no longer applies
     missed = 0
     for name, path, edits, how, extra in MUTANTS:
         if only and name not in only:

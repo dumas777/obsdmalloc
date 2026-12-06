@@ -1,6 +1,6 @@
 # obsdmalloc
 
-OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD, NetBSD, DragonFly BSD and Solaris.  Load it into any program with `LD_PRELOAD`, or link it in.
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD, NetBSD, DragonFly BSD and Solaris, and in part on Darwin.  Load it into any program with `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on Darwin), or link it in.
 
 Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
@@ -46,6 +46,13 @@ You need:
 **Portability.** Nothing depends on the system's name. What headers define (dump exclusion, wipe-on-fork, mmap's no-replace flag, PaX's `PROT_MPROTECT`) is tested with `#ifdef`. Functions no header reveals (`issetugid`, `getauxval`, the program's name, `arc4random`) are probed by the build, which prints what it found (`obm_config.h: ISSETUGID=1 GETAUXVAL=0 ...`). Whatever is missing has a portable fallback, unless the fallback would be less secure: on a system with neither `issetugid()` nor `getauxval(AT_SECURE)`, `OBSDMALLOC_OPTIONS` is ignored, with a note, because the library cannot tell a set-user-ID program apart. `make test` runs the suite against a build that has been told nothing about the system it runs on, to keep it so.
 
 musl works out of the box: the library brings its own `arc4random` and list macros.
+
+**Darwin** (libSystem; run on PureDarwin 26.5 arm64 only, not on Apple's macOS). libSystem calls its own `malloc` directly, so replacing the symbol would miss its own allocations. Instead, the library registers itself as a malloc zone and makes it the default zone when it starts, so every allocation that goes through libSystem comes from obsdmalloc, libSystem's own included. Build with the page size of the machine (`make OBM_PAGE_SHIFT=14` for 16 KiB pages on arm64); `libobsdmalloc.so` is a Mach-O dylib despite its name. Load it with `DYLD_INSERT_LIBRARIES` (on macOS, SIP and the hardened runtime ignore that variable for system programs and hardened apps). Some things work differently there:
+- libSystem checks the arguments of `aligned_alloc` itself, before any zone sees the call, so programs that call it get C11's rule (the size must be a multiple of the alignment), not obsdmalloc's (any size).
+- `free()` of memory that belongs to no zone (the stack, an `mmap`ed page) is caught by libmalloc, which aborts with its own report in the system log. obsdmalloc's message does not appear.
+- Blocks allocated before the library starts (by the loader and libSystem's set-up) stay in the system's zone and are freed there.
+- Heap tools that inspect zones (`leaks`, `heap`, `malloc_history`) see nothing in the zone: it offers no introspection, because that would hand out where every block is.
+- The exports rest on visibility alone: Mach-O linkers take no version script.
 
 Where the C library has no stack-protector support of its own (Solaris: it is in libssp), the build links the shared library with `-fstack-protector-strong`, which adds libssp. A program that links `libobsdmalloc.a` there needs the same flag (or `-lssp`).
 
@@ -157,7 +164,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. Not yet run on aarch64 with glibc, or 16K/64K-page kernels.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on aarch64 with glibc, on 64K-page kernels, or on Apple's macOS.
 
 ## Acknowledgements
 

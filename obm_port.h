@@ -103,6 +103,15 @@
 #if __has_include(<sys/syscall.h>)
 #include <sys/syscall.h>		/* SYS_mseal (Linux 6.10+) */
 #endif
+#if __has_include(<sys/random.h>)
+#include <sys/random.h>		/* getentropy: here, not unistd.h (Darwin) */
+#endif
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>		/* malloc zones (Darwin), see below */
+#if __has_include(<mach/mach_init.h>)
+#include <mach/mach_init.h>		/* mach_task_self() */
+#endif
+#endif
 #endif
 #include <sys/stat.h>
 #include <errno.h>
@@ -222,6 +231,44 @@ int main(void) { return 0; }
  */
 #define OBM_TLS			_Thread_local \
 				__attribute__((__tls_model__("initial-exec")))
+
+/* ------------------------------------------------------------------ */
+/* The C library's malloc                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Where the C library's malloc() is a list of zones (Darwin's libmalloc,
+ * which <malloc/malloc.h> declares), defining malloc() is not enough:
+ * libSystem calls its own malloc() directly (strdup, getline, stdio's
+ * buffers), and that hands every request to the default zone.  The
+ * library then registers a zone of its own and moves it to the front
+ * (obm_zone_register() in obsdmalloc.c), preloaded or linked in.  Not in
+ * the OBM_PREFIX builds, which leave the system's malloc in place.
+ */
+#if defined(MALLOC_PTR_IN_USE_RANGE_TYPE) && !defined(OBM_PREFIX)
+#define OBM_MALLOC_ZONE		1
+#if !defined(mach_task_self)	/* an SDK without <mach/mach_init.h> */
+extern mach_port_t	mach_task_self_;
+#define mach_task_self()	mach_task_self_
+#endif
+#else
+#define OBM_MALLOC_ZONE		0
+#endif
+
+/*
+ * Where the library is a malloc zone, it cannot use _Thread_local (OBM_TLS)
+ * either: the loader allocates a thread's _Thread_local block with malloc
+ * the first time the thread touches it, which from inside malloc recursed
+ * until the stack ran out (the first allocation of every new thread).
+ * Its per-thread variables then live in pthread keys: thread-specific
+ * data is kept in the thread's own structure, never allocated.  See
+ * OBM_THREAD_VAR in obsdmalloc.c.
+ */
+#if OBM_MALLOC_ZONE
+#define OBM_TSD_KEYS		1
+#else
+#define OBM_TSD_KEYS		0
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Page size                                                          */

@@ -45,3 +45,5 @@ __pycache__/
 /obm_probe_static.out
 /obm_exports.map
 /obm_ldprobe.map
+# debug info clang writes beside Mach-O programs (Darwin)
+*.dSYM/

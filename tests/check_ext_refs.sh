@@ -4,7 +4,7 @@
 # with dlsym (tests/obm_ext.h).  A strong reference does not link where
 # libc lacks the function (NetBSD has neither malloc_usable_size, which
 # its <malloc.h> declares but only jemalloc's __je_malloc_usable_size
-# exists, nor memalign).  A weak one links, but fails elsewhere: FreeBSD's
+# exists, nor memalign; Darwin has no reallocarray).  A weak one links, but fails elsewhere: FreeBSD's
 # linker resolves it to 0 in a program that is not PIE, and Solaris'
 # loader cannot fit the preloaded address into the 32-bit relocation
 # non-PIC code uses for it ("R_AMD64_32 ... does not fit").
@@ -17,7 +17,7 @@
 p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 NM=${NM:-nm}
 ext="malloc_usable_size memalign pvalloc free_sized free_aligned_sized
-freezero recallocarray malloc_conceal calloc_conceal"
+freezero recallocarray reallocarray malloc_conceal calloc_conceal"
 rc=0
 bad=
 

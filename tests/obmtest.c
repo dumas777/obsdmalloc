@@ -34,12 +34,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__has_include)
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>	/* malloc zones (Darwin's libmalloc) */
+#if __has_include(<mach/mach_init.h>)
+#include <mach/mach_init.h>	/* mach_task_self, for its zone list */
+#else	/* an SDK without it (PureDarwin's): what it declares */
+extern mach_port_t	mach_task_self_;
+#define mach_task_self()	mach_task_self_
+#endif
+#endif
+#endif
 #include "../obsdmalloc.h"
 
 /* Not declared by every C library. */
 void	*pvalloc(size_t);
 void	*valloc(size_t);
-void	*reallocarray(void *, size_t, size_t);
 void	 free_sized(void *, size_t);
 void	 free_aligned_sized(void *, size_t, size_t);
 /*
@@ -1076,8 +1086,11 @@ t_free_large_interior(void)
 static void
 t_free_moved_interior(void)
 {
-	/* between half a page and a page: shifted towards the page end */
-	char *p = malloc(3000);
+	/*
+	 * between half a page and a page: shifted towards the page end (a
+	 * size, not 3000: that is a chunk where pages are 16K)
+	 */
+	char *p = malloc((size_t)sysconf(_SC_PAGESIZE) * 3 / 4);
 
 	free(p - 16);
 }
@@ -2607,9 +2620,10 @@ t_realloc_large_interior_shrink(void)
 static void
 t_realloc_large_interior_moved(void)
 {
-	char *p = malloc(3000);			/* moved to the page's end */
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	char *p = malloc(pg * 3 / 4);		/* moved to the page's end */
 
-	(void)realloc(p + 16, 3500);
+	(void)realloc(p + 16, pg * 7 / 8);
 }
 
 /*
@@ -2902,6 +2916,89 @@ t_libc_uses_us(void)
 	fclose(f);
 }
 
+#ifdef MALLOC_PTR_IN_USE_RANGE_TYPE
+/*
+ * Where the C library's malloc is a set of zones (Darwin's libmalloc),
+ * the library is the default zone, the first in the list: that is what
+ * makes libc's own allocations (strdup, getline, stdio) its.
+ */
+static void
+t_zone_default(void)
+{
+	vm_address_t *zones = NULL;
+	unsigned int n = 0;
+	char *s = strdup("zone");
+	malloc_zone_t *z;
+
+	CHECK(s != NULL);
+	z = malloc_zone_from_ptr(s);
+	CHECK(z != NULL && z->zone_name != NULL &&
+	    strcmp(z->zone_name, "obsdmalloc") == 0);
+	CHECK(malloc_get_all_zones(mach_task_self(), NULL, &zones, &n) ==
+	    KERN_SUCCESS && n > 0);
+	CHECK((malloc_zone_t *)zones[0] == z);
+	free(s);
+}
+
+/*
+ * A block of another zone (one made before the library's, or by the
+ * program) must still go back to that zone: the library's size() answers
+ * 0 for every pointer that is not in its pools, never aborts.  And a
+ * program linked with the library calls its free() and realloc()
+ * directly, not through libmalloc: those must send such a block back too.
+ */
+static void
+t_zone_foreign(void)
+{
+	malloc_zone_t *other = malloc_create_zone(0, 0);
+	char *p, *q, *page;
+	int x = 0;
+
+	CHECK(other != NULL);
+	p = malloc_zone_malloc(other, 100);
+	CHECK(p != NULL && malloc_zone_from_ptr(p) == other);
+	CHECK(malloc_size(p) >= 100);
+	/* the library's own functions, called directly, must not abort */
+	CHECK(malloc_usable_size(p) == malloc_size(p));
+	memset(p, 'a', 100);
+	q = realloc(p, 5000);
+	CHECK(q != NULL && malloc_zone_from_ptr(q) == other && q[99] == 'a');
+	free(q);
+	/* not allocated at all: no zone claims them */
+	CHECK(malloc_size(&x) == 0);
+	page = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(page != MAP_FAILED);
+	CHECK(malloc_size(page) == 0 && malloc_size(page + 4096) == 0);
+	munmap(page, 1 << 16);
+	malloc_destroy_zone(other);
+}
+
+/*
+ * malloc_size() is what malloc_usable_size() reports, but never 0 for a
+ * block of the library's own: libmalloc takes 0 to mean "not this zone's",
+ * and free(malloc(0)) would then go astray.
+ */
+static void
+t_zone_malloc_size(void)
+{
+	static const size_t sizes[] = { 0, 1, 15, 16, 17, 100, 1000, 2048,
+	    5000, 8192, 20000, 100000, 1000000 };
+	size_t i, u;
+	void *p;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		p = malloc(sizes[i]);
+		CHECK(p != NULL);
+		u = malloc_usable_size(p);
+		CHECK(u >= sizes[i]);
+		CHECK(malloc_size(p) == (u ? u : 1));
+		CHECK(malloc_good_size(sizes[i]) >= sizes[i]);
+		free(p);
+	}
+}
+#endif /* MALLOC_PTR_IN_USE_RANGE_TYPE */
+
 /* ... so a double free of libc-allocated memory is caught as well. */
 static void
 t_libc_double_free(void)
@@ -3002,6 +3099,18 @@ struct test {
 
 #define OPT(o)	"OBSDMALLOC_OPTIONS=" o
 
+/*
+ * free() of memory that is in no malloc zone (Darwin's libmalloc) does not
+ * reach the library: libmalloc finds no zone for the pointer and aborts
+ * by itself, with its report in the system log, not on stderr.  So there
+ * only the abort is checked.
+ */
+#ifdef MALLOC_PTR_IN_USE_RANGE_TYPE
+#define NOT_HEAP(msg)	NULL
+#else
+#define NOT_HEAP(msg)	msg
+#endif
+
 /* OBM_TEST_OPTIONS, read by main() */
 static char base_opts[64];
 
@@ -3094,15 +3203,15 @@ static const struct test tests[] = {
 	{ "free_misaligned_chunk", t_free_misaligned_chunk, NULL, E_ABORT,
 	    "modified chunk-pointer" },
 	{ "free_stack",		t_free_stack,		NULL,	E_ABORT,
-	    "bogus pointer" },
+	    NOT_HEAP("bogus pointer") },
 	{ "free_page0",		t_free_page0,		NULL,	E_ABORT,
-	    "bogus pointer" },
+	    NOT_HEAP("bogus pointer") },
 	{ "free_large_interior", t_free_large_interior,	NULL,	E_ABORT,
 	    "bogus pointer" },
 	{ "free_moved_interior", t_free_moved_interior,	NULL,	E_ABORT,
 	    "bogus" },
 	{ "free_mmap_pointer",	t_free_mmap_pointer,	NULL,	E_ABORT,
-	    "bogus pointer" },
+	    NOT_HEAP("bogus pointer") },
 	{ "alloc_after_destructor", t_alloc_after_destructor, NULL, E_OK, NULL },
 	{ "exit_while_busy",	t_exit_while_busy,	NULL,	E_OK, NULL },
 	{ "usable_size_freed",	t_usable_size_freed,	NULL,	E_ABORT,
@@ -3155,6 +3264,11 @@ static const struct test tests[] = {
 	    E_ABORT, "not aligned" },
 	{ "realloc_zero",	t_realloc_zero,		NULL,	E_OK, NULL },
 	{ "libc_uses_us",	t_libc_uses_us,		NULL,	E_OK, NULL },
+#ifdef MALLOC_PTR_IN_USE_RANGE_TYPE
+	{ "zone_default",	t_zone_default,		NULL,	E_OK, NULL },
+	{ "zone_foreign",	t_zone_foreign,		NULL,	E_OK, NULL },
+	{ "zone_malloc_size",	t_zone_malloc_size,	NULL,	E_OK, NULL },
+#endif
 	{ "libc_double_free",	t_libc_double_free,	NULL,	E_ABORT,
 	    "double free" },
 	{ "short_lived_threads", t_short_lived_threads,	NULL,	E_OK, NULL },
@@ -3389,7 +3503,7 @@ run_one(const char *self, const struct test *t)
 		break;
 	case E_ABORT:
 		ok = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT &&
-		    has_msg(out, t->msg, pid);
+		    (t->msg == NULL || has_msg(out, t->msg, pid));
 		break;
 	default:
 		ok = WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV ||

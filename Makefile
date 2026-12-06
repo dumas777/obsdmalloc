@@ -104,6 +104,13 @@ OBM_EXPORT_LDFLAGS != echo '{ global: obm_x; local: *; };' > obm_ldprobe.map; \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && \
 		    { echo "$$f -Wl,--version-script=obm_exports.map"; break; }; \
 		done; rm -f obm_ldprobe.map obm_ldprobe.out
+# The shared library's own name: -h (ELF linkers), else -install_name
+# (Mach-O: Darwin's ld64 and ld64.lld have no -h).
+OBM_SONAME_LDFLAG != for f in -Wl,-h, -Wl,-install_name,; do \
+		    echo 'int obm_x;' | $(CC) $(LDFLAGS) -shared -fPIC \
+		    $${f}obm_x -x c -o obm_ldprobe.out - >/dev/null 2>&1 && \
+		    { echo "$$f"; break; }; \
+		done; rm -f obm_ldprobe.out
 LIBS =		-lpthread $(HARDEN_LINK)
 # A library built for pages larger than 4K gets its segments aligned to
 # that size, where the linker takes -z max-page-size.  Otherwise a
@@ -167,7 +174,7 @@ libobsdmalloc.a: $(OBJS)
 libobsdmalloc.so.$(SOVERSION): $(OBJS) obm_exports.map
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
 	    $(OBM_EXPORT_LDFLAGS) -shared \
-	    -Wl,-h,libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
+	    $(OBM_SONAME_LDFLAG)libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
 
 libobsdmalloc.so: libobsdmalloc.so.$(SOVERSION)
 	ln -sf libobsdmalloc.so.$(SOVERSION) $@
@@ -193,13 +200,26 @@ obm_exports.map: Makefile
 # they run with LD_PRELOAD, the way the library is meant to be used.
 # -fno-builtin stops the compiler from optimising malloc/free pairs away.
 
+# The tests overflow blocks on purpose: a fortified C library would stop
+# them before the allocator could (Darwin's headers fortify by default
+# when optimising: canary_uniform_overwrite died in __memset_chk).
 TEST_CFLAGS =	-std=gnu11 -fno-builtin -Wall -D_GNU_SOURCE -D_DEFAULT_SOURCE \
-		-D__EXTENSIONS__
+		-D__EXTENSIONS__ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 # dlsym() is in libdl before glibc 2.34; link it wherever it exists
 TEST_DL !=	echo 'int main(void) { return 0; }' | $(CC) -x c - -ldl \
 		    -o obm_ldprobe.out >/dev/null 2>&1 && echo -ldl; \
 		rm -f obm_ldprobe.out
 TEST_LIBS =	-lpthread $(TEST_DL) $(HARDEN_LINK)
+# The suite refers weakly to the test hooks, which only the static suites
+# link.  ELF linkers leave such a reference at 0; Mach-O's refuses it
+# unless told to leave undefined symbols to the loader (which binds a
+# missing weak one to 0 as well).  Empty wherever the plain link works.
+OBM_WEAK_PROG =	printf 'int obm_w(void);\n\043pragma weak obm_w\nint main(void) { return obm_w ? obm_w() : 0; }\n'
+TEST_WEAK_LDFLAGS != $(OBM_WEAK_PROG) | $(CC) $(LDFLAGS) -x c - \
+		    -o obm_ldprobe.out >/dev/null 2>&1 || \
+		    { f=-Wl,-undefined,dynamic_lookup; $(OBM_WEAK_PROG) | \
+		    $(CC) $(LDFLAGS) $$f -x c - -o obm_ldprobe.out \
+		    >/dev/null 2>&1 && echo $$f; }; rm -f obm_ldprobe.out
 TEST_CONF =	tests/obmtest.conf
 # The test builds read no options file: the unit tests expect the
 # defaults, and the machine's /etc/obsdmalloc.conf (the owner's has
@@ -279,15 +299,15 @@ tests/libobm_pattern.so: $(SRCS)
 	    tests/obm_random_pattern.o $(LIBS)
 
 tests/obmtest: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/obmtest.c \
-	    $(TEST_LIBS)
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
+	    tests/obmtest.c $(TEST_LIBS)
 
 # The suite as a program that is not PIE (FreeBSD's default), where weak
 # references to the library's own functions resolve to 0 at link time:
 # tests/obm_ext.h must still find them in the preloaded library.
 tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie -o $@ \
-	    tests/obmtest.c $(TEST_LIBS)
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie \
+	    $(TEST_WEAK_LDFLAGS) -o $@ tests/obmtest.c $(TEST_LIBS)
 
 # the same suite with the library linked in: static replacement
 # The test hooks (obm_test_*) exist only in this archive, never in the
@@ -634,6 +654,7 @@ clean:
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
 	    tests/libobm_hooks.a tests/log-*.txt
+	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
