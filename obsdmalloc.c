@@ -519,7 +519,8 @@ obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
  * and leave its contents alone.  With none, 0 makes the address only a
  * hint.  -DOBM_NO_NOREPLACE forces that case (for testing).
  */
-#if defined(MAP_EXCL) || defined(MAP_FIXED_NOREPLACE)
+#if !defined(OBM_NO_NOREPLACE) && \
+    (defined(MAP_EXCL) || defined(MAP_FIXED_NOREPLACE))
 static int
 obm_noreplace_works(int flags)
 {
