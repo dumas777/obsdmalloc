@@ -76,31 +76,41 @@ static atomic_int obm_atfork_pending;
  * (OBM_TSD_KEYS, see obm_port.h); a key holds a word, so the type must
  * fit in one.  Keys are made on first use, from whichever thread gets
  * there first.
+ *
+ * Without a lock: the first use may come while the threads library is
+ * not ready (obm_threads_ready(), OBM FIX #21), when no lock may be taken
+ * (static_self_allocs).  Each racing thread makes a key; the one that
+ * claims the slot (made: 0 -> 1) publishes it (made = 2), the others
+ * delete theirs and wait for that one store.
  */
 #if OBM_TSD_KEYS
-static pthread_mutex_t obm_tsd_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static void
 obm_tsd_make(pthread_key_t *key, atomic_int *made)
 {
 	static const char msg[] = "obsdmalloc: pthread_key_create failed\n";
+	pthread_key_t k;
+	int expect = 0;
 
-	pthread_mutex_lock(&obm_tsd_lock);
-	if (!atomic_load_explicit(made, memory_order_relaxed)) {
-		if (pthread_key_create(key, NULL) != 0) {
-			/* nothing else can report it: that needs these */
-			(void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
-			abort();
-		}
-		atomic_store_explicit(made, 1, memory_order_release);
+	if (pthread_key_create(&k, NULL) != 0) {
+		/* nothing else can report it: that needs these */
+		(void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+		abort();
 	}
-	pthread_mutex_unlock(&obm_tsd_lock);
+	if (atomic_compare_exchange_strong_explicit(made, &expect, 1,
+	    memory_order_acq_rel, memory_order_acquire)) {
+		*key = k;
+		atomic_store_explicit(made, 2, memory_order_release);
+		return;
+	}
+	(void)pthread_key_delete(k);
+	while (atomic_load_explicit(made, memory_order_acquire) != 2)
+		sched_yield();
 }
 
 static inline uintptr_t
 obm_tsd_get(pthread_key_t *key, atomic_int *made)
 {
-	if (!atomic_load_explicit(made, memory_order_acquire))
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
 		obm_tsd_make(key, made);
 	return (uintptr_t)pthread_getspecific(*key);
 }
@@ -108,7 +118,7 @@ obm_tsd_get(pthread_key_t *key, atomic_int *made)
 static inline void
 obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
 {
-	if (!atomic_load_explicit(made, memory_order_acquire))
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
 		obm_tsd_make(key, made);
 	(void)pthread_setspecific(*key, (void *)v);
 }
