@@ -44,6 +44,8 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 #                         tests/obm_ext.h, then tests/check_ext_refs.sh
 #        "env_failclosed" tests/check_env_failclosed.sh against the mutant
 #                         (built with NOSETUGID: no set-ID test available)
+#        "prefix"         the mutant built with -DOBM_PREFIX, linked with
+#                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
@@ -359,6 +361,12 @@ MUTANTS = [
     ('setugid_silent', 'obsdmalloc.c',
      [('\t\t\t\tif (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)\n',
        '\t\t\t\tif (0)\n')], 'env_failclosed', NOSETUGID),
+    # the Darwin zone commit's helper name: it is the public free() once
+    # OBM_PREFIX renames them, and the sanitizer builds did not compile
+    ('prefix_clash', 'obsdmalloc.c',
+     [('static void\nobm_free_own(void *ptr)\n',
+       '#define obm_free_own obm_free\nstatic void\nobm_free(void *ptr)\n')],
+     'prefix', []),
     # preloaded tests must link where libc lacks these (NetBSD)
     ('ext_linked_refs', 'tests/obm_ext.h',
      [('#ifdef OBM_EXT_LINKED\n#ifdef __cplusplus',
@@ -495,9 +503,38 @@ def ext_refs(name, path, edits):
     return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0
 
 
+def prefix(name, path, edits):
+    """The mutant built with -DOBM_PREFIX and run under tests/fuzz_ops.c,
+    as tests/fuzz_ops_prefix.  Caught if it fails, or if the library
+    does not compile there for a clash of names; any other build error
+    is a broken mutant and stops the run."""
+    mut = os.path.join(OUT, '%s-%s' % (name, path))
+    open(mut, 'w').write(mutated(name, path, edits))
+    objs = []
+    for f in ('obsdmalloc.c', 'obm_random.c'):
+        src = mut if f == path else os.path.join(REPO, f)
+        o = os.path.join(OUT, '%s-prefix-%s.o' % (name, f[:-2]))
+        r = subprocess.run(CC + LIB_FLAGS + ['-DOBM_PREFIX', '-c', src,
+                           '-o', o], cwd=REPO, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode != 0:
+            if 'redefinition of' in r.stdout:
+                return True
+            sys.exit('mutant %s: does not build with -DOBM_PREFIX:\n%s'
+                     % (name, r.stdout))
+        objs.append(o)
+    exe = os.path.join(OUT, name + '-fuzz_ops_prefix')
+    sh(CC + TEST_FLAGS + ['-DOBM_PREFIX', '-o', exe, 'tests/fuzz_ops.c'] +
+       objs + ['-lpthread'])
+    crash = os.path.join(OUT, name + '-crash.bin')
+    return run([exe, '-j', '2', '-t', '2', '-o', crash]) != 0
+
+
 def check(name, path, edits, how, extra):
     if how == 'ext_refs':
         return ext_refs(name, path, edits)
+    if how == 'prefix':
+        return prefix(name, path, edits)
     if how.startswith('static:'):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':

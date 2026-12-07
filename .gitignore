@@ -19,6 +19,7 @@ core
 /tests/fuzz_ops_san
 /tests/fuzz_ops_tsan
 /tests/fuzz_ops_libfuzzer
+/tests/fuzz_ops_prefix
 /tests/random_test
 /tests/random_test_fallback
 /tests/suid

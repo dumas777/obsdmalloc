@@ -3039,8 +3039,14 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	}
 }
 
+/*
+ * free() for this allocator's own pointers (obm_realloc_own() below is
+ * realloc()'s): the public functions pass other zones' pointers on
+ * first, on Darwin.  Never name these obm_<standard name>: with
+ * -DOBM_PREFIX that is the public function (tests/fuzz_ops_prefix).
+ */
 static void
-obm_free(void *ptr)
+obm_free_own(void *ptr)
 {
 	struct dir_info *d;
 	int saved_errno = errno;
@@ -3075,7 +3081,7 @@ OBM_NAME(free)(void *ptr)
 		return;
 	}
 #endif
-	obm_free(ptr);
+	obm_free_own(ptr);
 }
 
 OBM_EXPORT void
@@ -3318,7 +3324,7 @@ done:
 }
 
 static void *
-obm_realloc(void *ptr, size_t size)
+obm_realloc_own(void *ptr, size_t size)
 {
 	struct dir_info *d;
 	void *r;
@@ -3339,7 +3345,7 @@ OBM_NAME(realloc)(void *ptr, size_t size)
 	if (z != NULL)
 		return malloc_zone_realloc(z, ptr, size);
 #endif
-	return obm_realloc(ptr, size);
+	return obm_realloc_own(ptr, size);
 }
 
 /*
@@ -4268,7 +4274,7 @@ static void
 obm_zone_free(malloc_zone_t *zone, void *p)
 {
 	(void)zone;
-	obm_free(p);
+	obm_free_own(p);
 }
 
 /* libmalloc passes the size it got from size(): free() checks enough. */
@@ -4277,14 +4283,14 @@ obm_zone_free_definite_size(malloc_zone_t *zone, void *p, size_t size)
 {
 	(void)zone;
 	(void)size;
-	obm_free(p);
+	obm_free_own(p);
 }
 
 static void *
 obm_zone_realloc(malloc_zone_t *zone, void *p, size_t size)
 {
 	(void)zone;
-	return obm_realloc(p, size);
+	return obm_realloc_own(p, size);
 }
 
 static void *
@@ -4316,7 +4322,7 @@ obm_zone_batch_free(malloc_zone_t *zone, void **p, unsigned n)
 
 	(void)zone;
 	for (i = 0; i < n; i++)
-		obm_free(p[i]);
+		obm_free_own(p[i]);
 }
 
 static boolean_t

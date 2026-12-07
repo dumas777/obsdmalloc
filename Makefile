@@ -421,6 +421,16 @@ tests/fuzz_ops: tests/fuzz_ops.c tests/obm_ext.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/fuzz_ops.c \
 	    $(TEST_LIBS)
 
+# The fuzzer linked with the library built as the sanitizer builds are
+# (-DOBM_PREFIX), without a sanitizer: the one test build with the
+# prefix, so "make test" fails where it no longer compiles.  Before it,
+# the Darwin zone code's own obm_free() and obm_realloc() clashed with
+# the prefixed free() and realloc(), and only "make fuzz" could show it.
+tests/fuzz_ops_prefix: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX $(LDFLAGS) -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) \
+	    $(LIBS)
+
 # The allocator's random numbers, as this build gets them (obm_random.o is
 # empty when they come from libc).  The _fallback copy is the embedded
 # generator with the fork detection used where the kernel cannot wipe
@@ -481,7 +491,7 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check \
-		tests/spawn_test tests/spawn_control
+		tests/spawn_test tests/spawn_control tests/fuzz_ops_prefix
 # Options users set (an administrator's /etc/obsdmalloc.conf): the suite
 # once with every security option on (S = CFGJ, no cache; U), tests that
 # check a default skipped; and a short fuzz under each set.  make fuzz
@@ -582,6 +592,10 @@ test: all $(TESTS) $(TEST_SOS)
 	    then printf '%-24s ok\n' fuzz_ops_$$o; \
 	    else printf '%-24s FAIL\n' fuzz_ops_$$o; rc=1; fi; \
 	done; \
+	if ./tests/fuzz_ops_prefix -j 2 -t 2 \
+	    -o tests/fuzz-crash-prefix.bin >/dev/null 2>&1; \
+	then printf '%-24s ok\n' fuzz_ops_prefix; \
+	else printf '%-24s FAIL\n' fuzz_ops_prefix; rc=1; fi; \
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
