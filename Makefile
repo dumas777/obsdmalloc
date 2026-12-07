@@ -10,10 +10,15 @@
 #   (both toolchains are supported equally; CC, CXX, AR, NM, LDFLAGS
 #    can be overridden)
 #   make fuzz         op-sequence fuzzer under ASan+UBSan, FUZZ_SECS per
-#                     option set (glibc; musl has no ASan)
-#   make tsan         the threaded fuzzer under ThreadSanitizer
+#                     option set.  musl too (Alpine: gcc as is, clang
+#                     with the compiler-rt package); where LeakSanitizer
+#                     cannot start (a sandbox without ptrace), run with
+#                     ASAN_OPTIONS=detect_leaks=0
+#   make tsan         the threaded fuzzer under ThreadSanitizer (on musl
+#                     clang only: gcc's runtime aborts in any threaded
+#                     program with initial-exec TLS)
 #   make fuzz-libfuzzer CC=clang     coverage-guided (clang only: gcc has
-#                     no libFuzzer)
+#                     no libFuzzer; on Alpine it needs compiler-rt)
 #   make mutate       break each protection in turn (tests/mutate.py) and
 #                     check that a test notices; needs python3
 #   make install      PREFIX=/usr/local, DESTDIR supported
