@@ -14,11 +14,14 @@
 #                     with the compiler-rt package); where LeakSanitizer
 #                     cannot start (a sandbox without ptrace), run with
 #                     ASAN_OPTIONS=detect_leaks=0
-#   make tsan         the threaded fuzzer under ThreadSanitizer (on musl
+#   make tsan         the threaded fuzzer under ThreadSanitizer,
+#                     FUZZ_M_SECS with the default options, then
+#                     FUZZ_SECS under m (see the target) (on musl
 #                     clang only: gcc's runtime aborts in any threaded
 #                     program with initial-exec TLS)
 #   make fuzz-libfuzzer CC=clang     coverage-guided (clang only: gcc has
-#                     no libFuzzer; on Alpine it needs compiler-rt)
+#                     no libFuzzer; on Alpine it needs compiler-rt);
+#                     split as make tsan is
 #   make mutate       break each protection in turn (tests/mutate.py) and
 #                     check that a test notices; needs python3
 #   make install      PREFIX=/usr/local, DESTDIR supported
@@ -641,6 +644,7 @@ SAN =		-U_FORTIFY_SOURCE -fsanitize=address,undefined \
 		-fno-sanitize-recover=all \
 		-fno-omit-frame-pointer
 FUZZ_SECS =	30
+FUZZ_M_SECS =	20
 FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
 PREFIX_SRCS =	obsdmalloc.c obm_random.c
 
@@ -663,17 +667,32 @@ tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	    -U_FORTIFY_SOURCE -DOBM_PREFIX \
 	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
 
+# Option M (random placement) only for FUZZ_M_SECS: TSan maps shadow
+# memory for every region the program maps and never unmaps it, and
+# scattered regions' shadow never merges, so under M the process gains
+# about 1,100 mappings a second until vm.max_map_count (65530 on Linux)
+# stops TSan's own mmap (ENOMEM, about 50 s in; without TSan the fuzzer
+# stays near 2,300).  The rest of the run is under m; any options in
+# OBSDMALLOC_OPTIONS apply to both parts.
 tsan: tests/fuzz_ops_tsan
-	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
+	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_M_SECS)
+	OBSDMALLOC_OPTIONS="$${OBSDMALLOC_OPTIONS}m" \
+	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
 	    $(OBM_CFLAGS) -U_FORTIFY_SOURCE -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
 	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
 
+# The same split as make tsan, for ASan's shadow: under M, RSS grew by
+# about 25 MB per 1,000 inputs and passed libFuzzer's 2 GB limit after
+# about 80,000 (75 s); under m, 377 MB after 200,000.  The library
+# alone, replaying the corpus without sanitizers, levels off at 48 MB.
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 	mkdir -p tests/corpus
-	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
+	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_M_SECS) tests/corpus
+	OBSDMALLOC_OPTIONS="$${OBSDMALLOC_OPTIONS}m" \
+	    ./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
 
 # --- install -------------------------------------------------------------
 
