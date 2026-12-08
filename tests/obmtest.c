@@ -2311,25 +2311,37 @@ t_mmap_scattered(void)
  * up, just above that space, and a range from 4 GiB up to the kernel's mappings put
  * every mapping in it, where a program's sbrk() would run out early.
  * FreeBSD 15 also places the main stack low (kern.elf64.aslr.stack), so
- * the stack cannot mark the top of the address space either.
+ * the stack cannot mark the top of the address space either.  The growth
+ * space is the stack's size limit below it, the hard one where finite (a
+ * program may raise its soft one to it), else the soft one, else the
+ * 512 MiB the library assumes.  Until 2026-12-07 only the stack's own
+ * address was checked (mutant randmap_stack_growth).
  */
 static void
 t_static_randmap_range(void)
 {
 	extern char end;
 	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end, d1 = 0;
-	uintptr_t cap = (uintptr_t)1 << 40;
+	uintptr_t cap = (uintptr_t)1 << 40, s0 = (uintptr_t)512 << 20;
 	struct rlimit rl;
 
 	free(malloc(1));	/* set up (a static DragonFly program waits) */
 	obm_test_randmap_range(r);
 	CHECK(r[1] != 0);		/* there must be one */
 	CHECK(r[0] < r[1]);
-	if (r[0] <= here && here < r[1])
-		fprintf(stderr, "range %#lx..%#lx holds the stack at %#lx\n",
-		    (unsigned long)r[0], (unsigned long)r[1],
-		    (unsigned long)here);
-	CHECK(!(r[0] <= here && here < r[1]));
+	if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
+			s0 = (uintptr_t)rl.rlim_max;
+		else if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < cap)
+			s0 = (uintptr_t)rl.rlim_cur;
+	}
+	s0 = here > s0 ? here - s0 : 0;
+	if (!(r[1] <= s0 || r[0] > here))
+		fprintf(stderr, "range %#lx..%#lx overlaps the stack at %#lx "
+		    "or its growth space from %#lx\n", (unsigned long)r[0],
+		    (unsigned long)r[1], (unsigned long)here,
+		    (unsigned long)s0);
+	CHECK(r[1] <= s0 || r[0] > here);
 #if OBM_HAVE_SBRK
 	d0 = (uintptr_t)sbrk(0);	/* the break: Linux puts it past end */
 	d1 = d0 + ((uintptr_t)4 << 30);	/* no finite limit: 4 GiB */

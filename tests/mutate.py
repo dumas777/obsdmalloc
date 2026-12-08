@@ -217,6 +217,15 @@ MUTANTS = [
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
       ('\tif (here >= lo && here < hi) {', '\tif (0) {')],
      'static:static_randmap_range', []),
+    # The stack itself kept out of the range, but not the space it grows
+    # into (OBM FIX #15): the range ends 4 MiB below it, less than any
+    # stack limit.  As above, the range is moved above the kernel's
+    # mappings so that Linux shows it.
+    ('randmap_stack_growth', 'obsdmalloc.c',
+     [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
+      ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
+       '\t\t\thi = here - ((uintptr_t)4 << 20);')],
+     'static:static_randmap_range', []),
     # The data segment's growth space (brk) in the range: NetBSD aarch64
     # puts programs at 8 GiB, Linux PIE ones high.
     ('randmap_data_in_range', 'obsdmalloc.c',
