@@ -1561,24 +1561,60 @@ t_fork_threads(void)
 }
 
 
-#if defined(__linux__)
-/* Address space in use, from /proc/self/statm, in bytes. */
+/*
+ * Address space in use, in bytes, on any system that enforces RLIMIT_AS
+ * on mmap(): the smallest soft limit under which one more page can still
+ * be mapped, less that page, found by bisection.  Before, the test read
+ * /proc/self/statm and so ran only on Linux, and nothing checked OBM FIX
+ * (#1) on NetBSD, the system it was made for, or anywhere else
+ * (2026-12-07).  Returns 0 where the limit cannot be set or is not
+ * enforced (a page still maps under a one-page limit).  Nothing else may
+ * map memory meanwhile: the test is single-threaded.
+ */
 static size_t
 vm_size(void)
 {
-	unsigned long pages = 0;
-	FILE *f = fopen("/proc/self/statm", "r");
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), lo, hi, mid;
+	struct rlimit old, rl;
+	void *q;
 
-	CHECK(f != NULL);
-	CHECK(fscanf(f, "%lu", &pages) == 1);
-	fclose(f);
-	return pages * (size_t)sysconf(_SC_PAGESIZE);
+	if (getrlimit(RLIMIT_AS, &old) != 0)
+		return 0;
+	rl = old;
+	lo = 1;				/* in pages: fails here, ... */
+	hi = ((size_t)1 << 46) / pg;	/* ... maps here */
+	if (old.rlim_cur != RLIM_INFINITY && old.rlim_cur / pg < hi)
+		hi = (size_t)(old.rlim_cur / pg);
+	rl.rlim_cur = (rlim_t)lo * pg;
+	if (setrlimit(RLIMIT_AS, &rl) != 0)
+		return 0;
+	q = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (q != MAP_FAILED) {		/* not enforced */
+		munmap(q, pg);
+		CHECK(setrlimit(RLIMIT_AS, &old) == 0);
+		return 0;
+	}
+	while (hi - lo > 1) {
+		mid = lo + (hi - lo) / 2;
+		rl.rlim_cur = (rlim_t)mid * pg;
+		CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+		q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (q != MAP_FAILED) {
+			munmap(q, pg);
+			hi = mid;
+		} else
+			lo = mid;
+	}
+	CHECK(setrlimit(RLIMIT_AS, &old) == 0);
+	return (hi - 1) * pg;
 }
 
 /*
  * OBM FIX (#1): growing a large block in place maps the pages after it.
- * Without a flag that refuses to replace a mapping (NetBSD, and the
- * tests' libobm_hintonly.so), the address is only a hint, and when
+ * Without a flag that refuses to replace a mapping (NetBSD, Solaris, and
+ * the tests' libobm_hintonly.so), the address is only a hint, and when
  * something is already mapped there the kernel puts the pages
  * elsewhere.  Those pages leaked, on every such realloc.  Run with the
  * page cache off ('<<<<<<<'), so freed blocks are really unmapped.
@@ -1591,13 +1627,17 @@ t_realloc_hint_no_leak(void)
 
 	free(malloc(sz));
 	before = vm_size();
+	if (before == 0) {
+		fprintf(stderr, "RLIMIT_AS is not enforced here: "
+		    "realloc_hint_no_leak checks nothing\n");
+		return;
+	}
 	for (i = 0; i < 200; i++) {
 		unsigned char *p = malloc(sz), *s, *q;
 
 		CHECK(p != NULL);
 		/* occupy the page right after the block, if it is free */
-		s = mmap(p + sz, pg, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+		s = map_at(p + sz, pg);
 		fill(p, sz, 9);
 		q = realloc(p, 2 * sz);
 		CHECK(q != NULL && check_fill(q, sz, 9));
@@ -1608,7 +1648,6 @@ t_realloc_hint_no_leak(void)
 	/* 200 leaks would be 12.5 MiB */
 	CHECK(vm_size() < before + 2 * 1024 * 1024);
 }
-#endif
 
 /* ------------------------------------------------ random bytes */
 
@@ -3464,10 +3503,8 @@ static const struct test tests[] = {
 	    "double free" },
 	{ "short_lived_threads", t_short_lived_threads,	NULL,	E_OK, NULL },
 	{ "tsd_destructors",	t_tsd_destructors,	NULL,	E_OK, NULL },
-#if defined(__linux__)
 	{ "realloc_hint_no_leak", t_realloc_hint_no_leak, OPT("<<<<<<<"),
 	    E_OK, NULL },
-#endif
 	{ "fork_handlers_allocate", t_fork_handlers_allocate, NULL, E_OK, NULL },
 	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
 	{ "no_false_sharing",	t_no_false_sharing,	NULL,	E_OK, NULL },
