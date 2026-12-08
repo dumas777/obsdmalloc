@@ -11,7 +11,8 @@ once, so a mutant that no longer applies fails loudly instead of silently
 testing nothing).  The mutated
 library is built in tests/mutants/, and the named check must FAIL against
 it.  Run from the top of the checkout after "make all" and the test
-programs (the Makefile target does that).  CC, CFLAGS and OBM_PAGE_SHIFT
+programs (the Makefile target does that).  CC, CFLAGS, OBM_PAGE_SHIFT and
+TEST_DL (the Makefile's probe: "-ldl" where libdl exists, else empty)
 come from the environment.
 """
 import os
@@ -23,6 +24,9 @@ REPO = os.getcwd()
 OUT = os.path.join(REPO, 'tests', 'mutants')
 CC = shlex.split(os.environ.get('CC', 'cc'))
 PAGE_SHIFT = os.environ.get('OBM_PAGE_SHIFT', '12')
+# NetBSD has no libdl (dlopen is in libc): "-ldl" there failed to link
+# (2026-12-07).  Unset (run by hand): -ldl, as before.
+TEST_DL = shlex.split(os.environ.get('TEST_DL', '-ldl'))
 LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              '-fno-strict-aliasing', '-fno-builtin',
              '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO,
@@ -493,13 +497,16 @@ def ext_refs(name, path, edits):
     open(src, 'w').write(open(os.path.join(REPO, 'tests', 'obmtest.c')).read())
     exe = os.path.join(OUT, name + '-obmtest')
     r = subprocess.run(CC + TEST_FLAGS + ['-I' + os.path.join(REPO, 'tests'),
-                       '-o', exe, src, '-lpthread', '-ldl'],
+                       '-o', exe, src, '-lpthread'] + TEST_DL,
                        cwd=REPO, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, universal_newlines=True)
     if r.returncode != 0:
-        # GNU ld, lld; Solaris ld ("ld: fatal: symbol referencing errors")
-        if ('undefined reference' in r.stdout or 'undefined symbol' in r.stdout
-                or 'symbol referencing errors' in r.stdout):
+        # GNU ld, lld; Solaris ld ("ld: fatal: symbol referencing errors").
+        # Only for a library-only function, which no libc has: an
+        # undefined dlsym (a missing -ldl) must not pass as caught.
+        if (('undefined reference' in r.stdout or 'undefined symbol' in r.stdout
+                or 'symbol referencing errors' in r.stdout)
+                and 'malloc_conceal' in r.stdout):
             return True
         sys.exit('mutant %s: obmtest.c does not build:\n%s' % (name, r.stdout))
     return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0

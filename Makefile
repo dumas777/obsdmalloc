@@ -618,7 +618,7 @@ MUTANTS ?=
 mutate: all tests/obmtest tests/conf_test tests/opts_global \
 	    tests/pagesize_test tests/fuzz_ops tests/early_abort.so
 	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
-	    MUTANTS="$(MUTANTS)" \
+	    TEST_DL="$(TEST_DL)" MUTANTS="$(MUTANTS)" \
 	    $(PYTHON) tests/mutate.py
 
 gnu-test:
