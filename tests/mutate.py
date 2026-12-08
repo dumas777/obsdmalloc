@@ -497,7 +497,9 @@ def ext_refs(name, path, edits):
                        cwd=REPO, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, universal_newlines=True)
     if r.returncode != 0:
-        if 'undefined reference' in r.stdout or 'undefined symbol' in r.stdout:
+        # GNU ld, lld; Solaris ld ("ld: fatal: symbol referencing errors")
+        if ('undefined reference' in r.stdout or 'undefined symbol' in r.stdout
+                or 'symbol referencing errors' in r.stdout):
             return True
         sys.exit('mutant %s: obmtest.c does not build:\n%s' % (name, r.stdout))
     return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0
