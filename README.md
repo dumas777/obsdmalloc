@@ -92,15 +92,23 @@ Behaviour differs from glibc's allocator in a few places, as on OpenBSD:
 
 ## Options
 
-The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3)), for example:
-- `S`: all security checks (`CFGJ`, no cache);
-- `C`: canaries after each chunk;
-- `F`: thorough free checks, and freed pages unmapped;
-- `G`: guard pages;
-- `J`/`j`: more or less junk filling;
-- `X`: abort when out of memory;
-- `<` and `>`: a smaller or larger page cache;
-- `+` and `-`: more or fewer pools.
+The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3)). These are all of them; each letter's lowercase form turns it off again (`j` lowers the junk level by one, and `s` undoes all of `S`). The letters are applied in order, so a later one wins.
+
+| Letter | Default | Effect |
+|---|---|---|
+| `C` | off | Canaries: bytes after each chunk, checked when it is freed. |
+| `F` | off | Free checks: freed chunks waiting for reuse are checked for double frees and writes after free. Also turns on `U`. |
+| `G` | off | Guard pages: each allocation of a page or more is followed by an inaccessible page. |
+| `J` | level 1 | More junk filling (levels 0 to 2). At level 1, freed small chunks are filled with junk; level 2 junks more. |
+| `M` | on | Random placement of the allocator's mappings (obsdmalloc's own letter: see below). Off by default on GNU/Hurd. |
+| `R` | off | `realloc()` always moves the block, even when it would fit where it is. |
+| `S` | off | Security auditing: `CFGJ` and no page cache. |
+| `U` | off | Freed pages kept in the page cache are made inaccessible, so a use after free of them crashes. |
+| `X` | off | Abort when out of memory, instead of returning NULL. |
+| `>` / `<` | 64 pages | Double or halve the page cache (at most 256 pages; `<` can bring it to 0). |
+| `+` / `-` | 8 pools | Double or halve the number of pools (2 to 32). |
+
+`S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
 
 One letter is obsdmalloc's own, not OpenBSD's:
 - `M`/`m`: random placement of the allocator's mappings, on by default (except on GNU/Hurd, whose kernel keeps a process's page tables until it exits: there `M` could fill the kernel's own memory map and hang the system; `M` still turns it on, at that risk). OpenBSD's kernel puts every `mmap()` at a random address; Linux and the other BSDs randomise only where the mapping area starts and then pack mappings next to each other, so an overflow off the end of one large block runs into the next, and one leaked address gives away the others. With `M`, obsdmalloc picks random addresses itself, wherever the kernel can map at an exact address without replacing anything (Linux 4.17+, FreeBSD, DragonFly) or honours a hint (NetBSD), and never in the space kept for the stack or the data segment. It costs no measurable speed; page tables grow (about 3% of the memory in use, for a heap of many large blocks), and each large block becomes a mapping of its own. `m` turns it off, for a program that runs into a limit on mappings (Linux: `vm.max_map_count`); when no random address can be had, the kernel places the mapping, so allocations never fail for want of one.
