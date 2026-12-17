@@ -1796,7 +1796,7 @@ omalloc_init(void)
 	mopts.malloc_mutexes = 8;
 	mopts.def_malloc_junk = 1;
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
-	mopts.randmap = OBM_RANDMAP_DEFAULT;	/* M (OBM FIX #22) */
+	mopts.randmap = OBM_RANDMAP_DEFAULT;	/* M (OBM FIX #22, #23) */
 
 	for (i = 0; i < 3; i++) {
 		switch (i) {

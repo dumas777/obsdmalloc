@@ -207,9 +207,20 @@ int main(void) { return 0; }
  * program can see when page tables are freed), so by name, by the
  * owner's decision; decided before the system is forgotten
  * (OBM_TEST_UNKNOWN_OS).  M still turns it on there.
+ *
+ * OBM FIX (#23): off on NetBSD too.  NetBSD 11.1's kernel (amd64)
+ * panicked ("fatal page fault in supervisor mode" in pmap_remove_all(),
+ * from exit) when a process that had used M exited: a page table page
+ * counted more entries than it held, and the exit-time scan, which stops
+ * only on that count, read past its end (2026-12-09: panics 3 and 7
+ * minutes into runs of fork_threads under M, and a reset with no dump
+ * 8 minutes into a third; none in 20 minutes under m or with the
+ * system's malloc).  What corrupts the count was not found, nor
+ * whether NetBSD's other pmaps share it, so off on all of NetBSD, by the
+ * owner's decision.
  */
 #ifndef OBM_RANDMAP_DEFAULT
-#if defined(__gnu_hurd__)
+#if defined(__gnu_hurd__) || defined(__NetBSD__)
 #define OBM_RANDMAP_DEFAULT	0
 #else
 #define OBM_RANDMAP_DEFAULT	1

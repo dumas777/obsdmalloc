@@ -2188,9 +2188,11 @@ t_static_fork_wait_bounded(void)
  * Option M's default, the test's own copy of the rule in obm_port.h
  * (OBM_RANDMAP_DEFAULT): off on GNU/Hurd, where GNU Mach keeps a
  * process's page tables until it exits and random placement used up its
- * kernel map (OBM FIX #22); on everywhere else.
+ * kernel map (OBM FIX #22); off on NetBSD, whose kernel panicked freeing
+ * the page tables of a process that had used it (OBM FIX #23); on
+ * everywhere else.
  */
-#if defined(__gnu_hurd__)
+#if defined(__gnu_hurd__) || defined(__NetBSD__)
 #define WANT_M	"0"
 #else
 #define WANT_M	"1"
@@ -2235,6 +2237,8 @@ t_static_option_letters(void)
 		{ "M",		"0 0 0 0 1 0 0 64 8 1" },
 		{ "m",		"0 0 0 0 1 0 0 64 8 0" },
 		{ "mM",		"0 0 0 0 1 0 0 64 8 1" },
+		/* m must undo M where M is off by default too (Hurd, NetBSD) */
+		{ "Mm",		"0 0 0 0 1 0 0 64 8 0" },
 		{ "Sm",		"1 1 1 1 2 0 0 0 8 0" },
 		{ "ms",		"0 0 0 0 0 0 0 64 8 0" },	/* s: j too */
 	};
@@ -3472,7 +3476,7 @@ static const struct test tests[] = {
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,
 	    "write to free mem" },
 	{ "uaf_large_read_U",	t_uaf_large_read_U,	OPT("U"), E_SEGV, NULL },
-	/* about M: asked for, whatever the default (off on GNU/Hurd) */
+	/* about M: asked for, whatever the default (off on GNU/Hurd, NetBSD) */
 	{ "mmap_scattered",	t_mmap_scattered,	OPT("M"), E_OK, NULL },
 	{ "uaf_big_read_U",	t_uaf_big_read_U,	OPT("U"), E_SEGV, NULL },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
@@ -3578,7 +3582,7 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_self_allocs",	t_static_self_allocs, "OBM_TEST_SELF_ALLOCS=1",
 	    E_OK, NULL },
-	{ "static_randmap_fallback", t_static_randmap_fallback, NULL, E_OK,
+	{ "static_randmap_fallback", t_static_randmap_fallback, OPT("M"), E_OK,
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, OPT("M"), E_OK,
 	    NULL },
