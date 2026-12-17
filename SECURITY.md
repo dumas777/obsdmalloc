@@ -2,7 +2,7 @@
 
 **Scope:** the whole library: `obsdmalloc.c` (OpenBSD malloc.c rev 1.303, adapted), `obm_random.c` (OpenBSD arc4random rev 1.58), `obm_port.h`, the build, and the exported API.
 **Date:** 2026-11-29; portability work 2026-11-30
-**Tested on:** Linux x86_64 in a VM: glibc 2.41 (gcc 14, clang 19) and musl 1.2.6 (gcc 15, clang 22). FreeBSD 15.1 amd64 (bare metal and a VM; gcc and clang: `make test`, `gnu-test`, `llvm-test`), and Firefox and other programs preloaded in a FreeBSD jail. aarch64 Alpine Linux (musl, 4 KiB pages; gcc and clang). On 2026-11-30, after the portability work, in VMs: FreeBSD 15.1 and NetBSD 11.1 amd64 (`gnu-test`, `llvm-test`), DragonFly BSD (gcc 8.3, gcc 14, clang), Solaris 11.4 x86 (gcc with GNU ld; clang: the affected tests); the latest changes only where they apply.
+**Tested on:** Linux x86_64 in a VM: glibc 2.41 (gcc 14, clang 19) and musl 1.2.6 (gcc 15, clang 22). FreeBSD 15.1 amd64 (bare metal and a VM; gcc and clang: `make test`, `gnu-test`, `llvm-test`), and Firefox and other programs preloaded in a FreeBSD jail. aarch64 Alpine Linux (musl, 4 KiB pages; gcc and clang). riscv64 Linux on a SpacemiT X60 board (Sv39, 4 KiB pages; Debian 13 with glibc and Alpine 3.25 with musl, gcc and clang: `gnu-test`, `llvm-test`, `make mutate`, `make fuzz`, `make tsan`, `make fuzz-libfuzzer`; 2026-12-16). On 2026-11-30, after the portability work, in VMs: FreeBSD 15.1 and NetBSD 11.1 amd64 (`gnu-test`, `llvm-test`), DragonFly BSD (gcc 8.3, gcc 14, clang), Solaris 11.4 x86 (gcc with GNU ld; clang: the affected tests); the latest changes only where they apply.
 
 ## Method
 

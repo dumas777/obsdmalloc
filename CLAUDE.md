@@ -1,7 +1,7 @@
 # obsdmalloc: project context
 
 ## What this is
-- OpenBSD's malloc(3) as a replacement for the system malloc (LD_PRELOAD, or linked in), for any modern POSIX system and C library (tested: Linux glibc and musl, FreeBSD, MidnightBSD, NetBSD, DragonFly BSD, Solaris; also meant for the rest). **Priorities: security, then portability, then performance.** Where they conflict, the higher one wins (for example, without a trustworthy set-ID test, OBSDMALLOC_OPTIONS is ignored rather than guessed).
+- OpenBSD's malloc(3) as a replacement for the system malloc (LD_PRELOAD, or linked in), for any modern POSIX system and C library (tested: Linux glibc and musl, on x86_64, aarch64 and riscv64, FreeBSD, MidnightBSD, NetBSD, DragonFly BSD, Solaris; also meant for the rest). **Priorities: security, then portability, then performance.** Where they conflict, the higher one wins (for example, without a trustworthy set-ID test, OBSDMALLOC_OPTIONS is ignored rather than guessed).
 - **Self-contained in four files** (the owner asked for a handful): `obsdmalloc.c`, `obm_random.c`, `obm_port.h`, `obsdmalloc.h`. Do not add an `upstream/` copy of OpenBSD files: the owner said not to keep them. The OpenBSD code is merged and adapted in place. Its copyright notices stay.
   - `obsdmalloc.c` is OpenBSD `lib/libc/stdlib/malloc.c` rev 1.303, with the MALLOC_STATS code removed and the porting layer around it. It also carries the standard functions OpenBSD has elsewhere or lacks (reallocarray, memalign, valloc, pvalloc, malloc_usable_size, free_sized, free_aligned_sized).
   - `obm_random.c` is arc4random.c rev 1.58, arc4random_uniform.c rev 1.3 and chacha_private.h rev 1.3, merged. It is hidden: `obm_arc4random*`.

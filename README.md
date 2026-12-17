@@ -1,6 +1,6 @@
 # obsdmalloc
 
-OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl), FreeBSD, NetBSD, DragonFly BSD and Solaris, and in part on Darwin.  Load it into any program with `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on Darwin), or link it in.
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl; x86_64, aarch64 and riscv64), FreeBSD, NetBSD, DragonFly BSD and Solaris, and in part on Darwin.  Load it into any program with `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on Darwin), or link it in.
 
 Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
@@ -174,7 +174,7 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, and aarch64 Alpine Linux (musl, 4 KiB pages), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on aarch64 with glibc, on 64K-page kernels, or on Apple's macOS.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, aarch64 Alpine Linux (musl, 4 KiB pages), and riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing: the full suites, mutation testing and all the fuzzers), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on aarch64 with glibc, on 64K-page kernels, or on Apple's macOS.
 
 ## Acknowledgements
 
