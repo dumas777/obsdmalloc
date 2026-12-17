@@ -219,19 +219,31 @@ MUTANTS = [
      'static:static_randmap_range', []),
     # The stack itself kept out of the range, but not the space it grows
     # into (OBM FIX #15): the range ends 4 MiB below it, less than any
-    # stack limit.  So that every system shows it, the range is set to
-    # run from half the stack's address to just above it, and the cut
-    # below the stack always acts.  Until 2026-12-16 the range was the
-    # kernel's "maps low" one, from its mappings to the top: on a riscv64
-    # Sv39 board, whose stack and mmap base are randomised by only about
-    # 1 GiB each, the stack lay nearer that range's bottom, or above its
-    # top, in about 1 run of 3, and the mutated line never ran (15 of 40
-    # not caught).  Without the 4 MiB line the test passes with this range.
+    # stack limit.  So that the cut acts on every run, the range is set to
+    # run from above the data segment's space (or half the stack's
+    # address, the higher) to just above the stack, wherever that leaves
+    # room for the stack's growth space; else the real range is kept.
+    # Until 2026-12-16 the range was the kernel's "maps low" one, from its
+    # mappings to the top: on a riscv64 Sv39 board, whose stack and mmap
+    # base are randomised by only about 1 GiB each, the stack lay nearer
+    # that range's bottom, or above its top, in about 1 run of 3, and the
+    # mutated line never ran (15 of 40 not caught).  On FreeBSD 15 amd64
+    # the stack lies just above the data segment's space, so there is no
+    # such room: the mutant is not caught there, as before (a range from
+    # half the stack's address failed the test without the mutation too).
+    # Without the 4 MiB line the test passes with this range.
     ('randmap_stack_growth', 'obsdmalloc.c',
-     [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
-      ('\t\tlo = kmax;\t\t/* the kernel maps low: above it */\n\t\thi = top;\n',
-       '\t\tlo = (here / 2) & ~(wsz - 1);\n'
-       '\t\thi = (here + 4 * wsz) & ~(wsz - 1);\n'),
+     [('\tif (here >= lo && here < hi) {',
+       '\t{\n'
+       '\t\tuintptr_t l = db > here / 2 ? db : here / 2;\n'
+       '\n'
+       '\t\tl = (l + wsz - 1) & ~(wsz - 1);\n'
+       '\t\tif (here > l && here - l > gap + 8 * wsz) {\n'
+       '\t\t\tlo = l;\n'
+       '\t\t\thi = (here + 4 * wsz) & ~(wsz - 1);\n'
+       '\t\t}\n'
+       '\t}\n'
+       '\tif (here >= lo && here < hi) {'),
       ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
        '\t\t\thi = here - ((uintptr_t)4 << 20);')],
      'static:static_randmap_range', []),
