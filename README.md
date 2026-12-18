@@ -1,6 +1,6 @@
 # obsdmalloc
 
-OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl; x86_64, aarch64 and riscv64), FreeBSD, NetBSD, DragonFly BSD and Solaris, and in part on Darwin.  Load it into any program with `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on Darwin), or link it in.
+OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl; x86_64, aarch64, riscv64 and ppc64le), FreeBSD, NetBSD, DragonFly BSD and Solaris, and in part on Darwin.  Load it into any program with `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on Darwin), or link it in.
 
 Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
@@ -67,7 +67,7 @@ Either way, that process-wide generator is only used for seeding. Each pool runs
 
 A C library's arc4random must never call malloc (the allocator calls it with a lock held) and must be safe across fork on its own. `make test` checks both of these for glibc's, by running the whole suite with it where the C library has one.
 
-**Page size.** The allocator is compiled for one page size, and that page size must equal the running kernel's. The Makefile uses the build machine's. aarch64 kernels use 4 KiB, 16 KiB (for example Apple hardware and the Raspberry Pi 5) or 64 KiB pages. When cross-compiling, set it yourself: `make OBM_PAGE_SHIFT=14`. A library built for the wrong page size refuses to run and says why.
+**Page size.** The allocator is compiled for one page size, and that page size must equal the running kernel's. The Makefile uses the build machine's. aarch64 kernels use 4 KiB, 16 KiB (for example Apple hardware and the Raspberry Pi 5) or 64 KiB pages, and ppc64le kernels 4 KiB (Debian 13's) or 64 KiB. When cross-compiling, set it yourself: `make OBM_PAGE_SHIFT=14`. A library built for the wrong page size refuses to run and says why.
 
 ## Use
 
@@ -145,7 +145,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 ## Tests
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 145 tests), five or six times:
+- the main suite (`tests/obmtest.c`, 161 tests), five or six times:
   - preloaded;
   - linked in statically;
   - in a fully static program (`-static`), where the C library can be linked statically;
@@ -161,7 +161,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 74 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 83 mutants) and checks that a test notices; it needs Python 3.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
@@ -174,8 +174,10 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 ## Status
 
 - Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, aarch64 Alpine Linux (musl, 4 KiB pages), and riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing: the full suites, mutation testing and all the fuzzers), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on aarch64 with glibc, on 64K-page kernels, or on Apple's macOS.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, aarch64 Alpine Linux (musl, 4 KiB pages), riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing: the full suites, mutation testing and all the fuzzers), and ppc64le Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a POWER9 virtual machine with 4 KiB pages: the full suites, mutation testing, and the fuzzer under ASan, UBSan and TSan; not libFuzzer, which neither distribution packages for ppc64le), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on aarch64 with glibc, on 64K-page kernels, or on Apple's macOS.
 
 ## Acknowledgements
 
 The allocator is Otto Moerbeek's, with the other authors named in `obsdmalloc.c`: Matthew Dempsky, Damien Miller, and Poul-Henning Kamp, whose phkmalloc it grew out of. The random number generator is by David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt, around D. J. Bernstein's ChaCha. The fixes marked `OTTO FIX` were made in [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc), the earlier side-by-side port of the same malloc.c.
+
+Thanks to the [Oregon State University Open Source Lab](https://osuosl.org/) for allowing me to test the project on the ppc64le platform.
