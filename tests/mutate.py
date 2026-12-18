@@ -253,12 +253,12 @@ MUTANTS = [
      [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n', '')],
      'static:static_randmap_range', []),
     # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
-    # The cap is lowered to 2^46 too, as in libobm_unknownos.so, so that
-    # x86_64 shows it as well.
+    # The cap is lowered to 2^45, so that x86_64 (47-bit) and ppc64 with
+    # 4K pages (46-bit: the kernel maps just under 2^46) show it as well.
     ('randmap_above_cap', 'obsdmalloc.c',
      [('\tif (kmin > top)\n\t\tkmin = top;\n',
        '\tif (kmax >= top)\n\t\treturn;\n')],
-     'runner:mmap_scattered', ['-DOBM_VA_MAX_SHIFT=46']),
+     'runner:mmap_scattered', ['-DOBM_VA_MAX_SHIFT=45']),
     ('seal_options_off', 'obsdmalloc.c',
      [('\t\t\tobm_seal(&malloc_readonly, sizeof(malloc_readonly),\n\t\t\t    PROT_READ);',
        '')],
