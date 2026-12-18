@@ -180,4 +180,4 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 
 The allocator is Otto Moerbeek's, with the other authors named in `obsdmalloc.c`: Matthew Dempsky, Damien Miller, and Poul-Henning Kamp, whose phkmalloc it grew out of. The random number generator is by David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt, around D. J. Bernstein's ChaCha. The fixes marked `OTTO FIX` were made in [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc), the earlier side-by-side port of the same malloc.c.
 
-Thanks to the [Oregon State University Open Source Lab](https://osuosl.org/) for allowing me to test the project on the ppc64le platform.
+Special thanks to the [Oregon State University Open Source Lab](https://osuosl.org/) for allowing me to test this project on their ppc64le platform.  POWER stuff isn't cheap.
