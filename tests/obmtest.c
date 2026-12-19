@@ -1283,21 +1283,21 @@ uaf_read(size_t sz)
 
 	p[0] = 1;
 	free((void *)p);
-	(void)p[4096];			/* must fault */
+	(void)p[sysconf(_SC_PAGESIZE)];	/* must fault */
 }
 
 /* 4 pages: the small-page cache */
 static void
 t_uaf_large_read_U(void)
 {
-	uaf_read(3 * 4096 + 100);
+	uaf_read(3 * (size_t)sysconf(_SC_PAGESIZE) + 100);
 }
 
 /* 64 pages: the big-page cache */
 static void
 t_uaf_big_read_U(void)
 {
-	uaf_read(64 * 4096);
+	uaf_read(64 * (size_t)sysconf(_SC_PAGESIZE));
 }
 
 static void
@@ -2911,14 +2911,15 @@ t_realloc_no_canary_leak(void)
 static void
 t_realloc_no_canary_leak_large(void)
 {
+	size_t n = (size_t)sysconf(_SC_PAGESIZE) + 900;
 	int i;
 
 	for (i = 0; i < 50; i++) {
-		unsigned char *a = malloc(5000), *b;
+		unsigned char *a = malloc(n), *b;
 
-		memset(a, 0, 5000);
-		b = realloc(a, 6000);			/* same two pages */
-		CHECK(b != NULL && no_canary_bytes(b, 5000, 6000));
+		memset(a, 0, n);
+		b = realloc(a, n + 1000);		/* same two pages */
+		CHECK(b != NULL && no_canary_bytes(b, n, n + 1000));
 		free(b);
 	}
 }
@@ -2927,7 +2928,8 @@ t_realloc_no_canary_leak_large(void)
 static void
 t_realloc_no_canary_leak_grow(void)
 {
-	size_t sz = 64 * 1024, n = sz - 100;
+	/* more than one page: a smaller block is moved to its page's end */
+	size_t sz = 16 * (size_t)sysconf(_SC_PAGESIZE), n = sz - 100;
 	int try;
 
 	(void)malloc(1);
