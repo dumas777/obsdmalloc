@@ -304,6 +304,11 @@ MUTANTS = [
        '\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
        '\t\tif (0) {')],
      'runner:recallocarray_same_freed_small,recallocarray_same_freed_large', []),
+    ('recalloc_guard_any_size', 'obsdmalloc.c',
+     [('\t\t    oldsize < (sz - mopts.malloc_guard) / 2 :',
+       '\t\t    PAGEROUND(oldsize + mopts.malloc_guard) <=\n'
+       '\t\t    PAGEROUND(sz) / 2 :')],
+     'runner:recallocarray_too_small_G', []),
     ('aligned_no_canary', 'obsdmalloc.c',
      [('\t\t\tr->req = reqsz + 1;\n\t\t\tfill_canary(p, reqsz, PAGEROUND(pof2));',
        '\t\t\t(void)r;')],

@@ -3450,10 +3450,15 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 		 * the old recorded size, whenever the new size still needs
 		 * more than half of the pages.  Accept every old size such a
 		 * realloc can leave behind; compare in pages, as it does.
+		 * OBM FIX (#24): with guard pages realloc() always records
+		 * the new size, so upstream's stricter test holds.  Counting
+		 * the guard as data let a block of two pages pass with any
+		 * old size.
 		 */
-		if (PAGEROUND(oldsize + mopts.malloc_guard) <=
-		    PAGEROUND(sz) / 2 &&
-		    sz - mopts.malloc_guard != MALLOC_PAGESIZE)
+		if (sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
+		    (mopts.malloc_guard ?
+		    oldsize < (sz - mopts.malloc_guard) / 2 :
+		    PAGEROUND(oldsize) <= PAGEROUND(sz) / 2))
 			wrterror(pool,
 			    "recorded size %zu inconsistent with %zu",
 			    sz - mopts.malloc_guard, oldsize);

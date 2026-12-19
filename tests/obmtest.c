@@ -831,6 +831,20 @@ t_recallocarray_oldsize_too_small(void)
 	(void)recallocarray(p, 100, 75 * pg, 1);
 }
 
+/*
+ * OBM FIX (#24): with guard pages, a block of two pages and its guard
+ * passed for one that realloc() had shrunk in place, which never happens
+ * with guard pages, and any old size was accepted.
+ */
+static void
+t_recallocarray_oldsize_too_small_guard(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	char *p = malloc(pg + 100);
+
+	(void)recallocarray(p, 100, 10 * pg, 1);
+}
+
 static void
 t_freezero(void)
 {
@@ -3438,6 +3452,8 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "recallocarray_after_shrink_F", t_recallocarray_after_shrink,
 	    OPT("F"), E_OK, NULL },
+	{ "recallocarray_after_shrink_G", t_recallocarray_after_shrink,
+	    OPT("G"), E_OK, NULL },
 	{ "memalign_canary_exact", t_memalign_canary_exact, OPT("C"),
 	    E_OK, NULL },
 	{ "memalign_canary_overflow", t_memalign_canary_overflow, OPT("C"),
@@ -3446,6 +3462,8 @@ static const struct test tests[] = {
 	    E_ABORT, "recorded size" },
 	{ "recallocarray_too_small", t_recallocarray_oldsize_too_small, NULL,
 	    E_ABORT, "inconsistent" },
+	{ "recallocarray_too_small_G", t_recallocarray_oldsize_too_small_guard,
+	    OPT("G"), E_ABORT, "inconsistent" },
 	{ "freezero",		t_freezero,		NULL,	E_OK, NULL },
 	{ "freezero_C",		t_freezero,		OPT("C"), E_OK, NULL },
 	{ "conceal",		t_conceal,		NULL,	E_OK, NULL },
