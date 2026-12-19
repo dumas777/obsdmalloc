@@ -41,6 +41,8 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 # name, file, [(old, new), ...], check, extra compiler flags
 # check: "runner:t1,t2"   tests/obmtest -t ..., library preloaded
 #        "static:t1,t2"   tests/obmtest.c linked with the mutant objects
+#        "static_nopie:t1,t2"  the same, then again as a non-PIE program:
+#                         caught if either fails
 #        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
 #        "conf", "pagesize", "opts_global", "exports", "build",
 #        "random", "random_fallback"
@@ -248,10 +250,14 @@ MUTANTS = [
        '\t\t\thi = here - ((uintptr_t)4 << 20);')],
      'static:static_randmap_range', []),
     # The data segment's growth space (brk) in the range: NetBSD aarch64
-    # puts programs at 8 GiB, Linux PIE ones high.
+    # puts programs at 8 GiB, Linux PIE ones high.  On aarch64 Linux PIE
+    # programs load near 0xaaaa00000000, above the range's 2^47 cap, so
+    # the mutated line never acts there (not caught until 2026-12-19).  A
+    # non-PIE program loads low, and the 4 GiB from its break reach past
+    # 4 GiB, where the range starts.
     ('randmap_data_in_range', 'obsdmalloc.c',
      [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n', '')],
-     'static:static_randmap_range', []),
+     'static_nopie:static_randmap_range', []),
     # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
     # The cap is lowered to 2^45, so that x86_64 (47-bit) and ppc64 with
     # 4K pages (46-bit: the kernel maps just under 2^46) show it as well.
@@ -579,7 +585,7 @@ def check(name, path, edits, how, extra):
         return ext_refs(name, path, edits)
     if how == 'prefix':
         return prefix(name, path, edits)
-    if how.startswith('static:'):
+    if how.startswith(('static:', 'static_nopie:')):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
@@ -592,13 +598,21 @@ def check(name, path, edits, how, extra):
         so = shared(name, objs)
         return any(run(['./tests/obmtest', '-t', t], {'LD_PRELOAD': so}) != 0
                    for t in how[7:].split(','))
-    if how.startswith('static:'):
-        exe = os.path.join(OUT, name + '-obmtest')
-        sh(CC + TEST_FLAGS + ['-DOBM_EXT_LINKED', '-o', exe,
-                              'tests/obmtest.c'] + objs +
-           ['-lpthread'])
-        return any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
-                   for t in how[7:].split(','))
+    if how.startswith(('static:', 'static_nopie:')):
+        kind, tests = how.split(':')
+        builds = [('-obmtest', [])]
+        if kind == 'static_nopie':
+            # the flags of the Makefile's tests/obmtest_nopie
+            builds.append(('-obmtest_nopie', ['-fno-pie', '-no-pie']))
+        for tag, flags in builds:
+            exe = os.path.join(OUT, name + tag)
+            sh(CC + TEST_FLAGS + flags + ['-DOBM_EXT_LINKED', '-o', exe,
+                                          'tests/obmtest.c'] + objs +
+               ['-lpthread'])
+            if any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
+                   for t in tests.split(',')):
+                return True
+        return False
     if how == 'fuzz':
         so = shared(name, objs)
         crash = os.path.join(OUT, name + '-crash.bin')
