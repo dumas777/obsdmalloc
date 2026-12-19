@@ -455,12 +455,12 @@ static void
 t_realloc_no_clobber(void)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	size_t sz = 64 * 1024, i;
+	size_t sz = 16 * pg, i;		/* single pages come in batches */
 	unsigned char *p = NULL, *s = MAP_FAILED;
 	int try;
 
 	/*
-	 * Get a sentinel page mapped directly after a fresh 64 KiB block.
+	 * Get a sentinel page mapped directly after a fresh 16-page block.
 	 * Depending on how the kernel lays out mappings, either map the
 	 * sentinel at the block's end, or map it first and hope the next
 	 * block lands right below it.  Failed attempts stay allocated so
@@ -502,7 +502,7 @@ t_realloc_no_clobber(void)
 static void
 t_realloc_grows_in_place(void)
 {
-	size_t sz = 64 * 1024;
+	size_t sz = 16 * (size_t)sysconf(_SC_PAGESIZE);
 	int try;
 
 	(void)malloc(1);	/* allocator metadata exists from here on */
@@ -522,7 +522,7 @@ t_realloc_grows_in_place(void)
 		p = malloc(sz);
 		CHECK(p != NULL);
 		munmap(r + 2 * sz, sz);
-		/* is the next 64 KiB free?  probe by mapping it, then undo */
+		/* are the pages after it free?  probe by mapping, then undo */
 		q = map_at(p + sz, sz);
 		if (q == MAP_FAILED)
 			continue;	/* occupied; leak p and try again */
@@ -825,9 +825,10 @@ t_recallocarray_oldsize_too_big(void)
 static void
 t_recallocarray_oldsize_too_small(void)
 {
-	char *p = malloc(100000);
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	char *p = malloc(25 * pg);	/* many pages, a guard page or not */
 
-	(void)recallocarray(p, 100, 300000, 1);
+	(void)recallocarray(p, 100, 75 * pg, 1);
 }
 
 static void
@@ -2747,6 +2748,12 @@ t_recallocarray_same_stack(void)
  * whole page from its start.  Upstream recorded only the page, so with
  * canaries the slack after the request went unchecked.  Found by review.
  */
+static size_t
+scaled(size_t n)	/* n of 4096 bytes: the same part of a real page */
+{
+	return n * ((size_t)sysconf(_SC_PAGESIZE) / 4096);
+}
+
 static void
 aligned_overflow(size_t al, size_t sz)
 {
@@ -2758,18 +2765,39 @@ aligned_overflow(size_t al, size_t sz)
 	free(p);
 }
 
-static void t_aligned_canary_64_3000(void) { aligned_overflow(64, 3000); }
-static void t_aligned_canary_4096_100(void) { aligned_overflow(4096, 100); }
-static void t_aligned_canary_4096_2100(void) { aligned_overflow(4096, 2100); }
-static void t_aligned_canary_8192_100(void) { aligned_overflow(8192, 100); }
+/* named after their sizes with 4K pages */
+static void
+t_aligned_canary_64_3000(void)
+{
+	aligned_overflow(64, scaled(3000));
+}
+
+static void
+t_aligned_canary_4096_100(void)
+{
+	aligned_overflow(scaled(4096), 100);
+}
+
+static void
+t_aligned_canary_4096_2100(void)
+{
+	aligned_overflow(scaled(4096), scaled(2100));
+}
+
+static void
+t_aligned_canary_8192_100(void)
+{
+	aligned_overflow(scaled(8192), 100);
+}
 
 /* ... and their true size is used everywhere, with canaries on. */
 static void
 t_aligned_canary_sizes(void)
 {
-	static const size_t cases[][2] = {	/* alignment, size */
-		{ 64, 3000 }, { 4096, 100 }, { 4096, 2100 }, { 8192, 100 },
-		{ 4096, 0 }, { 65536, 4000 },
+	const size_t cases[][2] = {		/* alignment, size */
+		{ 64, scaled(3000) }, { scaled(4096), 100 },
+		{ scaled(4096), scaled(2100) }, { scaled(8192), 100 },
+		{ scaled(4096), 0 }, { scaled(65536), scaled(4000) },
 	};
 	size_t i;
 
@@ -2786,7 +2814,7 @@ t_aligned_canary_sizes(void)
 			CHECK(malloc_usable_size(p) >= sz);
 		memset(p, 0x33, malloc_usable_size(p));		/* all usable */
 		fill(p, sz, 6);
-		q = realloc(p, sz + 5000);		/* grows */
+		q = realloc(p, sz + scaled(5000));	/* grows */
 		CHECK(q != NULL && check_fill(q, sz, 6));
 		free(q);
 
@@ -2818,9 +2846,10 @@ static void
 t_aligned_canary_recalloc_big(void)
 {
 	char *p = NULL;
+	size_t sz = scaled(3000);
 
-	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
-	(void)recallocarray(p, 3001, 4000, 1);
+	CHECK(posix_memalign((void **)&p, 64, sz) == 0);
+	(void)recallocarray(p, sz + 1, scaled(4000), 1);
 }
 
 /* realloc() moving the block copies the request, not its canary */
@@ -2828,13 +2857,13 @@ static void
 t_aligned_canary_realloc_no_leak(void)
 {
 	unsigned char *p = NULL, *q;
-	size_t i;
+	size_t sz = scaled(3000), i;
 
-	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
-	memset(p, 0, 3000);
-	q = realloc(p, 20000);			/* a new block */
+	CHECK(posix_memalign((void **)&p, 64, sz) == 0);
+	memset(p, 0, sz);
+	q = realloc(p, scaled(20000));		/* a new block */
 	CHECK(q != NULL);
-	for (i = 3000; i < 3032; i++)
+	for (i = sz; i < sz + 32; i++)
 		CHECK(q[i] == 0 || q[i] == 0xdb || q[i] == 0xdf);
 	free(q);
 }
@@ -2843,9 +2872,10 @@ static void
 t_aligned_canary_free_sized_big(void)
 {
 	char *p = NULL;
+	size_t sz = scaled(3000);
 
-	CHECK(posix_memalign((void **)&p, 64, 3000) == 0);
-	free_sized(p, 3001);		/* more than was asked for */
+	CHECK(posix_memalign((void **)&p, 64, sz) == 0);
+	free_sized(p, sz + 1);		/* more than was asked for */
 }
 
 /*
