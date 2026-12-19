@@ -307,14 +307,15 @@ tests/libobm_pattern.so: $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_pattern.o \
 	    tests/obm_random_pattern.o $(LIBS)
 
-tests/obmtest: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
+tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
 	    tests/obmtest.c $(TEST_LIBS)
 
 # The suite as a program that is not PIE (FreeBSD's default), where weak
 # references to the library's own functions resolve to 0 at link time:
 # tests/obm_ext.h must still find them in the preloaded library.
-tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h obsdmalloc.h
+tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
+	    obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie \
 	    $(TEST_WEAK_LDFLAGS) -o $@ tests/obmtest.c $(TEST_LIBS)
 
@@ -330,6 +331,7 @@ tests/libobm_hooks.a: $(SRCS)
 	$(AR) rcs $@ tests/obsdmalloc_hooks.o tests/obm_random_hooks.o
 
 tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
+	    tests/no_core.h \
 	    tests/libobm_hooks.a obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
@@ -342,6 +344,7 @@ tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 # constructor (DragonFly 6.4, whatever the malloc), the test registers its
 # fork handlers itself (tests/static_atfork_probe.c, run without cores).
 tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
+	    tests/no_core.h \
 	    tests/libobm_hooks.a tests/static_atfork_probe.c
 	@echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) \
 	    -static -x c -o obm_probe_static.out - $(TEST_LIBS) \
@@ -364,11 +367,11 @@ tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	    -static -o $@ tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
 
 # -rdynamic: export malloc_options although no linked library refers to it
-tests/opts_global: tests/opts_global.c obsdmalloc.h
+tests/opts_global: tests/opts_global.c tests/no_core.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -rdynamic -o $@ \
 	    tests/opts_global.c
 
-tests/conf_test: tests/conf_test.c obsdmalloc.h
+tests/conf_test: tests/conf_test.c tests/no_core.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) \
 	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -o $@ tests/conf_test.c
 
@@ -422,7 +425,7 @@ tests/spawnlib.so: tests/spawn_test.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DSPAWN_LIB -fPIC -shared $(LDFLAGS) \
 	    -o $@ tests/spawn_test.c $(HARDEN_LINK)
 
-tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h
+tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h tests/no_core.h
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS) $(CXX_EH_LIBS)
 

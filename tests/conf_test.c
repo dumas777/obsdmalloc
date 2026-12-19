@@ -5,7 +5,6 @@
  * read when the library loads, so each case runs in a freshly exec'd
  * process.
  */
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -17,6 +16,7 @@
 #include <unistd.h>
 
 #include "../obsdmalloc.h"
+#include "no_core.h"
 
 #ifndef OBM_MALLOC_CONF
 #error "build with -DOBM_MALLOC_CONF=\"path\""
@@ -135,10 +135,8 @@ check(const char *name, const char *conf, int expect_abort)
 int
 main(int argc, char *argv[])
 {
-	struct rlimit rl = { 0, 0 };
-
 	if (argc == 2 && strcmp(argv[1], "child") == 0) {
-		setrlimit(RLIMIT_CORE, &rl);
+		no_core();
 		(void)malloc(SIZE_MAX / 2);
 		return 0;		/* returned NULL: no 'X' */
 	}

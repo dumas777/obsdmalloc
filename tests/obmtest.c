@@ -57,6 +57,7 @@ void	 free_aligned_sized(void *, size_t, size_t);
  * (malloc_usable_size, memalign): see obm_ext.h
  */
 #include "obm_ext.h"
+#include "no_core.h"
 #if defined(__has_include)
 #if __has_include("../obm_config.h")
 #include "../obm_config.h"	/* OBM_HAVE_SBRK */
@@ -3863,9 +3864,7 @@ main(int argc, char *argv[])
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
 				/* core dumps from expected aborts are noise */
-				struct rlimit rl = { 0, 0 };
-
-				setrlimit(RLIMIT_CORE, &rl);
+				no_core();
 				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
 				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
 				tests[i].fn();

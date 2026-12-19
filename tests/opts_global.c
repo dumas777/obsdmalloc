@@ -9,7 +9,6 @@
  * linked with -lobsdmalloc must be linked with -rdynamic for this to
  * work, as this test is.
  */
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdint.h>
@@ -19,17 +18,17 @@
 #include <unistd.h>
 
 #include "../obsdmalloc.h"
+#include "no_core.h"
 
 const char *const malloc_options = "X";
 
 int
 main(void)
 {
-	struct rlimit rl = { 0, 0 };
 	int status;
 	pid_t pid;
 
-	setrlimit(RLIMIT_CORE, &rl);
+	no_core();
 	pid = fork();
 	if (pid == 0) {
 		(void)malloc(SIZE_MAX / 2);

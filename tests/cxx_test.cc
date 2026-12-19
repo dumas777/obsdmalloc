@@ -1,7 +1,6 @@
 // C++ under obsdmalloc: operator new/delete (plain, array, sized, aligned),
 // the standard containers, exceptions (which allocate) and threads.  Run
 // with LD_PRELOAD=libobsdmalloc.so.  Exits 0 on success.
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <csignal>
 #include <cstdio>
@@ -17,6 +16,7 @@
 
 // malloc_usable_size, which some C libraries lack (NetBSD)
 #include "obm_ext.h"
+#include "no_core.h"
 
 struct alignas(256) Big {
 	char c[300];
@@ -87,8 +87,7 @@ main()
 	}
 	{
 		// a double delete must abort
-		struct rlimit rl = { 0, 0 };
-		setrlimit(RLIMIT_CORE, &rl);
+		no_core();
 		pid_t pid = fork();
 		if (pid == 0) {
 			// volatile: new/delete pairs may otherwise be elided
