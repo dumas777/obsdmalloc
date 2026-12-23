@@ -540,6 +540,10 @@ OBM_HIDDEN pthread_t	obm_test_pthread_self(void);
  * MidnightBSD's libthr starts its setup again on any such call.
  */
 OBM_HIDDEN void		obm_test_pthread_call(const char *);
+/* NetBSD's <pthread.h> makes macros of these itself */
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+#undef pthread_setcancelstate
 #define pthread_mutex_lock(m)	\
 	(obm_test_pthread_call("pthread_mutex_lock"), pthread_mutex_lock(m))
 #define pthread_mutex_unlock(m)	\

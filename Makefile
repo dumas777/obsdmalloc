@@ -317,7 +317,8 @@ tests/libobm_pattern.so: $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_pattern.o \
 	    tests/obm_random_pattern.o $(LIBS)
 
-tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h obsdmalloc.h
+tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
+	    tests/raw_fork.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
 	    tests/obmtest.c $(TEST_LIBS)
 
@@ -325,7 +326,7 @@ tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h obsdmalloc.h
 # references to the library's own functions resolve to 0 at link time:
 # tests/obm_ext.h must still find them in the preloaded library.
 tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
-	    obsdmalloc.h
+	    tests/raw_fork.h obsdmalloc.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie \
 	    $(TEST_WEAK_LDFLAGS) -o $@ tests/obmtest.c $(TEST_LIBS)
 
@@ -341,7 +342,7 @@ tests/libobm_hooks.a: $(SRCS)
 	$(AR) rcs $@ tests/obsdmalloc_hooks.o tests/obm_random_hooks.o
 
 tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
-	    tests/no_core.h \
+	    tests/no_core.h tests/raw_fork.h \
 	    tests/libobm_hooks.a obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
@@ -354,7 +355,7 @@ tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 # constructor (DragonFly 6.4, whatever the malloc), the test registers its
 # fork handlers itself (tests/static_atfork_probe.c, run without cores).
 tests/obmtest_fullstatic: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
-	    tests/no_core.h \
+	    tests/no_core.h tests/raw_fork.h \
 	    tests/libobm_hooks.a tests/static_atfork_probe.c
 	@echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) $(LDFLAGS) \
 	    -static -x c -o obm_probe_static.out - $(TEST_LIBS) \
@@ -465,18 +466,18 @@ tests/fuzz_ops_prefix: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 # empty when they come from libc).  The _fallback copy is the embedded
 # generator with the fork detection used where the kernel cannot wipe
 # state in fork children; the _sys copy is the C library's arc4random.
-tests/random_test: tests/random_test.c obm_random.o
+tests/random_test: tests/random_test.c tests/raw_fork.h obm_random.o
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
 	    tests/random_test.c obm_random.o $(TEST_LIBS)
 
-tests/random_test_fallback: tests/random_test.c $(SRCS)
+tests/random_test_fallback: tests/random_test.c tests/raw_fork.h $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(EMBRANDOM) \
 	    -DOBM_RANDOM_FALLBACK -c obm_random.c \
 	    -o tests/obm_random_fallback.o
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(EMBRANDOM) $(LDFLAGS) -o $@ \
 	    tests/random_test.c tests/obm_random_fallback.o $(TEST_LIBS)
 
-tests/random_test_sys: tests/random_test.c $(SRCS)
+tests/random_test_sys: tests/random_test.c tests/raw_fork.h $(SRCS)
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(SYSRANDOM) $(LDFLAGS) -o $@ \
 	    tests/random_test.c $(TEST_LIBS)
 
@@ -556,6 +557,14 @@ test: all $(TESTS) $(TEST_SOS)
 	    aligned_canary_sizes; \
 	echo "--- linked in (static replacement)"; \
 	run static env OBM_TEST_STATIC=1 ./tests/obmtest_static; \
+	if sh tests/noaslr.sh true; then \
+	    echo "--- option M again, without address randomisation"; \
+	    run noaslr env OBM_TEST_STATIC=1 sh tests/noaslr.sh \
+	        ./tests/obmtest_static -t static_randmap_range mmap_scattered; \
+	else \
+	    echo "--- address randomisation cannot be turned off here: run" \
+	        "without it skipped"; \
+	fi; \
 	if $(MAKE) tests/obmtest_fullstatic >/dev/null 2>&1; then \
 	    echo "--- fully static program (-static)"; \
 	    run fullstatic env OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic; \
@@ -776,7 +785,7 @@ clean:
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
 	    tests/arc4_fork_control \
-	    tests/libobm_hooks.a tests/log-*.txt
+	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*

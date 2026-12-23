@@ -42,6 +42,8 @@ LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
 # getpwnam_r() on illumos, not the draft one
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
               '-D_POSIX_PTHREAD_SEMANTICS', '-w']
+# the embedded generator, also where libc's is the default (FreeBSD)
+EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']
@@ -51,6 +53,8 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 #        "static:t1,t2"   tests/obmtest.c linked with the mutant objects
 #        "static_nopie:t1,t2"  the same, then again as a non-PIE program:
 #                         caught if either fails
+#        "static_noaslr:t1,t2"  the static test, then again without address
+#                         space randomisation (tests/noaslr.sh)
 #        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
 #        "conf", "pagesize", "opts_global", "exports", "build",
 #        "random", "random_fallback"
@@ -93,13 +97,22 @@ MUTANTS = [
      'runner:legacy_aligned_C', []),
     ('conceal_madvise', 'obsdmalloc.c',
      [('''	if (p != MAP_FAILED && (flags & OBM_MAP_CONCEAL) &&
-	    madvise(p, len, MADV_DONTDUMP) != 0) {''', '\tif (0) {')],
+	    madvise(p, len, MADV_DONTDUMP) != 0) {''', '\tif (0) {'),
+      # ... and the flag itself, where mmap() takes one (MAP_NOCORE)
+      ('#if defined(OBM_CONCEAL_PRIVATE)\n\tf &= ~OBM_MAP_CONCEAL;\n#endif\n',
+       '\tf &= ~OBM_MAP_CONCEAL;\n')],
      'runner:conceal_nodump', []),
     ('recursion', 'obsdmalloc.c',
      [('''	if (obm_tget(obm_held) & bit)
 		wrterror(''', '''	if (0)
 		wrterror(''')],
      'runner:signal_reentry', []),
+    # the same, tested at the one moment only this check covers
+    ('recursion_held', 'obsdmalloc.c',
+     [('''	if (obm_tget(obm_held) & bit)
+		wrterror(''', '''	if (0)
+		wrterror(''')],
+     'static:static_lock_reentry', []),
     ('atfork', 'obsdmalloc.c',
      [('''	if (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
 	    obm_atfork_child) != 0)''', '''	if (0)''')],
@@ -167,7 +180,8 @@ MUTANTS = [
     ('random_forked_lazy', 'obm_random.c',
      [('\t} else {\n\t\tobm_explicit_bzero(rs, sizeof(*rs));\n'
        '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n\t}\n', '\t}\n')],
-     'static:static_fork_random_cleared', ['-DOBM_RANDOM_FALLBACK']),
+     'static:static_fork_random_cleared',
+     ['-DOBM_RANDOM_FALLBACK'] + EMBRANDOM),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
        '	obm_arc4random_buf(buf, n);\n\tif (1)')],
@@ -192,7 +206,7 @@ MUTANTS = [
     ('random_lock_unguarded', 'obm_random.c',
      [('\tif (obm_threads_ready())\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);',
        '\tif (1)\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);')],
-     'static:static_self_allocs', []),
+     'static:static_self_allocs', EMBRANDOM),
     # found by review: once ready, the threads library is not asked again
     ('threads_up_not_kept', 'obm_port.h',
      [('\tatomic_store_explicit(&obm_threads_up, 1, memory_order_relaxed);\n',
@@ -230,7 +244,8 @@ MUTANTS = [
     ('randmap_off', 'obsdmalloc.c',
      [('\tif (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)\n\t\treturn MAP_FAILED;',
        '\treturn MAP_FAILED;')],
-     'runner:mmap_scattered', []),
+     # without ASLR too: MidnightBSD's kernel scatters mappings by itself
+     'static_noaslr:mmap_scattered', []),
     ('randmap_no_fallback', 'obsdmalloc.c',
      [('\tif (p == MAP_FAILED)\n\t\tp = mmap(addr, len, prot, f, fd, off);',
        '\tif (p == MAP_FAILED && addr != NULL)\n\t\tp = mmap(addr, len, prot, f, fd, off);')],
@@ -238,7 +253,7 @@ MUTANTS = [
     ('randmap_stack_in_range', 'obsdmalloc.c',
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
       ('\tif (here >= lo && here < hi) {', '\tif (0) {')],
-     'static:static_randmap_range', []),
+     'static_noaslr:static_randmap_range', []),
     # The stack itself kept out of the range, but not the space it grows
     # into (OBM FIX #15): the range ends 4 MiB below it, less than any
     # stack limit.  So that the cut acts on every run, the range is set to
@@ -268,7 +283,7 @@ MUTANTS = [
        '\tif (here >= lo && here < hi) {'),
       ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
        '\t\t\thi = here - ((uintptr_t)4 << 20);')],
-     'static:static_randmap_range', []),
+     'static_noaslr:static_randmap_range', []),
     # The data segment's growth space (brk) in the range: NetBSD aarch64
     # puts programs at 8 GiB, Linux PIE ones high.  On aarch64 Linux PIE
     # programs load near 0xaaaa00000000, above the range's 2^47 cap, so
@@ -500,7 +515,8 @@ ZONE_MUTANTS = [
 #   ('unreached', edits, reason)  the mutant again, but aborting where the
 #                   change makes a difference: if its test still passes, the
 #                   changed code never acts here
-#   ('notest', None, reason)      its test is not in this system's suite
+#   ('notest', None, reason)      its test is not in this system's suite, or
+#                   says when it runs that it is skipped here, and why
 #   ('probe', function, reason)   function() says so
 SEAL_WITNESS = [
     ('\tr = syscall(SYS_mseal, p, len, 0);\n',
@@ -511,9 +527,9 @@ SEAL_REASON = ('the kernel cannot seal memory, or a sandbox refuses it '
                '(needs Linux 6.10+ mseal, or FreeBSD\'s PROT_MAX)')
 NORMAL = {
     'conceal_madvise': ('notest', None,
-        'its test, conceal_nodump, reads Linux\'s /proc/self/smaps'),
+        'the system has no way to keep a mapping out of core dumps'),
     'pool_rng_nopid': ('notest', None,
-        'its test, raw_clone_random_diverges, needs Linux\'s clone()'),
+        'the system has no fork call a test can make past the C library'),
     'seal_options_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_block_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'wipe_on_fork_off': ('unreached',
@@ -524,14 +540,6 @@ NORMAL = {
           '#elif defined(OBM_RANDOM_FALLBACK)\n\t(void)p;')],
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to turn off'),
-    'random_lock_unguarded': ('unreached',
-        [('\tif (obm_threads_ready())\t\t\t\t\t\\\n'
-          '\t\tpthread_mutex_lock(&arc4random_mtx);',
-          '\tif (!obm_threads_ready())\t\t\t\t\\\n\t\tabort();'
-          '\t\t\t\t\t\\\n'
-          '\telse\t\t\t\t\t\t\t\\\n'
-          '\t\tpthread_mutex_lock(&arc4random_mtx);')],
-        'the C library\'s arc4random is used, so the lock is not compiled in'),
     'randmap_above_cap': ('unreached',
         [('\tif (kmin > top)\n\t\tkmin = top;\n',
           '\tif (kmax >= top)\n\t\tabort();\n')],
@@ -556,10 +564,13 @@ NORMAL = {
         'placement anyway'),
     'recursion': ('probe', lambda: relock_refused(),
         'the threads library refuses to lock a mutex twice (EDEADLK), so '
-        'OpenBSD\'s own check stops the recursion with the same message'),
-    'randmap_off': ('probe', lambda: kernel_scatters(),
-        'the kernel scatters mappings by itself, so the test cannot tell '
-        'who did'),
+        'OpenBSD\'s own check stops most recursion with the same message '
+        '(recursion_held tests the rest)'),
+    'randmap_off': ('probe',
+        lambda: kernel_scatters() and run(['sh', 'tests/noaslr.sh', 'true'])
+        == 77,
+        'the kernel scatters mappings by itself, which cannot be turned off '
+        'for one program, so the test cannot tell who did'),
     'pagesize_exit': ('probe', lambda: early_abort_exits(),
         'an abort() this early ends any program with exit status 127, as '
         'the mutant does'),
@@ -634,6 +645,18 @@ def test_names():
     return set(r.stdout.split())
 
 
+def skipped_here(test):
+    """Why the runner skips this test on this machine, or None."""
+    r = subprocess.run(['./tests/obmtest', '-t', test], cwd=REPO,
+                       env=dict(os.environ, LD_PRELOAD=os.path.join(
+                           REPO, 'libobsdmalloc.so')),
+                       stdout=subprocess.PIPE, universal_newlines=True)
+    for line in r.stdout.splitlines():
+        if line.startswith(test) and ' skipped (' in line:
+            return line.split(' skipped (', 1)[1].rstrip(')')
+    return None
+
+
 def normal_here(mutant):
     """Why no test can catch this mutant on this system, or None."""
     name, path, _, how, extra = mutant
@@ -644,7 +667,11 @@ def normal_here(mutant):
         holds = not check(name + '-reached', path, arg, how, extra)
     elif kind == 'notest':
         names = test_names()		# empty: obmtest does not even run
-        holds = bool(names) and not names & set(how.split(':')[1].split(','))
+        mine = names & set(how.split(':')[1].split(','))
+        said = [skipped_here(t) for t in sorted(mine)]
+        holds = bool(names) and None not in said
+        if holds and said:
+            reason = 'its test was skipped here: ' + '; '.join(said)
     else:
         holds = arg()
     return reason if holds else None
@@ -664,9 +691,19 @@ def run(cmd, env=None, timeout=180):
         return 'timeout'			# a hang also counts as caught
 
 
+def read_file(path):
+    with open(path) as f:
+        return f.read()
+
+
+def write_file(path, text):
+    with open(path, 'w') as f:
+        f.write(text)
+
+
 def mutated(name, path, edits):
     """The text of path with the mutant's edits applied."""
-    s = open(os.path.join(REPO, path)).read()
+    s = read_file(os.path.join(REPO, path))
     for old, new in edits:
         n = s.count(old)
         if n != 1:
@@ -679,7 +716,7 @@ def build(name, path, edits, extra, defs=()):
     """The mutated file and the other one, as objects; returns them."""
     s = mutated(name, path, edits)
     mut = os.path.join(OUT, '%s-%s' % (name, path))
-    open(mut, 'w').write(s)
+    write_file(mut, s)
     # a mutated obm_port.h is read first (-include); its include guard
     # then makes the sources' own #include "obm_port.h" a no-op
     pre = ['-include', mut] if path == 'obm_port.h' else []
@@ -709,9 +746,9 @@ def ext_refs(name, path, edits):
     The copies sit flat in tests/mutants/ ("make clean" removes only
     files there): obmtest.c finds the mutated "obm_ext.h" next to itself,
     and "../obsdmalloc.h" through -I tests."""
-    open(os.path.join(OUT, 'obm_ext.h'), 'w').write(mutated(name, path, edits))
+    write_file(os.path.join(OUT, 'obm_ext.h'), mutated(name, path, edits))
     src = os.path.join(OUT, name + '-obmtest.c')
-    open(src, 'w').write(open(os.path.join(REPO, 'tests', 'obmtest.c')).read())
+    write_file(src, read_file(os.path.join(REPO, 'tests', 'obmtest.c')))
     exe = os.path.join(OUT, name + '-obmtest')
     r = subprocess.run(CC + TEST_FLAGS + ['-I' + os.path.join(REPO, 'tests'),
                        '-o', exe, src, '-lpthread'] + TEST_DL,
@@ -735,7 +772,7 @@ def prefix(name, path, edits):
     does not compile there for a clash of names; any other build error
     is a broken mutant and stops the run."""
     mut = os.path.join(OUT, '%s-%s' % (name, path))
-    open(mut, 'w').write(mutated(name, path, edits))
+    write_file(mut, mutated(name, path, edits))
     objs = []
     for f in ('obsdmalloc.c', 'obm_random.c'):
         src = mut if f == path else os.path.join(REPO, f)
@@ -761,7 +798,7 @@ def check(name, path, edits, how, extra):
         return ext_refs(name, path, edits)
     if how == 'prefix':
         return prefix(name, path, edits)
-    if how.startswith(('static:', 'static_nopie:')):
+    if how.startswith('static'):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
@@ -774,7 +811,7 @@ def check(name, path, edits, how, extra):
         so = shared(name, objs)
         return any(run(['./tests/obmtest', '-t', t], {'LD_PRELOAD': so}) != 0
                    for t in how[7:].split(','))
-    if how.startswith(('static:', 'static_nopie:')):
+    if how.startswith('static'):
         kind, tests = how.split(':')
         builds = [('-obmtest', [])]
         if kind == 'static_nopie':
@@ -787,6 +824,12 @@ def check(name, path, edits, how, extra):
                ['-lpthread'])
             if any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
                    for t in tests.split(',')):
+                return True
+            # 77: randomisation cannot be turned off here
+            if kind == 'static_noaslr' and any(
+                    run(['sh', 'tests/noaslr.sh', exe, '-t', t],
+                        {'OBM_TEST_STATIC': '1'}) not in (0, 77)
+                    for t in tests.split(',')):
                 return True
         return False
     if how == 'fuzz':

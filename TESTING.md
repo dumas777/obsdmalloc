@@ -30,6 +30,8 @@ No test is expected to fail on any supported system. These are normal:
 - **Whole runs skipped:** no static C library (Solaris, illumos, or a missing package); no `-ftrivial-auto-var-init` (gcc before 12); no `arc4random` in the C library (musl).
 - **`skipped (static suite only)`** and **`skipped (assumes no X)`**: the test runs in another of the suite's builds, or checks a default that this run's options change. Most of these lines are only in the `tests/log-*.txt` files.
 - **`skipped (32-bit ls)`** and the like: illumos ships some programs as 32-bit, and a 64-bit library cannot be loaded into them.
+- **`run without it skipped`** (address randomisation): the system cannot turn it off for a single program, or a sandbox forbids it.
+- **`conceal_nodump skipped (core dumps are off ...)`** or **`(the system wrote no core file ...)`**: on DragonFly BSD and Solaris this test has to write a core file and search it. `ulimit -c unlimited` allows it, unless the system's own settings forbid core files or send them elsewhere.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)).
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
@@ -57,19 +59,18 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
 | Linux before 6.10, or a sandbox or container that refuses `mseal` | `seal_options_off`, `seal_block_off` |
 | Linux riscv64 (Sv39) | `randmap_above_cap` |
-| FreeBSD | `conceal_madvise`, `random_lock_unguarded`, `pool_rng_nopid`, `recursion`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `randmap_data_in_range` |
-| MidnightBSD | FreeBSD's, and `randmap_off` |
-| NetBSD | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `randmap_stack_in_range` |
-| DragonFly BSD | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
-| Solaris | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion`, `wipe_on_fork_off` |
-| illumos | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion` |
+| FreeBSD, MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
+| NetBSD | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `randmap_stack_in_range` |
+| DragonFly BSD | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
+| Solaris 11.4 | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` |
+| illumos | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `recursion` |
 | GNU/Hurd | `pagesize_exit`, and probably others: not run in full |
 
-The results for systems other than Linux come from runs made before `make mutate` could explain itself. If one of these is reported as `NOT CAUGHT` there, the explanation is what needs fixing: please report that too.
+If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 
 - `recursion` and `fork_holds_locks` can sit silent for one to three minutes each: the broken library hangs, and that hang is how they are caught.
 - A mutant that does not build, or `matches 0 times`, stops the run with `make mutate: FAILED`. The first is a problem with the compiler or its options, the second means that the source was changed.
-- On the BSDs, broken libraries can leave large `.core` files. Run `ulimit -c 0` first.
+- On the BSDs, broken libraries can leave large `.core` files. Run `ulimit -S -c 0` first (`-S`: on DragonFly and Solaris one test has to write a core file itself. With plain `ulimit -c 0` it is skipped, and `conceal_madvise` is then not caught).
 
 ## make fuzz
 

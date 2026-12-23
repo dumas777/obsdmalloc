@@ -59,6 +59,18 @@ void	 free_aligned_sized(void *, size_t, size_t);
  */
 #include "obm_ext.h"
 #include "no_core.h"
+
+/*
+ * For a test that finds, when it runs, that this machine gives it nothing
+ * to check: the runner prints "skipped" and the reason.
+ */
+#define SKIP_STATUS	77
+static inline void
+skip(const char *why)
+{
+	fprintf(stderr, "%s\n", why);
+	exit(SKIP_STATUS);
+}
 #if defined(__has_include)
 #if __has_include("../obm_config.h")
 #include "../obm_config.h"	/* OBM_HAVE_SBRK */
@@ -87,6 +99,8 @@ void		obm_test_set_pool_index(int, int);
 /* Also hidden: mark the calling thread's pool busy (1) or not (0). */
 void		obm_test_mark_busy(int);
 #pragma weak obm_test_mark_busy
+void		obm_test_lock_pool(void);
+#pragma weak obm_test_lock_pool
 /*
  * Also hidden: make every attempt to place a mapping at a random address
  * fail (1), as when the address space is crowded, or not (0).
@@ -1103,7 +1117,23 @@ t_recallocarray_after_free(void)
 	(void)recallocarray(p, 32, 33, 1);
 }
 
-#if defined(__linux__)
+/*
+ * Which mappings stay out of core dumps: Linux says so in
+ * /proc/self/smaps, FreeBSD in the sysctl kern.proc.vmmap.  Elsewhere
+ * (DragonFly) conceal_nodump writes a core file and searches it.  Where a
+ * mapping cannot be excluded at all, there is no conceal_nodump.
+ */
+#if defined(MAP_NOCORE) && !defined(__linux__)
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#if defined(KERN_PROC_VMMAP)
+#include <sys/user.h>
+#endif
+#endif
+#if defined(OBM_TEST_CORE_FILE)
+/* the core file method, tested where it is not needed */
+#elif defined(__linux__)
+#define HAVE_NOT_DUMPED
 /* Is every mapping that contains [p, p+len) marked "dd" (no dump)? */
 static int
 not_dumped(void *p, size_t len)
@@ -1133,7 +1163,43 @@ not_dumped(void *p, size_t len)
 	fclose(f);
 	return result == 1;
 }
+#elif defined(MAP_NOCORE) && defined(KERN_PROC_VMMAP) && \
+    defined(KVME_FLAG_NOCOREDUMP)
+#define HAVE_NOT_DUMPED
+/* The same, from the kernel's list of this process's mappings. */
+static int
+not_dumped(void *p, size_t len)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)getpid() };
+	uintptr_t a = (uintptr_t)p, end = a + len;
+	size_t sz = (size_t)16 << 20, off = 0;
+	char *buf = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	size_t cap = sz;
+	int result = 1;
 
+	CHECK(buf != MAP_FAILED);
+	CHECK(sysctl(mib, 4, buf, &sz, NULL, 0) == 0);
+	/* in address order; each record says how long it is */
+	while (off < sz && a < end) {
+		struct kinfo_vmentry *e = (struct kinfo_vmentry *)(buf + off);
+
+		if (e->kve_structsize <= 0)
+			break;
+		if (a >= e->kve_start && a < e->kve_end) {
+			if (!(e->kve_flags & KVME_FLAG_NOCOREDUMP))
+				result = 0;
+			a = e->kve_end;
+		}
+		off += (size_t)e->kve_structsize;
+	}
+	CHECK(a >= end);		/* all of it was found */
+	munmap(buf, cap);
+	return result;
+}
+#endif
+
+#ifdef HAVE_NOT_DUMPED
 /*
  * OTTO FIX (#3): memory from malloc_conceal() stays out of core dumps,
  * as on OpenBSD (MAP_CONCEAL); and ordinary memory is still dumped.
@@ -1156,6 +1222,109 @@ t_conceal_nodump(void)
 		free(p);
 		free(q);
 	}
+}
+#elif defined(MAP_NOCORE) || defined(MAP_CONCEAL) || defined(MADV_DONTDUMP)
+#define HAVE_CORE_FILE
+#include <dirent.h>
+
+/* 32 bytes that are nowhere in memory but where they are written */
+static void
+core_mark(volatile unsigned char *p, int which)
+{
+	int i;
+
+	for (i = 0; i < 32; i++)
+		p[i] = (unsigned char)(which * 37 + i * 101 + 11);
+}
+
+static int
+core_has_mark(const unsigned char *core, size_t len, int which)
+{
+	size_t at;
+	int i;
+
+	for (at = 0; at + 32 <= len; at++) {
+		for (i = 0; i < 32; i++)
+			if (core[at + i] !=
+			    (unsigned char)(which * 37 + i * 101 + 11))
+				break;
+		if (i == 32)
+			return 1;
+	}
+	return 0;
+}
+
+/* The same as above, read from the core file of a child that aborts. */
+static void
+t_conceal_nodump(void)
+{
+	static const size_t sizes[] = { 40, 2000, 3000, 5000, 1 << 20 };
+	enum { N = sizeof(sizes) / sizeof(sizes[0]) };
+	char dir[] = "/tmp/obmcoreXXXXXX", path[sizeof(dir) + 300];
+	struct rlimit rl;
+	struct dirent *e;
+	int i, fd, status, files = 0;
+	off_t len;
+	pid_t pid;
+	DIR *d;
+
+	CHECK(getrlimit(RLIMIT_CORE, &rl) == 0);
+	if (rl.rlim_max == 0)
+		skip("core dumps are off: ulimit -c is 0");
+	CHECK(mkdtemp(dir) != NULL);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		rl.rlim_cur = rl.rlim_max;
+		if (setrlimit(RLIMIT_CORE, &rl) != 0 || chdir(dir) != 0)
+			_exit(1);
+		for (i = 0; i < N; i++) {
+			char *p = malloc_conceal(sizes[i]);
+			char *q = malloc(sizes[i]);
+
+			if (p == NULL || q == NULL)
+				_exit(1);
+			core_mark((unsigned char *)q, i);
+			core_mark((unsigned char *)p, N + i);
+			p = realloc(p, sizes[i] * 3);	/* still concealed */
+			if (p == NULL)
+				_exit(1);
+			core_mark((unsigned char *)p, 2 * N + i);
+		}
+		signal(SIGABRT, SIG_DFL);
+		raise(SIGABRT);
+		_exit(1);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	d = opendir(dir);
+	CHECK(d != NULL);
+	while ((e = readdir(d)) != NULL) {
+		unsigned char *core;
+
+		if (e->d_name[0] == '.')
+			continue;
+		files++;
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		fd = open(path, O_RDONLY);
+		CHECK(fd != -1);
+		len = lseek(fd, 0, SEEK_END);
+		core = mmap(NULL, (size_t)len, PROT_READ, MAP_PRIVATE, fd, 0);
+		close(fd);
+		unlink(path);
+		rmdir(dir);	/* also if a CHECK below fails */
+		CHECK(core != MAP_FAILED);
+		for (i = 0; i < N; i++) {
+			CHECK(core_has_mark(core, (size_t)len, i));
+			CHECK(!core_has_mark(core, (size_t)len, N + i));
+			CHECK(!core_has_mark(core, (size_t)len, 2 * N + i));
+		}
+		munmap(core, (size_t)len);
+	}
+	closedir(d);
+	rmdir(dir);
+	if (files == 0)
+		skip("the system wrote no core file into /tmp");
 }
 #endif
 
@@ -1767,15 +1936,26 @@ t_fork_random_diverges(void)
 	CHECK(child_layout_differs(libc_fork));
 }
 
-#if defined(__linux__)
-#include <sys/syscall.h>
-
-/* A child that bypasses libc's fork: no fork handler runs. */
-static pid_t
-raw_fork(void)
+/*
+ * signal_reentry at the exact moment that needs the library's own record
+ * of the locks a thread holds (OTTO FIX #8): the pool's lock is held, and
+ * OpenBSD's check (d->active) does not know yet.  Without that record,
+ * Linux's mutexes deadlock here (hence the short alarm), and those that
+ * refuse a second lock (EDEADLK: the BSDs, Solaris, illumos) let the
+ * second call into the pool.  signal_reentry hits this moment only by
+ * chance.
+ */
+static void
+t_static_lock_reentry(void)
 {
-	return (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+	free(malloc(1));
+	alarm(5);
+	obm_test_lock_pool();
+	free(malloc(1));
 }
+
+#include "raw_fork.h"
+#ifdef HAVE_RAW_FORK
 
 static void
 t_raw_clone_random_diverges(void)
@@ -1835,7 +2015,7 @@ t_fork_first_choices(void)
 	first_choices_differ(libc_fork);
 }
 
-#if defined(__linux__)
+#ifdef HAVE_RAW_FORK
 static void
 t_raw_clone_first_choices(void)
 {
@@ -3653,7 +3833,7 @@ static const struct test tests[] = {
 	    "double free" },
 	{ "recallocarray_after_free", t_recallocarray_after_free, NULL,
 	    E_ABORT, "double free" },
-#if defined(__linux__)
+#if defined(HAVE_NOT_DUMPED) || defined(HAVE_CORE_FILE)
 	{ "conceal_nodump",	t_conceal_nodump,	NULL,	E_OK, NULL },
 #endif
 	{ "free_interior_chunk", t_free_interior_chunk,	NULL,	E_ABORT,
@@ -3779,7 +3959,7 @@ static const struct test tests[] = {
 	{ "recallocarray_same_page_start", t_recallocarray_same_page_start,
 	    NULL, E_ABORT, "bogus pointer" },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
-#if defined(__linux__)
+#ifdef HAVE_RAW_FORK
 	{ "raw_clone_first_choices", t_raw_clone_first_choices, NULL, E_OK, NULL },
 #endif
 	{ "fork_stdio",		t_fork_stdio,		NULL,	E_OK, NULL },
@@ -3789,6 +3969,8 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "static_fork_busy_pool_realloc", t_static_fork_busy_pool_realloc,
 	    NULL, E_ABORT, "busy at fork" },
+	{ "static_lock_reentry", t_static_lock_reentry, NULL, E_ABORT,
+	    "recursive call" },
 	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
 	    NULL },
 	{ "static_threads_ready_once", t_static_threads_ready_once, NULL, E_OK,
@@ -3825,7 +4007,7 @@ static const struct test tests[] = {
 	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
 	    "alignment" },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
-#if defined(__linux__)
+#ifdef HAVE_RAW_FORK
 	{ "raw_clone_random_diverges", t_raw_clone_random_diverges, NULL,
 	    E_OK, NULL },
 #endif
@@ -3977,6 +4159,12 @@ run_one(const char *self, const struct test *t)
 	out[len] = '\0';
 	close(pfd[0]);
 
+	if (t->expect == E_OK && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == SKIP_STATUS) {
+		out[strcspn(out, "\n")] = '\0';
+		printf("%-24s skipped (%s)\n", t->name, out);
+		return 1;
+	}
 	switch (t->expect) {
 	case E_OK:
 		ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
@@ -4031,7 +4219,8 @@ main(int argc, char *argv[])
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
 				/* core dumps from expected aborts are noise */
-				no_core();
+				if (strcmp(argv[1], "conceal_nodump") != 0)
+					no_core();	/* it may need one */
 				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
 				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
 				tests[i].fn();

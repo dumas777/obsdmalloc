@@ -17,11 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
 
 #include "../obm_port.h"
+#include "raw_fork.h"
 
 static int failures;
 static const char *label = "";
@@ -153,15 +151,6 @@ libc_fork(void)
 	return fork();
 }
 
-#if defined(__linux__)
-/* A child that bypasses libc's fork, so no atfork handler runs. */
-static pid_t
-raw_fork(void)
-{
-	return (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
-}
-#endif
-
 static void
 t_fork(void)
 {
@@ -171,7 +160,7 @@ t_fork(void)
 		if (!child_differs(libc_fork))
 			ok = 0;
 	result("random_fork", ok);
-#if defined(__linux__)
+#ifdef HAVE_RAW_FORK
 	ok = 1;
 	for (i = 0; i < 20; i++)
 		if (!child_differs(raw_fork))

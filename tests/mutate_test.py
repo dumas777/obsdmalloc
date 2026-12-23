@@ -70,7 +70,8 @@ class Verdicts(unittest.TestCase):
             self.normal('seal_options_off seal_block_off')
 
     def test_no_wipe_on_fork(self):
-        with hidden('MADV_WIPEONFORK', 'INHERIT_ZERO', 'MAP_INHERIT_ZERO'):
+        with hidden('MADV_WIPEONFORK', 'INHERIT_ZERO', 'MAP_INHERIT_ZERO',
+                    'MC_INHERIT_ZERO'):
             self.normal('wipe_on_fork_off')
 
     def test_test_not_built(self):
@@ -81,6 +82,23 @@ class Verdicts(unittest.TestCase):
             self.normal('conceal_madvise pool_rng_nopid')
         finally:
             mutate.test_names, mutate.check = old, old_check
+
+    def test_test_skipped(self):
+        """A test that says it cannot check anything here is an excuse, in
+        its own words; one that ran is none."""
+        old_check, mutate.check = mutate.check, lambda *a: False
+        old = mutate.skipped_here
+        mutate.skipped_here = lambda t: 'core dumps are off'
+        try:
+            rc, out = verdicts('conceal_madvise')
+            mutate.skipped_here = lambda t: None
+            rc2, out2 = verdicts('conceal_madvise')
+        finally:
+            mutate.check, mutate.skipped_here = old_check, old
+        if 'conceal_nodump' in mutate.test_names():
+            self.assertEqual(rc, 0, out)
+            self.assertIn('core dumps are off', out)
+            self.assertEqual(rc2, 1, out2)
 
     def test_unexplained_survivor_fails(self):
         """A test that notices nothing: still a failure."""

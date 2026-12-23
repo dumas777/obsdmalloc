@@ -1435,6 +1435,19 @@ obm_test_mark_busy(int on)
 }
 
 /*
+ * Test hook (hidden): take the lock of the pool this thread allocates from,
+ * as at the start of malloc(), and keep it (static_lock_reentry).
+ */
+OBM_HIDDEN void	obm_test_lock_pool(void);
+
+void
+obm_test_lock_pool(void)
+{
+	obm_lock_pool(mopts.malloc_pool[1 + obm_thread_id() %
+	    (mopts.malloc_mutexes - 1)]);
+}
+
+/*
  * Test hooks (hidden): the allocator's pthread_self() (obm_port.h).  With
  * OBM_TEST_SELF_ALLOCS set, its first call allocates before it returns, as
  * MidnightBSD's libthr does while it sets itself up (and, as there, it
