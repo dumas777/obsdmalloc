@@ -44,7 +44,8 @@
 #endif
 
 #define SLOTS		64
-#define SHARED		16
+/* not SHARED: <sys/mman.h> has one on Solaris and illumos (memcntl) */
+#define SHARED_SLOTS	16
 #define MAX_SIZE	(4u << 20)
 
 struct slot {
@@ -157,7 +158,7 @@ verify(const struct slot *s, size_t upto)
 
 /* Each thread works on its own slots, plus a shared hand-off area. */
 static _Thread_local struct slot slots[SLOTS];
-static struct slot shared[SHARED];
+static struct slot shared[SHARED_SLOTS];
 static pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void
@@ -185,7 +186,7 @@ check_new(const struct slot *s, size_t align)
 	}
 	/* ... and against blocks parked in the shared hand-off area */
 	pthread_mutex_lock(&shared_lock);
-	for (i = 0; i < SHARED; i++) {
+	for (i = 0; i < SHARED_SLOTS; i++) {
 		const struct slot *o = &shared[i];
 		uintptr_t b = (uintptr_t)o->p;
 
@@ -427,7 +428,7 @@ step(struct input *in)
 	case 14:	/* take one from it */
 		pthread_mutex_lock(&shared_lock);
 		{
-			struct slot *x = &shared[get8(in) % SHARED], t;
+			struct slot *x = &shared[get8(in) % SHARED_SLOTS], t;
 
 			verify(x, x->size);
 			t = *x;
@@ -465,7 +466,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	 * hand-off area too, so each input reproduces on its own.  (The
 	 * built-in driver keeps it, so blocks travel between threads.)
 	 */
-	for (i = 0; i < SHARED; i++)
+	for (i = 0; i < SHARED_SLOTS; i++)
 		release(&shared[i]);
 #endif
 	return 0;
