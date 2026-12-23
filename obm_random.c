@@ -370,8 +370,9 @@ static struct _rsx {
  *   illumos:         memcntl(MC_INHERIT_ZERO) (OBM FIX #25)
  * and these also cover children that bypass libc's fork (a raw clone
  * system call).  Elsewhere, or when the call fails (older kernels), the
- * state is zeroed by _rs_forkdetect() when getpid() changes or the
- * allocator's fork handler has run (obm_random_forked()).
+ * state is zeroed by the allocator's fork handler (obm_random_forked(),
+ * OBM FIX #26), and by _rs_forkdetect() when getpid() changes (a child
+ * that skipped the handler).
  *
  * Locking.  One mutex, OpenBSD's _ARC4_LOCK.  The fork child
  * reinitialises it (obm_random_forked()): another thread may have held it
@@ -452,6 +453,13 @@ _rs_forkdetect(void)
  * In a fork child, from the allocator's fork handler.  A half set-up
  * state (another thread was mapping it when we forked: rs without rsx)
  * is forgotten; the next call maps a new one.
+ *
+ * OBM FIX (#26): a whole one is zeroed here and now, as the kernel's wipe
+ * would have done, not at the child's first draw (_rs_forkdetect(), which
+ * still runs, for children that skip this handler).  Where the kernel
+ * cannot wipe (Solaris), every fork child used to hold its parent's key
+ * and buffered keystream until then, from which the parent's next output
+ * follows.
  */
 void
 obm_random_forked(void)
@@ -460,6 +468,9 @@ obm_random_forked(void)
 	if (rs == NULL || rsx == NULL) {
 		rs = NULL;
 		rsx = NULL;
+	} else {
+		obm_explicit_bzero(rs, sizeof(*rs));
+		obm_explicit_bzero(rsx, sizeof(*rsx));
 	}
 	pthread_mutex_init(&arc4random_mtx, NULL);
 }
@@ -633,4 +644,31 @@ obm_arc4random_uniform(uint32_t upper_bound)
 	return r % upper_bound;
 }
 
+#ifdef OBM_TEST_HOOKS
+/*
+ * Test hook (hidden): where the process-wide generator keeps its state,
+ * out[0..3]: rs and its size, rsx and its size (the pointers are 0 until
+ * its first use).
+ */
+OBM_HIDDEN void	obm_test_random_state(uintptr_t *);
+
+void
+obm_test_random_state(uintptr_t *out)
+{
+	out[0] = (uintptr_t)rs;
+	out[1] = sizeof(*rs);
+	out[2] = (uintptr_t)rsx;
+	out[3] = sizeof(*rsx);
+}
+#endif
+
+#elif defined(OBM_TEST_HOOKS)
+/* Test hook (hidden): libc's generator is used; no state of ours (0s). */
+OBM_HIDDEN void	obm_test_random_state(uintptr_t *);
+
+void
+obm_test_random_state(uintptr_t *out)
+{
+	out[0] = out[1] = out[2] = out[3] = 0;
+}
 #endif /* !OBM_SYSTEM_ARC4RANDOM */

@@ -139,6 +139,12 @@ int		obm_test_wipe_on_fork(void *, size_t);
 #pragma weak obm_test_wipe_on_fork
 int		obm_test_reservoir_wiped(void);
 #pragma weak obm_test_reservoir_wiped
+/*
+ * Also hidden: where the embedded arc4random keeps its state, out[0..3]
+ * (its two parts and their sizes; all 0 with libc's arc4random).
+ */
+void		obm_test_random_state(uintptr_t *);
+#pragma weak obm_test_random_state
 /* this program, as run (for tests that run it again) */
 static const char *progpath = "./tests/obmtest_static";
 
@@ -2788,6 +2794,48 @@ t_static_wipe_on_fork(void)
 	CHECK(munmap(p, 2 * pg) == 0);
 }
 
+static int
+all_zero(uintptr_t p, size_t n)
+{
+	const unsigned char *b = (const unsigned char *)p;
+
+	while (n--)
+		if (*b++ != 0)
+			return 0;
+	return 1;
+}
+
+/*
+ * A fork child holds nothing of its parent's arc4random state (the
+ * embedded generator's) once the fork handler has run, before it draws a
+ * byte.  Where the kernel cannot wipe it (Solaris; -DOBM_RANDOM_FALLBACK
+ * pretends so), the handler only marked it for replacement: until its
+ * first draw, every child kept the parent's key and buffered keystream,
+ * from which the parent's next output, the seeds of its pools' generators,
+ * follows (OBM FIX #26).  Nothing to check with libc's arc4random.
+ */
+static void
+t_static_fork_random_cleared(void)
+{
+	uintptr_t s[4];
+	int status;
+	pid_t pid;
+
+	free(malloc(1));			/* seeds a pool's generator */
+	obm_test_random_state(s);
+	if (s[1] == 0)
+		return;				/* libc's arc4random */
+	CHECK(s[0] != 0 && s[2] != 0);
+	CHECK(!all_zero(s[2], s[3]));
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(!(all_zero(s[0], s[1]) && all_zero(s[2], s[3])));
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(!all_zero(s[2], s[3]));		/* the parent keeps its own */
+}
+
 static void
 t_static_fork_busy_pool_realloc(void)
 {
@@ -3752,6 +3800,8 @@ static const struct test tests[] = {
 	{ "static_randmap_range", t_static_randmap_range, OPT("M"), E_OK,
 	    NULL },
 	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
+	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
+	    E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },

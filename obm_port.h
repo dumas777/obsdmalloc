@@ -466,8 +466,9 @@ struct {								\
  * available (for testing).
  *
  * OBM FIX (#25): illumos' memcntl() was not used, so there every fork
- * child kept its parent's arc4random key until its first draw, and a
- * child that skips fork handlers its pools' random state too.  It rounds the
+ * child kept its parent's arc4random key until its first draw (now also
+ * zeroed by the fork handler: OBM FIX #26, obm_random.c), and a child that
+ * skips fork handlers its pools' random state too.  It rounds the
  * length up to whole pages, as madvise() does, and takes the reservoir,
  * which is mapped PROT_NONE and opened up with mprotect() (2026-12-22,
  * OmniOS r151054).

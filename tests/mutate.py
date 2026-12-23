@@ -157,6 +157,12 @@ MUTANTS = [
      [('#if defined(OBM_RANDOM_FALLBACK)\n\t(void)p;',
        '#if 1\n\t(void)p;')],
      'static:static_wipe_on_fork', []),
+    # OBM FIX (#26): the fork handler zeroes the generator's state at once;
+    # built as without the kernel's wipe (Solaris), which would hide it
+    ('random_forked_lazy', 'obm_random.c',
+     [('\t} else {\n\t\tobm_explicit_bzero(rs, sizeof(*rs));\n'
+       '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n\t}\n', '\t}\n')],
+     'static:static_fork_random_cleared', ['-DOBM_RANDOM_FALLBACK']),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
        '	obm_arc4random_buf(buf, n);\n\tif (1)')],
