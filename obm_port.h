@@ -460,9 +460,17 @@ struct {								\
  *   madvise(MADV_WIPEONFORK)     Linux 4.14+
  *   minherit(INHERIT_ZERO)       FreeBSD 12+
  *   minherit(MAP_INHERIT_ZERO)   NetBSD 8+, OpenBSD
+ *   memcntl(MC_INHERIT_ZERO)     illumos
  * Without one (or when the kernel refuses), the callers fall back to
  * noticing a new process id.  -DOBM_RANDOM_FALLBACK pretends it is never
  * available (for testing).
+ *
+ * OBM FIX (#25): illumos' memcntl() was not used, so there every fork
+ * child kept its parent's arc4random key until its first draw, and a
+ * child that skips fork handlers its pools' random state too.  It rounds the
+ * length up to whole pages, as madvise() does, and takes the reservoir,
+ * which is mapped PROT_NONE and opened up with mprotect() (2026-12-22,
+ * OmniOS r151054).
  */
 static inline int
 obm_wipe_on_fork(void *p, size_t len)
@@ -477,6 +485,8 @@ obm_wipe_on_fork(void *p, size_t len)
 	return minherit(p, len, INHERIT_ZERO);
 #elif defined(MAP_INHERIT_ZERO)
 	return minherit(p, len, MAP_INHERIT_ZERO);
+#elif defined(MC_INHERIT_ZERO)
+	return memcntl(p, len, MC_INHERIT_ZERO, NULL, 0, 0);
 #else
 	(void)p;
 	(void)len;

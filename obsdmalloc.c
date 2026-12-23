@@ -1593,6 +1593,28 @@ obm_test_random_refills(void)
 {
 	return atomic_load_explicit(&obm_random_refills, memory_order_relaxed);
 }
+
+/*
+ * Test hooks (hidden): obm_wipe_on_fork() itself, and whether the pools'
+ * random reservoir is wiped by the kernel in fork children (-1 before
+ * setup).
+ */
+OBM_HIDDEN int	obm_test_wipe_on_fork(void *, size_t);
+OBM_HIDDEN int	obm_test_reservoir_wiped(void);
+
+int
+obm_test_wipe_on_fork(void *p, size_t len)
+{
+	return obm_wipe_on_fork(p, len);
+}
+
+int
+obm_test_reservoir_wiped(void)
+{
+	if (!obm_is_ready())
+		return -1;
+	return mopts.reservoir_wiped;
+}
 #endif /* OBM_TEST_HOOKS */
 
 

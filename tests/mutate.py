@@ -151,6 +151,12 @@ MUTANTS = [
      [('\t\tif (r->pid != pid) {\n\t\t\tobm_explicit_bzero(r, sizeof(*r));',
        '\t\tif (r->pid == 0) {\n\t\t\tobm_explicit_bzero(r, sizeof(*r));')],
      'runner:raw_clone_random_diverges', HINTONLY),
+    # OBM FIX (#25): the kernel's wipe used wherever the headers offer one
+    # (illumos' MC_INHERIT_ZERO was not); caught wherever there is one
+    ('wipe_on_fork_off', 'obm_port.h',
+     [('#if defined(OBM_RANDOM_FALLBACK)\n\t(void)p;',
+       '#if 1\n\t(void)p;')],
+     'static:static_wipe_on_fork', []),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
        '	obm_arc4random_buf(buf, n);\n\tif (1)')],

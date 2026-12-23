@@ -367,6 +367,7 @@ static struct _rsx {
  *   Linux 4.14+:     madvise(MADV_WIPEONFORK)
  *   FreeBSD 12+:     minherit(INHERIT_ZERO)
  *   NetBSD 8+:       minherit(MAP_INHERIT_ZERO)
+ *   illumos:         memcntl(MC_INHERIT_ZERO) (OBM FIX #25)
  * and these also cover children that bypass libc's fork (a raw clone
  * system call).  Elsewhere, or when the call fails (older kernels), the
  * state is zeroed by _rs_forkdetect() when getpid() changes or the

@@ -130,6 +130,15 @@ long		obm_test_self_calls(void);
  */
 int		obm_test_options(long *);
 #pragma weak obm_test_options
+/*
+ * Also hidden: obm_wipe_on_fork() itself (0: the kernel zeroes the range
+ * in fork children), and whether the pools' random reservoir is so
+ * marked (1, 0; -1 before setup).
+ */
+int		obm_test_wipe_on_fork(void *, size_t);
+#pragma weak obm_test_wipe_on_fork
+int		obm_test_reservoir_wiped(void);
+#pragma weak obm_test_reservoir_wiped
 /* this program, as run (for tests that run it again) */
 static const char *progpath = "./tests/obmtest_static";
 
@@ -2719,6 +2728,66 @@ t_static_randmap_fallback(void)
 		free(p[i]);
 }
 
+/*
+ * The test's own copy of the ways a kernel can zero a mapping in fork
+ * children (obm_wipe_on_fork(), obm_port.h).
+ */
+#if defined(MADV_WIPEONFORK) || defined(INHERIT_ZERO) || \
+    defined(MAP_INHERIT_ZERO) || defined(MC_INHERIT_ZERO)
+#define WANT_WIPE	1
+#else
+#define WANT_WIPE	0
+#endif
+
+/*
+ * Wherever the headers offer a way, obm_wipe_on_fork() must use it: a
+ * fork child finds the range zeroed, also one that is not a whole number
+ * of pages (the embedded generator's state), and the pools' random
+ * reservoir is marked as wiped.  Without it, the callers fall back to a
+ * pid check, and every child keeps a copy of its parent's generator
+ * state until it next allocates (OBM FIX #25: illumos' MC_INHERIT_ZERO
+ * was not used).  Elsewhere it must say it did nothing.
+ */
+static void
+t_static_wipe_on_fork(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), len = pg + 100, i;
+	unsigned char *p;
+	int r, status;
+	pid_t pid;
+
+	free(malloc(1));
+	p = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+	    -1, 0);
+	CHECK(p != MAP_FAILED);
+	memset(p, 0xa5, 2 * pg);
+	errno = 0;
+	r = obm_test_wipe_on_fork(p, len);
+	if (!WANT_WIPE) {
+		CHECK(r == -1);
+		CHECK(obm_test_reservoir_wiped() == 0);
+		CHECK(munmap(p, 2 * pg) == 0);
+		return;
+	}
+	if (r != 0)
+		fprintf(stderr, "obm_wipe_on_fork: %d (errno %d)\n", r, errno);
+	CHECK(r == 0);
+	CHECK(obm_test_reservoir_wiped() == 1);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		for (i = 0; i < len; i++)
+			if (p[i] != 0)
+				_exit(1);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	for (i = 0; i < 2 * pg; i++)		/* the parent keeps its own */
+		CHECK(p[i] == 0xa5);
+	CHECK(munmap(p, 2 * pg) == 0);
+}
+
 static void
 t_static_fork_busy_pool_realloc(void)
 {
@@ -3682,6 +3751,7 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, OPT("M"), E_OK,
 	    NULL },
+	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
