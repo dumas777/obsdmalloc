@@ -32,6 +32,7 @@ No test is expected to fail on any supported system. These are normal:
 - **`skipped (32-bit ls)`** and the like: illumos ships some programs as 32-bit, and a 64-bit library cannot be loaded into them.
 - **`run without it skipped`** (address randomisation): the system cannot turn it off for a single program, or a sandbox forbids it.
 - **`conceal_nodump skipped (core dumps are off ...)`** or **`(the system wrote no core file ...)`**: on DragonFly BSD and Solaris this test has to write a core file and search it. `ulimit -c unlimited` allows it, unless the system's own settings forbid core files or send them elsewhere.
+- **`static_sealed skipped (obsdmalloc cannot seal memory here ...)`:** obsdmalloc locks its settings in memory with Linux 6.10's `mseal` or FreeBSD's `PROT_MAX`. Other systems have neither, and a sandbox or container may refuse the first.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
@@ -53,7 +54,7 @@ This breaks one protection at a time and requires a test to fail, so `caught` is
 
 `make mutate` does not go by the system's name. For each mutant that is not caught it measures whether the changed code acts on this machine at all, and only then prints `ok (not caught, normal here)`. Anything else that is not caught is `NOT CAUGHT` and fails.
 
-These are the ones seen so far. Yours may differ with the kernel version and settings:
+These are the ones seen so far. Yours may differ with the kernel version and settings, and one listed here that your run catches is no problem either:
 
 | System | Not caught, normally |
 |---|---|
@@ -65,7 +66,7 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | DragonFly BSD | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
 | Solaris 11.4 | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` |
 | illumos | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `recursion` |
-| GNU/Hurd | `pagesize_exit`, and probably others: not run in full |
+| GNU/Hurd | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 

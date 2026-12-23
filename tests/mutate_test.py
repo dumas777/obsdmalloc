@@ -6,6 +6,7 @@ measurement shows why (mutate.NORMAL); any other one must stay a failure.
 Systems without a feature are imitated by hiding its macro from the
 compiler.  Run from the top of the checkout, as mutate.py is.
 """
+import concurrent.futures
 import contextlib
 import io
 import os
@@ -55,6 +56,33 @@ def hidden(*macros):
         yield
     finally:
         mutate.CC = old
+
+
+class RealCode(unittest.TestCase):
+    """"Caught" means something only if the same check passes without the
+    mutation.  Until 2026-12-23 both page-size mutants were built for the
+    right page size, so check_pagesize.sh failed whatever they changed."""
+
+    def test_every_check_passes(self):
+        checks = []
+        for _, path, _, how, extra in mutate.MUTANTS:
+            c = (path if path not in ('obsdmalloc.c', 'obm_random.c')
+                 else 'obsdmalloc.c', how, tuple(extra))
+            if how.startswith('random'):
+                c = (path,) + c[1:]
+            if c not in checks:
+                checks.append(c)
+        os.makedirs(mutate.OUT, exist_ok=True)
+
+        def fails(i):
+            path, how, extra = checks[i]
+            return mutate.check('real%d' % i, path, [], how, list(extra))
+
+        n = max(1, min(4, (os.cpu_count() or 1) // 2))
+        with concurrent.futures.ThreadPoolExecutor(n) as pool:
+            bad = [checks[i][1] for i, f in
+                   enumerate(pool.map(fails, range(len(checks)))) if f]
+        self.assertEqual(bad, [], 'these fail on the real code too')
 
 
 class Verdicts(unittest.TestCase):

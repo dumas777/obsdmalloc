@@ -1922,11 +1922,9 @@ t_realloc_hint_no_leak(void)
 
 	free(malloc(sz));
 	before = vm_size();
-	if (before == 0) {
-		fprintf(stderr, "RLIMIT_AS is not enforced here: "
-		    "realloc_hint_no_leak checks nothing\n");
-		return;
-	}
+	if (before == 0)
+		skip("the system does not enforce RLIMIT_AS, which this test "
+		    "measures with");
 	for (i = 0; i < 200; i++) {
 		unsigned char *p = malloc(sz), *s, *q;
 
@@ -1962,10 +1960,9 @@ t_random_refills(void)
 	unsigned long before;
 	int i;
 
-	if (obm_test_random_refills == NULL) {
-		CHECK(getenv("OBM_TEST_STATIC") == NULL);	/* must exist */
-		return;				/* preloaded: hidden, skip */
-	}
+	if (obm_test_random_refills == NULL && getenv("OBM_TEST_STATIC") == NULL)
+		skip("static suite only");	/* preloaded: hidden */
+	CHECK(obm_test_random_refills != NULL);
 	before = obm_test_random_refills();
 	for (i = 0; i < N; i++)
 		free(malloc(32));
@@ -2126,10 +2123,9 @@ t_no_false_sharing(void)
 	uintptr_t a[3], b[3];
 	int i, j, n;
 
-	if (obm_test_pool_layout == NULL) {
-		CHECK(getenv("OBM_TEST_STATIC") == NULL);	/* must exist */
-		return;				/* preloaded: hidden, skip */
-	}
+	if (obm_test_pool_layout == NULL && getenv("OBM_TEST_STATIC") == NULL)
+		skip("static suite only");	/* preloaded: hidden */
+	CHECK(obm_test_pool_layout != NULL);
 	free(malloc(1));			/* pools set up */
 	n = obm_test_pool_layout(-1, NULL);
 	CHECK(n >= 2);
@@ -2639,7 +2635,8 @@ t_mmap_scattered(void)
 	int i, close = 0;
 
 	if (getenv("OBM_TEST_HINT_ONLY") != NULL)
-		return;
+		skip("this run places mappings by hints only, which the "
+		    "kernel may ignore");
 	for (i = 0; i < N; i++) {
 		p[i] = malloc(sz);
 		CHECK(p[i] != NULL);
@@ -2789,7 +2786,8 @@ t_static_sealed(void)
 {
 	free(malloc(1));
 	if (!kernel_can_seal())
-		return;
+		skip("obsdmalloc cannot seal memory here: no mseal, no "
+		    "PROT_MAX, or a sandbox refuses it");
 	check_sealed();
 }
 
@@ -2969,7 +2967,7 @@ t_static_fork_new_window(void)
 
 	free(malloc(300000));		/* a mapping: there is a window */
 	if (obm_test_randmap_window() == 0)
-		return;			/* no option M here */
+		skip("random placement, option M, is off here");
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0)
@@ -3090,7 +3088,7 @@ t_static_fork_random_cleared(void)
 	free(malloc(1));			/* seeds a pool's generator */
 	obm_test_random_state(s);
 	if (s[1] == 0)
-		return;				/* libc's arc4random */
+		skip("this build uses the C library's arc4random");
 	CHECK(s[0] != 0 && s[2] != 0);
 	CHECK(!all_zero(s[2], s[3]));
 	pid = fork();

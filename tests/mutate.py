@@ -29,6 +29,11 @@ REPO = os.getcwd()
 OUT = os.path.join(REPO, 'tests', 'mutants')
 CC = shlex.split(os.environ.get('CC', 'cc'))
 PAGE_SHIFT = os.environ.get('OBM_PAGE_SHIFT', '12')
+# For the page-size check: a size this system does not have, and what the
+# linker needs for it (the Makefile's probe: GNU/Hurd's loader kills a
+# program or library with 8K-aligned data otherwise).
+WRONG_SHIFT = '13' if PAGE_SHIFT == '12' else '12'
+WRONG_LDFLAGS = shlex.split(os.environ.get('OBM_WRONG_LDFLAGS', ''))
 # NetBSD has no libdl (dlopen is in libc): "-ldl" there failed to link
 # (2026-12-07).  Unset (run by hand): -ldl, as before.
 TEST_DL = shlex.split(os.environ.get('TEST_DL', '-ldl'))
@@ -48,6 +53,34 @@ HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']
 
+# For the two randmap_stack_* mutants.  So that the cut acts on every run,
+# the range is set to run from above the data segment's space (or half the
+# stack's address, the higher) to just above the stack, wherever that
+# leaves room for the stack's growth space; else the range is kept.
+# Before, it was the kernel's "maps low" one, from its mappings to the top,
+# which does not always hold the stack:
+# - on a riscv64 Sv39 board, whose stack and mmap base are randomised by
+#   only about 1 GiB each, the stack lay nearer that range's bottom, or
+#   above its top, in about 1 run of 3 (randmap_stack_growth, 15 of 40 not
+#   caught; changed on 2026-12-16);
+# - on x86_64 Linux it lies in the last 64 MiB below 2^47, above that
+#   range's top, in about 1 run of 270, and always without ASLR
+#   (randmap_stack_in_range, 1 of 300 not caught; changed on 2026-12-23).
+# On FreeBSD 15 amd64 the stack lies just above the data segment's space,
+# so there is no such room: neither is caught there, as before (a range from
+# half the stack's address failed the test without the mutation too).
+STACK_CUT = '\tif (here >= lo && here < hi) {'
+STACK_RANGE = (
+    '\t{\n'
+    '\t\tuintptr_t l = db > here / 2 ? db : here / 2;\n'
+    '\n'
+    '\t\tl = (l + wsz - 1) & ~(wsz - 1);\n'
+    '\t\tif (here > l && here - l > gap + 8 * wsz) {\n'
+    '\t\t\tlo = l;\n'
+    '\t\t\thi = (here + 4 * wsz) & ~(wsz - 1);\n'
+    '\t\t}\n'
+    '\t}\n')
+
 # name, file, [(old, new), ...], check, extra compiler flags
 # check: "runner:t1,t2"   tests/obmtest -t ..., library preloaded
 #        "static:t1,t2"   tests/obmtest.c linked with the mutant objects
@@ -56,8 +89,10 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 #        "static_noaslr:t1,t2"  the static test, then again without address
 #                         space randomisation (tests/noaslr.sh)
 #        "fuzz"           tests/fuzz_ops, 8 s, options "" and "C"
-#        "conf", "pagesize", "opts_global", "exports", "build",
-#        "random", "random_fallback"
+#        "pagesize"       tests/check_pagesize.sh, the library built for the
+#                         wrong page size
+#        "conf", "opts_global", "exports", "build", "random",
+#        "random_fallback"
 #        "ext_refs"       tests/obmtest.c built with the mutated
 #                         tests/obm_ext.h, then tests/check_ext_refs.sh
 #        "env_failclosed" tests/check_env_failclosed.sh against the mutant
@@ -252,35 +287,13 @@ MUTANTS = [
      'static:static_randmap_fallback', []),
     ('randmap_stack_in_range', 'obsdmalloc.c',
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
-      ('\tif (here >= lo && here < hi) {', '\tif (0) {')],
+      (STACK_CUT, STACK_RANGE + '\tif (0) {')],
      'static_noaslr:static_randmap_range', []),
     # The stack itself kept out of the range, but not the space it grows
     # into (OBM FIX #15): the range ends 4 MiB below it, less than any
-    # stack limit.  So that the cut acts on every run, the range is set to
-    # run from above the data segment's space (or half the stack's
-    # address, the higher) to just above the stack, wherever that leaves
-    # room for the stack's growth space; else the real range is kept.
-    # Until 2026-12-16 the range was the kernel's "maps low" one, from its
-    # mappings to the top: on a riscv64 Sv39 board, whose stack and mmap
-    # base are randomised by only about 1 GiB each, the stack lay nearer
-    # that range's bottom, or above its top, in about 1 run of 3, and the
-    # mutated line never ran (15 of 40 not caught).  On FreeBSD 15 amd64
-    # the stack lies just above the data segment's space, so there is no
-    # such room: the mutant is not caught there, as before (a range from
-    # half the stack's address failed the test without the mutation too).
-    # Without the 4 MiB line the test passes with this range.
+    # stack limit.  Without the 4 MiB line the test passes with this range.
     ('randmap_stack_growth', 'obsdmalloc.c',
-     [('\tif (here >= lo && here < hi) {',
-       '\t{\n'
-       '\t\tuintptr_t l = db > here / 2 ? db : here / 2;\n'
-       '\n'
-       '\t\tl = (l + wsz - 1) & ~(wsz - 1);\n'
-       '\t\tif (here > l && here - l > gap + 8 * wsz) {\n'
-       '\t\t\tlo = l;\n'
-       '\t\t\thi = (here + 4 * wsz) & ~(wsz - 1);\n'
-       '\t\t}\n'
-       '\t}\n'
-       '\tif (here >= lo && here < hi) {'),
+     [(STACK_CUT, STACK_RANGE + STACK_CUT),
       ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
        '\t\t\thi = here - ((uintptr_t)4 << 20);')],
      'static_noaslr:static_randmap_range', []),
@@ -523,13 +536,14 @@ SEAL_WITNESS = [
      '\tr = syscall(SYS_mseal, p, len, 0);\n\tif (r == 0)\n\t\tabort();\n'),
     ('\t    PROT_READ));\n#else\n',
      '\t    PROT_READ));\n\tif (r == 0)\n\t\tabort();\n#else\n')]
-SEAL_REASON = ('the kernel cannot seal memory, or a sandbox refuses it '
-               '(needs Linux 6.10+ mseal, or FreeBSD\'s PROT_MAX)')
+SEAL_REASON = ('obsdmalloc cannot seal memory here, or a sandbox refuses it '
+               '(it uses Linux 6.10+ mseal, or FreeBSD\'s PROT_MAX)')
 NORMAL = {
     'conceal_madvise': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
     'pool_rng_nopid': ('notest', None,
-        'the system has no fork call a test can make past the C library'),
+        'the system has no fork call that skips the C library\'s fork '
+        'handlers'),
     'seal_options_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_block_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'wipe_on_fork_off': ('unreached',
@@ -544,15 +558,15 @@ NORMAL = {
         [('\tif (kmin > top)\n\t\tkmin = top;\n',
           '\tif (kmax >= top)\n\t\tabort();\n')],
         'the kernel places mappings below the limit this is about'),
-    # the first edit is the mutant's own; then: is the stack in the range?
+    # the mutant's own range; then: is the stack in it?
     'randmap_stack_in_range': ('unreached',
         [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
-         ('\tif (here >= lo && here < hi) {',
+         (STACK_CUT, STACK_RANGE +
           '\tif (here >= lo && here < hi)\n\t\tabort();\n\tif (0) {')],
         'the stack lies outside the range for random placement anyway'),
-    # its first edit is added from MUTANTS below
     'randmap_stack_growth': ('unreached',
-        [('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
+        [(STACK_CUT, STACK_RANGE + STACK_CUT),
+         ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
           '\t\t\tabort();')],
         'the stack never cuts the range for random placement short'),
     'randmap_data_in_range': ('unreached',
@@ -575,9 +589,6 @@ NORMAL = {
         'an abort() this early ends any program with exit status 127, as '
         'the mutant does'),
 }
-for _m in MUTANTS:
-    if _m[0] == 'randmap_stack_growth':
-        NORMAL[_m[0]][1].insert(0, _m[2][0])
 
 RELOCK_C = '''
 #include <errno.h>
@@ -730,9 +741,9 @@ def build(name, path, edits, extra, defs=()):
     return objs
 
 
-def shared(name, objs, tag=''):
+def shared(name, objs, tag='', ldflags=()):
     so = os.path.join(OUT, 'lib%s%s.so' % (name, tag))
-    sh(CC + ['-shared', '-o', so] + objs + ['-lpthread'])
+    sh(CC + ['-shared', '-o', so] + list(ldflags) + objs + ['-lpthread'])
     return so
 
 
@@ -806,6 +817,13 @@ def check(name, path, edits, how, extra):
                       '-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
         return run(['./tests/conf_test'],
                    {'LD_PRELOAD': shared(name, objs, '-conf')}) != 0
+    if how == 'pagesize':
+        objs = build(name, path, edits, extra,
+                     ['-UOBM_PAGE_SHIFT', '-DOBM_PAGE_SHIFT=' + WRONG_SHIFT])
+        so = shared(name, objs, '-wrongpage', WRONG_LDFLAGS)
+        return run(['sh', 'tests/check_pagesize.sh', so,
+                    './tests/pagesize_test',
+                    os.path.abspath('tests/early_abort.so')]) != 0
     objs = build(name, path, edits, extra)
     if how.startswith('runner:'):
         so = shared(name, objs)
@@ -838,10 +856,6 @@ def check(name, path, edits, how, extra):
         return any(run(['./tests/fuzz_ops', '-j', '2', '-t', '8', '-o', crash],
                        {'LD_PRELOAD': so, 'OBSDMALLOC_OPTIONS': o}) != 0
                    for o in ('', 'C'))
-    if how == 'pagesize':
-        return run(['sh', 'tests/check_pagesize.sh', shared(name, objs),
-                    './tests/pagesize_test',
-                    os.path.abspath('tests/early_abort.so')]) != 0
     if how == 'opts_global':
         return run(['./tests/opts_global'],
                    {'LD_PRELOAD': shared(name, objs)}) != 0

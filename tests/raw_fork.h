@@ -1,9 +1,9 @@
 /*
- * raw_fork(): a child made by the system call itself, past libc's fork(),
- * so no fork handler runs in it.  Defines HAVE_RAW_FORK where there is
- * such a call: Linux's clone(2), fork's own number (the BSDs), or
- * forksys, whose subcode 0 is fork (Solaris, illumos).  Not on
- * Darwin, whose libc would keep the parent's process ID.
+ * raw_fork(): a child in which no fork handler runs, made past libc's
+ * fork().  Defines HAVE_RAW_FORK where there is a way: Linux's clone(2),
+ * fork's own system call (the BSDs), forksys, whose subcode 0 is fork
+ * (Solaris, illumos), or glibc's _Fork() (GNU/Hurd, which has no system
+ * calls).  Not on Darwin, whose libc would keep the parent's process ID.
  */
 #ifndef OBM_RAW_FORK_H
 #define OBM_RAW_FORK_H
@@ -38,6 +38,14 @@ raw_fork(void)
 #endif
 	/* some kernels return the parent's ID in the child, for libc to fix */
 	return getpid() != parent ? 0 : r;
+}
+#elif defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+#define HAVE_RAW_FORK
+static pid_t
+raw_fork(void)
+{
+	return _Fork();
 }
 #endif
 
