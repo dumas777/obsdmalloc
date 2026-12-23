@@ -28,7 +28,7 @@
  * arc4random_uniform.c rev 1.3 (Copyright (c) 2008, Damien Miller), and
  * chacha_private.h rev 1.3 (D. J. Bernstein's chacha-merged.c, version
  * 20080118, public domain).  The generator itself is unchanged: reseeded
- * from getentropy() after 1 to 2 MiB (a random interval), with the key
+ * from the system after 1 to 2 MiB (a random interval), with the key
  * replaced after every 1 KiB block for backtracking resistance.  The OS
  * glue below replaces OpenBSD's arc4random.h.
  *
@@ -492,13 +492,62 @@ _rs_init(unsigned char *buf, size_t n)
 	chacha_ivsetup(&rsx->rs_chacha, buf + KEYSZ);
 }
 
+/*
+ * n bytes from the system.
+ *
+ * OBM FIX (#28): on GNU/Hurd, read the random device directly.  glibc's
+ * getentropy() there reads it with a lock held, which fork children
+ * inherit held when another thread was in it (in the program's own
+ * arc4random(), say), and never reset: the child then hung for good at its
+ * first malloc(), or in fork() itself.  This does what getentropy() does,
+ * without the lock: the same device, looked up and read by the Hurd's own
+ * calls.  Not open(): that needs a free file descriptor, and is a
+ * cancellation point.  If the device is not there (a chroot), getentropy()
+ * may still have it open from before.
+ */
+static int
+_rs_entropy(unsigned char *buf, size_t n)
+{
+#if OBM_HAVE_HURD_IO
+	int saved_errno = errno;
+	file_t dev = file_name_lookup("/dev/urandom", O_RDONLY, 0);
+	size_t have = 0;
+
+	while (MACH_PORT_VALID(dev) && have < n) {
+		char *p = (char *)buf + have;
+		mach_msg_type_number_t got = (mach_msg_type_number_t)(n - have);
+		error_t err = io_read(dev, &p, &got, -1, n - have);
+
+		if (err == EINTR)
+			continue;
+		if (err != 0 || got == 0)
+			break;
+		if (p != (char *)buf + have) {	/* sent as pages of its own */
+			if (got <= n - have)
+				memcpy(buf + have, p, got);
+			obm_explicit_bzero(p, got);
+			vm_deallocate(mach_task_self(), (vm_address_t)p, got);
+		}
+		if (got > n - have)
+			break;
+		have += got;
+	}
+	if (MACH_PORT_VALID(dev))
+		mach_port_deallocate(mach_task_self(), dev);
+	errno = saved_errno;
+	if (have == n)
+		return (0);
+#endif
+	return (getentropy(buf, n));
+}
+
 static void
 _rs_stir(void)
 {
 	unsigned char rnd[KEYSZ + IVSZ];
 	uint32_t rekey_fuzz = 0;
 
-	if (getentropy(rnd, sizeof rnd) == -1)
+	if (_rs_entropy(rnd, sizeof rnd) == -1)
 		_getentropy_fail();
 
 	if (!rs)

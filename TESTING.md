@@ -33,7 +33,7 @@ No test is expected to fail on any supported system. These are normal:
 - **`run without it skipped`** (address randomisation): the system cannot turn it off for a single program, or a sandbox forbids it.
 - **`conceal_nodump skipped (core dumps are off ...)`** or **`(the system wrote no core file ...)`**: on DragonFly BSD and Solaris this test has to write a core file and search it. `ulimit -c unlimited` allows it, unless the system's own settings forbid core files or send them elsewhere.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
-- **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and **`fork_libc_random` skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them.
+- **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
 

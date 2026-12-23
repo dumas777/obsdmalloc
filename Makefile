@@ -152,7 +152,7 @@ all: libobsdmalloc.so libobsdmalloc.a
 # records which of them this compiler can build and link.  NONE must
 # work, or the probes mean nothing.
 OBM_PROBES =	ISSETUGID GETAUXVAL GETPROGNAME INVOCATION_NAME PROGNAME \
-		ARC4RANDOM USABLE_CONST SBRK
+		ARC4RANDOM USABLE_CONST SBRK HURD_IO
 OBM_PROBE_CC =	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) \
 		-Werror=implicit-function-declaration -DOBM_PROBE
 
@@ -482,8 +482,9 @@ tests/random_test_sys: tests/random_test.c tests/raw_fork.h $(SRCS)
 	    tests/random_test.c $(TEST_LIBS)
 
 # Does libc's own arc4random() work in a fork child of a threaded
-# program?  No: GNU/Hurd's glibc 2.43.  Then the libc variant of make test
-# skips fork_threads, with a note (see the program).
+# program?  No: GNU/Hurd's glibc 2.44, FreeBSD's libc.  Then the libc
+# variant of make test skips the tests that fork while other threads run,
+# with a note (see the program).
 tests/arc4_fork_control: tests/arc4_fork_control.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ \
 	    tests/arc4_fork_control.c $(TEST_LIBS)

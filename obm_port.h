@@ -91,6 +91,9 @@
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
 #endif
+#ifndef OBM_HAVE_HURD_IO
+#define OBM_HAVE_HURD_IO	0	/* GNU/Hurd's file_name_lookup, io_read */
+#endif
 #ifndef OBM_HAVE_USABLE_CONST		/* no conflicting prototype in sight */
 #define OBM_HAVE_USABLE_CONST	1
 #endif
@@ -131,6 +134,10 @@
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
 #endif
+#if OBM_HAVE_HURD_IO || defined(OBM_PROBE_HURD_IO)
+#include <hurd.h>
+#include <hurd/io.h>
+#endif
 
 /* 64-bit only, by the owner's decision: 32-bit has too little address
  * space for random placement (option M), and is never tested. */
@@ -169,6 +176,15 @@ int main(void)
 }
 #elif defined(OBM_PROBE_SBRK)
 int main(void) { return sbrk(0) == (void *)-1; }
+#elif defined(OBM_PROBE_HURD_IO)
+int main(void)
+{
+	char b[4], *p = b;
+	mach_msg_type_number_t n = sizeof(b);
+
+	return io_read(file_name_lookup("/dev/urandom", O_RDONLY, 0), &p, &n,
+	    -1, sizeof(b)) != 0;
+}
 #elif defined(OBM_PROBE_USABLE_CONST)
 size_t	malloc_usable_size(const void *);	/* clashes with no header's? */
 int main(void) { return 0; }

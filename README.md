@@ -148,7 +148,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 167 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 168 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;

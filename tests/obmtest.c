@@ -1794,10 +1794,11 @@ arc4_spinner(void *arg)
  * under SU; the same on FreeBSD 15.2).  The child itself never calls the C library's generator.
  */
 static void
-t_fork_libc_random(void)
+fork_libc_random(int nofile)
 {
 	pthread_t t[2], c;
-	int i, status;
+	struct rlimit rl;
+	int i, n, status;
 
 	*(void **)&libc_arc4random_buf = dlsym(RTLD_DEFAULT, "arc4random_buf");
 	if (libc_arc4random_buf == NULL)
@@ -1810,6 +1811,19 @@ t_fork_libc_random(void)
 
 		CHECK(pid >= 0);
 		if (pid == 0) {
+			if (nofile) {
+				/* a low limit, then use it up: GNU/Hurd's
+				 * alone does not stop open().  Before
+				 * alarm(), which may allocate there */
+				if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+					_exit(4);
+				rl.rlim_cur = 64;
+				if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+					_exit(5);
+				for (n = 0; open("/dev/null", O_RDONLY) != -1;)
+					if (++n > 100000)
+						_exit(6);
+			}
 			signal(SIGALRM, child_alarm);
 			alarm(10);
 			if (pthread_create(&c, NULL, child_worker, NULL) != 0)
@@ -1824,6 +1838,22 @@ t_fork_libc_random(void)
 	stop_spinning = 1;
 	for (i = 0; i < 2; i++)
 		pthread_join(t[i], NULL);
+}
+
+static void
+t_fork_libc_random(void)
+{
+	fork_libc_random(0);
+}
+
+/*
+ * OBM FIX (#28): the same in a child that can open no file.  The way
+ * around GNU/Hurd's getentropy() must not need a file descriptor.
+ */
+static void
+t_fork_libc_random_nofile(void)
+{
+	fork_libc_random(1);
 }
 
 /*
@@ -3939,6 +3969,8 @@ static const struct test tests[] = {
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
 	{ "fork_libc_random",	t_fork_libc_random,	NULL,	E_OK, NULL },
+	{ "fork_libc_random_nofile", t_fork_libc_random_nofile, NULL, E_OK,
+	    NULL },
 	{ "message_format",	t_message_format,	NULL,	E_ABORT,
 	    "%PROG%(%PID%) in free(): double free 0x" },
 	{ "unknown_option",	t_unknown_option,	OPT("Z"), E_OK,
@@ -4139,7 +4171,7 @@ run_one(const char *self, const struct test *t)
 	 * fork while other threads run are left out.
 	 */
 	if ((strcmp(t->name, "fork_threads") == 0 ||
-	    strcmp(t->name, "fork_libc_random") == 0) &&
+	    strncmp(t->name, "fork_libc_random", 16) == 0) &&
 	    getenv("OBM_TEST_LIBC_FORK_HANGS") != NULL &&
 	    getenv("OBM_TEST_LIBC_FORK_HANGS")[0] != '\0') {
 		printf("%-24s skipped (the C library's arc4random hangs "
