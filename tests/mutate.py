@@ -42,7 +42,7 @@ LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
 # getpwnam_r() on illumos, not the draft one
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
               '-D_POSIX_PTHREAD_SEMANTICS', '-w']
-# the embedded generator, also where libc's is the default (FreeBSD)
+# the embedded generator, also in a build that chose the C library's
 EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',

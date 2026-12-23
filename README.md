@@ -56,12 +56,13 @@ musl works out of the box: the library brings its own `arc4random` and list macr
 
 Where the C library has no stack-protector support of its own (Solaris: it is in libssp), the build links the shared library with `-fstack-protector-strong`, which adds libssp. A program that links `libobsdmalloc.a` there needs the same flag (or `-lssp`).
 
-**Random numbers.** By default the allocator uses the C library's `arc4random(3)` on FreeBSD, whose libc has OpenBSD's design, and the embedded copy (`obm_random.c`) everywhere else. To choose explicitly:
+**Random numbers.** The allocator uses its own copy of OpenBSD's `arc4random(3)` (`obm_random.c`). To use the C library's instead, where it has one (NetBSD, Solaris, illumos, glibc 2.36+; musl has none):
 
 ```sh
-make OBM_SYSTEM_ARC4RANDOM=1   # the C library's: FreeBSD, NetBSD, glibc 2.36+
-make OBM_SYSTEM_ARC4RANDOM=0   # the embedded one (musl has no arc4random)
+make OBM_SYSTEM_ARC4RANDOM=1
 ```
+
+Don't do this on FreeBSD or MidnightBSD: their C library leaves its generator locked in the child of a `fork()`, and the child can then hang in `malloc`.
 
 Either way, that process-wide generator is only used for seeding. Each pool runs its own ChaCha20 generator (arc4random's construction), so threads allocating in different pools never wait on a shared lock for random bytes. A pool reseeds from the process-wide generator after 1 to 2 MiB.
 
@@ -147,7 +148,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 166 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 167 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -177,8 +178,8 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 
 ## Status
 
-- Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.24), with gcc 14 and 15, clang 19 and 22. On bare metal too (Intel i5-12400, as of 2026-12-19; Linux Mint Debian Edition 7 with glibc 2.41, gcc 14 and clang 19, and an Alpine 3.25 chroot with musl 1.2.6, gcc 15 and clang 23): the full suites, mutation testing (every mutant caught) and all the fuzzers, except gcc's ThreadSanitizer on Alpine, which does not work there.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, illumos (OpenIndiana Hipster 2026.10 x86_64, as of 2026-12-22: the full suites and mutation testing, with gcc 15 and clang 23; OmniOS r151054 x86_64, as of 2026-12-22: the same, with gcc 14 and clang 20), aarch64 Linux (Debian sid, as of 2026-12-19, with glibc 2.44 and 4 KiB pages: the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; Alpine 3.24 with musl and 4 KiB pages: the full suites and mutation testing; Ubuntu 26.04 with glibc and Alpine 3.25 with musl, both with 64 KiB pages: the same and the fuzzers, where a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory), riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing: the full suites, mutation testing and all the fuzzers), ppc64le Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a POWER9 virtual machine with 4 KiB pages and, as of 2026-12-22, with 64 KiB pages: the full suites, mutation testing, and the fuzzer under ASan, UBSan and TSan, where with 64 KiB pages the sanitizers outgrew the machine's 4 GB of memory with random placement on unless each run was kept to a few seconds; not libFuzzer, which neither distribution packages for ppc64le), and big-endian ppc64 Linux (Debian sid with glibc 2.44 and a Gentoo chroot with musl 1.2.6, as of 2026-12-22, on an NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec; the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; with musl, only clang has sanitizers), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on Apple's macOS.
+- Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.25), with gcc 14 and 15, clang 19 and 23. On bare metal too (Intel i5-12400, as of 2026-12-19; Linux Mint Debian Edition 7 with glibc 2.41, gcc 14 and clang 19, and an Alpine 3.25 chroot with musl 1.2.6, gcc 15 and clang 23): the full suites, mutation testing (every mutant caught) and all the fuzzers, except gcc's ThreadSanitizer on Alpine, which does not work there.
+- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 and 15.2 amd64, NetBSD 11.1 amd64, DragonFly BSD, Solaris 11.4 x86, illumos (OpenIndiana Hipster 2026.10 x86_64, as of 2026-12-22: the full suites and mutation testing, with gcc 15 and clang 23; OmniOS r151054 x86_64, as of 2026-12-22: the same, with gcc 14 and clang 20), aarch64 Linux (Debian sid, as of 2026-12-19, with glibc 2.44 and 4 KiB pages: the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; Alpine 3.24 with musl and 4 KiB pages: the full suites and mutation testing; Ubuntu 26.04 with glibc and Alpine 3.25 with musl, both with 64 KiB pages: the same and the fuzzers, where a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory), riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing: the full suites, mutation testing and all the fuzzers), ppc64le Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a POWER9 virtual machine with 4 KiB pages and, as of 2026-12-22, with 64 KiB pages: the full suites, mutation testing, and the fuzzer under ASan, UBSan and TSan, where with 64 KiB pages the sanitizers outgrew the machine's 4 GB of memory with random placement on unless each run was kept to a few seconds; not libFuzzer, which neither distribution packages for ppc64le), and big-endian ppc64 Linux (Debian sid with glibc 2.44 and a Gentoo chroot with musl 1.2.6, as of 2026-12-22, on an NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec; the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; with musl, only clang has sanitizers), with gcc and clang. On Darwin (PureDarwin 26.5 arm64, 16 KiB pages, clang), only the unit suite has been run, preloaded and statically linked: that system has no compiler, so the tests are cross-built and the rest of `make test` does not run there. Not yet run on Apple's macOS.
 
 ## Acknowledgements
 

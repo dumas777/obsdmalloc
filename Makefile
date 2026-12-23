@@ -34,10 +34,10 @@
 # pages).  It is detected on the build machine; when cross-compiling, set
 # it yourself:  make OBM_PAGE_SHIFT=14        # 16 KiB pages
 #
-# Random numbers come from the C library's arc4random(3) on FreeBSD, and
-# from the embedded copy of OpenBSD's (obm_random.c) elsewhere.  Choose:
-#   make OBM_SYSTEM_ARC4RANDOM=1    # the C library's (glibc 2.36+, BSDs)
-#   make OBM_SYSTEM_ARC4RANDOM=0    # the embedded one
+# Random numbers come from the embedded copy of OpenBSD's arc4random(3),
+# obm_random.c.  To use the C library's instead (glibc 2.36+, BSDs; not on
+# FreeBSD, where a fork child can then hang):
+#   make OBM_SYSTEM_ARC4RANDOM=1
 
 CC ?=		cc
 CXX ?=		c++

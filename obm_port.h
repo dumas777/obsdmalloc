@@ -612,22 +612,25 @@ obm_threads_ready(void)
  *   OBM_SYSTEM_ARC4RANDOM=1  the C library's arc4random(3).  It must never
  *                            call malloc (the allocator calls it with a
  *                            pool lock held) and must be fork-safe on its
- *                            own.  The default on FreeBSD, whose libc has
- *                            OpenBSD's design.  glibc has it from 2.36,
- *                            but from 2.37 each call is a system call
- *                            unless the kernel offers vDSO getrandom
- *                            (glibc 2.41, Linux 6.11).
+ *                            own.  glibc has it from 2.36, but from 2.37
+ *                            each call is a system call unless the kernel
+ *                            offers vDSO getrandom (glibc 2.41, Linux
+ *                            6.11).
  *   OBM_SYSTEM_ARC4RANDOM=0  the embedded copy of OpenBSD's, obm_random.c
- *                            (hidden).  The default elsewhere: whether a
+ *                            (hidden).  The default everywhere: whether a
  *                            C library's version is safe here has to be
  *                            checked by hand, system by system.
+ *
+ * OBM FIX (#27): the C library's was the default on FreeBSD until
+ * 2026-12-23.  Its lock is not reset in fork children.  libc skips it while
+ * a process has one thread, but pthread_create() ends that just before it
+ * allocates: when another thread of the parent held the lock at the fork,
+ * the child hung for good in malloc, in its first pthread_create() or the
+ * new thread (seen on MidnightBSD 4.0.9 and FreeBSD 15.2, on both without
+ * obsdmalloc too: tests/arc4_fork_control.c).
  */
 #ifndef OBM_SYSTEM_ARC4RANDOM
-#if defined(__FreeBSD__)
-#define OBM_SYSTEM_ARC4RANDOM	1
-#else
 #define OBM_SYSTEM_ARC4RANDOM	0
-#endif
 #endif
 
 /*

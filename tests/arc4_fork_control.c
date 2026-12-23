@@ -13,6 +13,11 @@
  * that run alone, and says so; where the C library is fixed, the run is
  * strict again by itself.
  *
+ * FreeBSD's libc (seen on MidnightBSD 4.0.9, 2026-12-23) fails it another
+ * way: its lock stays held in the child too, but is skipped until the child
+ * creates a thread.  So each child calls arc4random() itself, then from a
+ * new thread.
+ *
  * Exits 0 when every child got its bytes, 1 when one hung.
  */
 #include <pthread.h>
@@ -26,29 +31,41 @@
 enum { SPINNERS = 2, FORKS = 20 };
 
 static volatile sig_atomic_t stop;
-static volatile unsigned int sink;
 static int running;		/* spinners that have called arc4random() */
 
 static void *
 spin(void *arg)
 {
-	(void)arg;
-	sink += arc4random();
+	/* large: a generator with a lock then holds it nearly all the time */
+	static char buf[SPINNERS][1 << 18];
+	char *b = buf[*(int *)arg];
+
+	arc4random_buf(b, sizeof(buf[0]));
 	__atomic_fetch_add(&running, 1, __ATOMIC_RELEASE);
 	while (!stop)
-		sink += arc4random();
+		arc4random_buf(b, sizeof(buf[0]));
+	return NULL;
+}
+
+static void *
+once(void *arg)
+{
+	(void)arg;
+	(void)arc4random();
 	return NULL;
 }
 
 int
 main(void)
 {
-	pthread_t t[SPINNERS];
-	int i, st, hung = 0;
+	pthread_t t[SPINNERS], c;
+	int i, st, hung = 0, id[SPINNERS];
 
-	for (i = 0; i < SPINNERS; i++)
-		if (pthread_create(&t[i], NULL, spin, NULL) != 0)
+	for (i = 0; i < SPINNERS; i++) {
+		id[i] = i;
+		if (pthread_create(&t[i], NULL, spin, &id[i]) != 0)
 			return 2;
+	}
 	/* fork only while they are calling it */
 	while (__atomic_load_n(&running, __ATOMIC_ACQUIRE) < SPINNERS)
 		sched_yield();
@@ -60,6 +77,9 @@ main(void)
 		if (pid == 0) {
 			alarm(2);	/* default action: killed */
 			(void)arc4random();
+			if (pthread_create(&c, NULL, once, NULL) != 0)
+				_exit(1);
+			pthread_join(c, NULL);
 			_exit(0);
 		}
 		if (waitpid(pid, &st, 0) != pid)
@@ -70,7 +90,8 @@ main(void)
 	for (i = 0; i < SPINNERS; i++)
 		pthread_join(t[i], NULL);
 	if (hung)
-		printf("arc4_fork_control: the C library's arc4random() hung "
-		    "in a fork child (fork %d)\n", i);
+		printf("%-24s ok (known system bug: the C library's own "
+		    "arc4random hangs after fork, so this run skips the "
+		    "tests that need it)\n", "arc4_fork_control");
 	return hung;
 }

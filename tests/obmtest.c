@@ -1694,7 +1694,7 @@ static void
 child_alarm(int sig)
 {
 	char buf[128], *p = buf;
-	static const char a[] = "fork_threads child stuck: ",
+	static const char a[] = "fork child stuck: ",
 	    b[] = " threads created, ", c[] = " finished\n";
 
 	(void)sig;
@@ -1769,6 +1769,62 @@ t_fork_threads(void)
 		pthread_join(t[i], NULL);
 }
 
+
+static void (*libc_arc4random_buf)(void *, size_t);
+
+static void *
+arc4_spinner(void *arg)
+{
+	/* large: a generator with a lock then holds it nearly all the time */
+	static char buf[2][1 << 18];
+	char *b = buf[arg != NULL];
+
+	while (!stop_spinning)
+		libc_arc4random_buf(b, sizeof(buf[0]));
+	return NULL;
+}
+
+/*
+ * fork() while other threads of the program are inside the C library's
+ * arc4random_buf(): malloc must still work in the child, from its first new
+ * thread too.  FreeBSD's libc keeps that generator's lock held in the
+ * child, and skips it only while the child has one thread: an allocator
+ * that seeds itself there hung in the child's first pthread_create(), or
+ * in the new thread (found on MidnightBSD, 2026-12-23, by fork_threads
+ * under SU; the same on FreeBSD 15.2).  The child itself never calls the C library's generator.
+ */
+static void
+t_fork_libc_random(void)
+{
+	pthread_t t[2], c;
+	int i, status;
+
+	*(void **)&libc_arc4random_buf = dlsym(RTLD_DEFAULT, "arc4random_buf");
+	if (libc_arc4random_buf == NULL)
+		skip("no arc4random in the C library, or a static program");
+	for (i = 0; i < 2; i++)
+		CHECK(pthread_create(&t[i], NULL, arc4_spinner,
+		    i == 0 ? NULL : &t) == 0);
+	for (i = 0; i < 20; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			signal(SIGALRM, child_alarm);
+			alarm(10);
+			if (pthread_create(&c, NULL, child_worker, NULL) != 0)
+				_exit(3);
+			child_created = 1;
+			pthread_join(c, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	stop_spinning = 1;
+	for (i = 0; i < 2; i++)
+		pthread_join(t[i], NULL);
+}
 
 /*
  * Address space in use, in bytes, on any system that enforces RLIMIT_AS
@@ -3882,6 +3938,7 @@ static const struct test tests[] = {
 	{ "threads_stress_F",	t_threads_stress,	OPT("F"), E_OK, NULL },
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
+	{ "fork_libc_random",	t_fork_libc_random,	NULL,	E_OK, NULL },
 	{ "message_format",	t_message_format,	NULL,	E_ABORT,
 	    "%PROG%(%PID%) in free(): double free 0x" },
 	{ "unknown_option",	t_unknown_option,	OPT("Z"), E_OK,
@@ -4077,11 +4134,12 @@ run_one(const char *self, const struct test *t)
 	/*
 	 * make test's libc variant, where the C library's own arc4random()
 	 * hangs in the child of a fork made while other threads call it
-	 * (tests/arc4_fork_control.c; GNU/Hurd's glibc).  obsdmalloc's fork
-	 * child handler draws random bytes, so only the test that forks
-	 * while other threads run is left out.
+	 * (tests/arc4_fork_control.c; GNU/Hurd's glibc, FreeBSD's libc).
+	 * obsdmalloc draws random bytes in the child, so only the tests that
+	 * fork while other threads run are left out.
 	 */
-	if (strcmp(t->name, "fork_threads") == 0 &&
+	if ((strcmp(t->name, "fork_threads") == 0 ||
+	    strcmp(t->name, "fork_libc_random") == 0) &&
 	    getenv("OBM_TEST_LIBC_FORK_HANGS") != NULL &&
 	    getenv("OBM_TEST_LIBC_FORK_HANGS")[0] != '\0') {
 		printf("%-24s skipped (the C library's arc4random hangs "
