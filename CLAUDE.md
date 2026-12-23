@@ -48,6 +48,12 @@
 - **Page size** is fixed at build time (`OBM_PAGE_SHIFT`, 12 to 16) and checked at startup.
 
 ## Testing
+- **Results must explain themselves to a stranger (the owner's rule, 2026-12-23).** Someone who checks out the project and runs `make test`, `make mutate` or `make fuzz` must never take a normal result on their system for a problem. For every new test, mutant or fuzz target:
+  - If it cannot pass or does not apply on some system, its own output says so, in a line that reads as a pass: `ok (...)` or `skipped (...)`, with the reason in plain words. Never leave the explanation only in this file.
+  - The reason is measured on the machine (a probe, a control program), never decided by the system's name, and asked only after a failure. A failure without a measured reason stays a failure.
+  - A new mutant that some system cannot catch gets an entry in `NORMAL` in `tests/mutate.py`: `unreached` (the mutant again, with `abort()` where the change makes a difference), `notest` or `probe`. `make mutate-test` checks that no excuse holds where the mutant is caught; run it after touching `NORMAL`, on Linux and wherever a new excuse applies.
+  - Update `TESTING.md` (what is normal, per system) in the same commit.
+- Verdicts: `make test`, `make mutate` and `make fuzz` end with a passed/FAILED line. Sanitizer runs go through `tests/san_run.sh`, which tells a finding (1) from a sanitizer that does not work there (2: `tests/san_control.c`, no obsdmalloc, fails too) and a killed run (3); all three stay non-zero. `check_san_run.sh` (in `make test`) tests it with stand-ins. The lists of uncaught mutants per system below are from before 2026-12-23; the excuses have been run only on x86_64 Linux so far (missing `mseal` and wipe-on-fork imitated by hiding their macros): run `make mutate` and `make mutate-test` on the BSDs, Solaris and illumos when those VMs are up.
 - `make test`:
   - `tests/obmtest` runs five or six times: preloaded; linked statically; the pattern-init build; the hint-only build (`-DOBM_NO_NOREPLACE -DOBM_RANDOM_FALLBACK`, the code paths for kernels without either feature); built as for an unknown system (`libobm_unknownos.so`); and, where libc has arc4random, `libobm_sysrandom.so`;
   - random_test runs normally and with the fallback forced;

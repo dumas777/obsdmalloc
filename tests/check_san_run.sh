@@ -1,0 +1,44 @@
+#!/bin/sh
+# tests/san_run.sh must tell three things apart: a failure the fuzzer
+# found, a run the system killed (out of memory), and a sanitizer that
+# does not work on this machine at all.  Needs no sanitizer: the compiler
+# and the fuzzer are stand-ins.
+#   check_san_run.sh <directory for temporary files>
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
+tmp=$1
+[ -d "$tmp" ] || mkdir "$tmp" || exit 1
+bad=0
+
+# stand-ins for the compiler: its program works, its program dies, and
+# it cannot build one (the last argument but one is -o's file)
+for k in works dies; do
+	{
+		echo '#!/bin/sh'
+		echo 'while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done'
+		[ $k = works ] && r=0 || r=1
+		echo "printf '#!/bin/sh\\nexit $r\\n' > \"\$o\"; chmod 755 \"\$o\""
+	} > "$tmp/cc-$k"
+	chmod 755 "$tmp/cc-$k"
+done
+
+# want <name> <status> <text> <compiler> <command>: check one verdict
+want() {
+	out=$(SAN_RUN_TMP="$tmp" sh tests/san_run.sh run "$4" -fsan \
+	    sh -c "$5" 2>&1)
+	st=$?
+	if [ $st -ne "$2" ] || ! echo "$out" | grep -q "$3"; then
+		bad=1
+		echo "    $1: status $st (want $2), output: $out"
+	fi
+}
+want passes 0 'fine' "$tmp/cc-works" 'echo fine'
+want finding 1 '^FAILED' "$tmp/cc-works" 'exit 77'
+want killed 3 'out of memory' "$tmp/cc-works" 'kill -9 $$'
+want no_start 2 'does not work on this machine' "$tmp/cc-dies" 'exit 1'
+want no_build 2 'does not work on this machine' false 'exit 1'
+
+rm -f "$tmp/cc-works" "$tmp/cc-dies"
+rmdir "$tmp" 2>/dev/null
+[ $bad -eq 0 ] && r=ok || r=FAIL
+printf '%-24s %s\n' check_san_run $r
+exit $bad

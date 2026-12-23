@@ -24,6 +24,8 @@
 #                     split as make tsan is
 #   make mutate       break each protection in turn (tests/mutate.py) and
 #                     check that a test notices; needs python3
+#   make mutate-test  the tests of tests/mutate.py itself
+#   (TESTING.md: what these print, and what is normal on which system)
 #   make install      PREFIX=/usr/local, DESTDIR supported
 #   make clean
 #
@@ -628,6 +630,15 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
 	    ./tests/spawn_control tests/spawnlib.so || rc=1; \
+	sh tests/check_san_run.sh tests/san-tmp || rc=1; \
+	echo; \
+	if [ $$rc = 0 ]; then \
+	    echo "make test: passed.  (Runs and tests marked skipped do not" \
+	        "apply to this system.)"; \
+	else \
+	    echo "make test: FAILED: see the lines with FAIL or *** above, and" \
+	        "TESTING.md."; \
+	fi; \
 	exit $$rc
 
 # Mutation checks: break one protection at a time (tests/mutate.py lists
@@ -640,6 +651,12 @@ mutate: all tests/obmtest tests/conf_test tests/opts_global \
 	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
 	    TEST_DL="$(TEST_DL)" MUTANTS="$(MUTANTS)" \
 	    $(PYTHON) tests/mutate.py
+
+# the tests of mutate.py's own verdicts (about 2 minutes)
+mutate-test: all tests/obmtest tests/conf_test tests/opts_global \
+	    tests/pagesize_test tests/fuzz_ops tests/early_abort.so
+	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
+	    TEST_DL="$(TEST_DL)" $(PYTHON) tests/mutate_test.py
 
 gnu-test:
 	$(MAKE) clean
@@ -670,22 +687,36 @@ PREFIX_SRCS =	obsdmalloc.c obm_random.c
 
 tests/fuzz_ops_san: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_PREFIX -o $@ \
-	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    sh tests/san_run.sh build "$(CC)" "$(SAN)"
 
 fuzz: tests/fuzz_ops_san
-	@rc=0; for o in $(FUZZ_OPTS); do \
+	@bad=0; killed=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
 	    for j in 1 4; do \
-	        OBSDMALLOC_OPTIONS="$$v" ./tests/fuzz_ops_san -j $$j \
-	            -t $(FUZZ_SECS) -o "tests/fuzz-crash-$$o-j$$j.bin" \
-	            || { echo "FAILED: options '$$v', $$j thread(s)"; rc=1; }; \
+	        OBSDMALLOC_OPTIONS="$$v" sh tests/san_run.sh run "$(CC)" \
+	            "$(SAN)" ./tests/fuzz_ops_san -j $$j -t $(FUZZ_SECS) \
+	            -o "tests/fuzz-crash-$$o-j$$j.bin"; r=$$?; \
+	        case $$r in 0) continue;; \
+	        2) echo "make fuzz: FAILED: the sanitizer does not work here"; \
+	            exit 1;; \
+	        3) killed=$$((killed + 1));; *) bad=$$((bad + 1));; esac; \
+	        echo "    (options '$$v', $$j thread(s))"; \
 	    done; \
-	done; exit $$rc
+	done; \
+	if [ $$bad != 0 ]; then \
+	    echo "make fuzz: FAILED: $$bad run(s) failed, $$killed killed"; \
+	elif [ $$killed != 0 ]; then \
+	    echo "make fuzz: no errors found, but $$killed run(s) were killed" \
+	        "before the end (see TESTING.md)"; \
+	else echo "make fuzz: passed"; fi; \
+	[ $$bad = 0 ] && [ $$killed = 0 ]
 
 tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) \
 	    -U_FORTIFY_SOURCE -DOBM_PREFIX \
-	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    sh tests/san_run.sh build "$(CC)" -fsanitize=thread
 
 # Option M (random placement) only for FUZZ_M_SECS: TSan maps shadow
 # memory for every region the program maps and never unmaps it, and
@@ -695,14 +726,19 @@ tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 # stays near 2,300).  The rest of the run is under m; any options in
 # OBSDMALLOC_OPTIONS apply to both parts.
 tsan: tests/fuzz_ops_tsan
-	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_M_SECS)
+	sh tests/san_run.sh run "$(CC)" -fsanitize=thread \
+	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_M_SECS)
 	OBSDMALLOC_OPTIONS="$${OBSDMALLOC_OPTIONS}m" \
+	    sh tests/san_run.sh run "$(CC)" -fsanitize=thread \
 	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
+	@echo "make tsan: passed"
 
+LIBFUZZER =	-fsanitize=fuzzer,address,undefined
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
+	$(CC) -O1 -g $(LIBFUZZER) $(CPPFLAGS) \
 	    $(OBM_CFLAGS) -U_FORTIFY_SOURCE -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
-	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS)
+	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    sh tests/san_run.sh build "$(CC)" "$(LIBFUZZER)"
 
 # The same split as make tsan, for ASan's shadow: under M, RSS grew by
 # about 25 MB per 1,000 inputs and passed libFuzzer's 2 GB limit after
@@ -710,9 +746,12 @@ tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 # alone, replaying the corpus without sanitizers, levels off at 48 MB.
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 	mkdir -p tests/corpus
-	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_M_SECS) tests/corpus
+	sh tests/san_run.sh run "$(CC)" "$(LIBFUZZER)" \
+	    ./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_M_SECS) tests/corpus
 	OBSDMALLOC_OPTIONS="$${OBSDMALLOC_OPTIONS}m" \
+	    sh tests/san_run.sh run "$(CC)" "$(LIBFUZZER)" \
 	    ./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
+	@echo "make fuzz-libfuzzer: passed"
 
 # --- install -------------------------------------------------------------
 
@@ -743,4 +782,4 @@ clean:
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
-.PHONY: all test mutate gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean
+.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean

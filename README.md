@@ -144,8 +144,10 @@ The file is used only if it is a regular file, owned by root (or by the program'
 
 ## Tests
 
+Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
+
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 165 tests), five or six times:
+- the main suite (`tests/obmtest.c`, 165 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - in a fully static program (`-static`), where the C library can be linked statically;
@@ -153,6 +155,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
   - as if the kernel could neither refuse to replace a mapping nor wipe memory in fork children (the code paths for kernels without either);
   - built as for a system it has never heard of (every system name hidden from its code);
   - with the C library's arc4random, where it has one;
+  - with every security option on (`SU`);
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
 - the options file, a program-defined `malloc_options`, the page-size check, the export list, and that `OBSDMALLOC_OPTIONS` is ignored where no set-ID test exists;
 - that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
@@ -161,12 +164,12 @@ The file is used only if it is a regular file, owned by root (or by the program'
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 86 mutants) and checks that a test notices; it needs Python 3.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 86 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
 ```sh
-make fuzz            # the fuzzer under ASan+UBSan, every option set (glibc)
+make fuzz            # the fuzzer under ASan+UBSan, every option set
 make tsan            # the threaded fuzzer under ThreadSanitizer
 make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFuzzer)
 ```

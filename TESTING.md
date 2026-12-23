@@ -1,0 +1,99 @@
+# Testing obsdmalloc: what is normal
+
+What `make test`, `make mutate` and `make fuzz` print, and which odd-looking results are properties of your system, not problems with it or with obsdmalloc. The [README](README.md#tests) says what the tests cover.
+
+**In short:** a command that passes says `passed` in its last line and exits with status 0. If that line is missing, something failed or was cut short, and the last lines say what. Anything marked `ok` or `skipped` is fine, whatever the rest of the line says.
+
+| You see | Meaning |
+|---|---|
+| `ok` | Passed. |
+| `ok (known system bug)` | Passed. The system has a bug that its own malloc runs into too (see `check_spawn_libs` below). |
+| `ok (not caught, normal here): ...` | `make mutate` only. No test can notice this change on your system, for the reason given, which was measured on your machine. |
+| `skipped (...)`, `... run skipped` | Does not apply to your system, compiler or C library. |
+| `*** NOT FINISHED` | `make fuzz` and the other sanitizer targets. The system killed the run, usually for lack of memory. No error was found, but the run did not finish. |
+| `*** The sanitizer does not work on this machine` | The same targets. Even a program without obsdmalloc fails with it. Nothing was tested. |
+| `FAIL`, `FAILED`, `NOT CAUGHT` | A real failure: please [report it](https://github.com/dumas777/obsdmalloc/issues), with your system, compiler, and the output (for `make test`, also the `tests/log-*.txt` it names). |
+
+## Before you start
+
+- Use `gmake` on Solaris and illumos. GNU make must be 4.0 or later.
+- `make gnu-test` needs GNU ld (`ld.bfd`), and `make llvm-test` needs lld. Neither works on Solaris or illumos, where both compilers use the system's linker. Use `gmake test CC=gcc CXX=g++ AR=gar NM=gnm` or `gmake test CC=clang CXX=clang++ AR=llvm-ar NM=llvm-nm` there.
+- `make mutate` needs Python 3. If it has no plain `python3` name: `make mutate PYTHON=python3.12`.
+- `make test` takes about 5 minutes on a PC, and up to half an hour on small boards and virtual machines.
+- When you change compilers, run `make clean` first. Otherwise the old compiler's programs are tested again.
+
+## make test
+
+No test is expected to fail on any supported system. These are normal:
+
+- **Compiler warnings from the test programs**, above all from gcc (overflows, huge sizes, `realloc()` of odd pointers, ignored results). The tests misuse malloc on purpose.
+- **Whole runs skipped:** no static C library (Solaris, illumos, or a missing package); no `-ftrivial-auto-var-init` (gcc before 12); no `arc4random` in the C library (musl).
+- **`skipped (static suite only)`** and **`skipped (assumes no X)`**: the test runs in another of the suite's builds, or checks a default that this run's options change. Most of these lines are only in the `tests/log-*.txt` files.
+- **`skipped (32-bit ls)`** and the like: illumos ships some programs as 32-bit, and a 64-bit library cannot be loaded into them.
+- **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
+- **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)).
+- **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
+
+**`killed by signal 14 (out of time ...)`** is the one failure a healthy system can produce. Each test has 60 seconds (240 with every option on), and the thread tests can need more on a slow or overloaded machine. Run the test by itself with nothing else running:
+
+```sh
+LD_PRELOAD=$PWD/tests/libobm_test.so ./tests/obmtest -t few_pools
+```
+
+For a `static_*` test: `OBM_TEST_STATIC=1 ./tests/obmtest_static -t <name>`. If it still runs out of time, report it.
+
+## make mutate
+
+It takes about 6 minutes on a PC, and up to 40 on small boards.
+
+This breaks one protection at a time and requires a test to fail, so `caught` is the good result. Some protections use a feature that your kernel or C library lacks, or handle a memory layout that it never produces. Breaking those changes nothing there, and no test could notice.
+
+`make mutate` does not go by the system's name. For each mutant that is not caught it measures whether the changed code acts on this machine at all, and only then prints `ok (not caught, normal here)`. Anything else that is not caught is `NOT CAUGHT` and fails.
+
+These are the ones seen so far. Yours may differ with the kernel version and settings:
+
+| System | Not caught, normally |
+|---|---|
+| Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
+| Linux before 6.10, or a sandbox or container that refuses `mseal` | `seal_options_off`, `seal_block_off` |
+| Linux riscv64 (Sv39) | `randmap_above_cap` |
+| FreeBSD | `conceal_madvise`, `random_lock_unguarded`, `pool_rng_nopid`, `recursion`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `randmap_data_in_range` |
+| MidnightBSD | FreeBSD's, and `randmap_off` |
+| NetBSD | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `randmap_stack_in_range` |
+| DragonFly BSD | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
+| Solaris | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion`, `wipe_on_fork_off` |
+| illumos | `conceal_madvise`, `pool_rng_nopid`, `seal_options_off`, `seal_block_off`, `recursion` |
+| GNU/Hurd | `pagesize_exit`, and probably others: not run in full |
+
+The results for systems other than Linux come from runs made before `make mutate` could explain itself. If one of these is reported as `NOT CAUGHT` there, the explanation is what needs fixing: please report that too.
+
+- `recursion` and `fork_holds_locks` can sit silent for one to three minutes each: the broken library hangs, and that hang is how they are caught.
+- A mutant that does not build, or `matches 0 times`, stops the run with `make mutate: FAILED`. The first is a problem with the compiler or its options, the second means that the source was changed.
+- On the BSDs, broken libraries can leave large `.core` files. Run `ulimit -c 0` first.
+
+## make fuzz
+
+28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make tsan` and `make fuzz-libfuzzer` report problems the same way.
+
+**Runs killed for lack of memory.** With option `M` (random placement, on by default on most systems) the sanitizer's own memory grows for as long as a run lasts. Machines with 4 GB or less, especially with 64 KiB pages, can run out. obsdmalloc's own memory does not grow this way. To finish on such a machine, use shorter runs, or turn `M` off by adding `m` to each option set:
+
+```sh
+make fuzz FUZZ_SECS=6
+make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' '--m'"
+```
+
+**The sanitizer does not work on this machine.** The usual causes:
+
+| System | Cause and remedy |
+|---|---|
+| Debian, Ubuntu with clang | Install `libclang-rt-<version>-dev`. |
+| Alpine with clang | Install `compiler-rt`. |
+| Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
+| Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
+| A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
+| FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
+| NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
+| Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. |
+| illumos (OpenIndiana, OmniOS) | The packaged compilers have no sanitizer runtimes. |
+
+gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.

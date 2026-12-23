@@ -5,15 +5,20 @@ sure a test notices.
     make mutate                     every mutant
     make mutate MUTANTS="atfork"    only these (space-separated names)
 
-Each mutant is one or more exact text replacements in obsdmalloc.c or
-obm_random.c, or for "ext_refs" in tests/obm_ext.h (each must match exactly
-once, so a mutant that no longer applies fails loudly instead of silently
-testing nothing).  The mutated
-library is built in tests/mutants/, and the named check must FAIL against
-it.  Run from the top of the checkout after "make all" and the test
-programs (the Makefile target does that).  CC, CFLAGS, OBM_PAGE_SHIFT and
-TEST_DL (the Makefile's probe: "-ldl" where libdl exists, else empty)
-come from the environment.
+Each mutant is one or more exact text replacements in obsdmalloc.c,
+obm_random.c or obm_port.h, or for "ext_refs" in tests/obm_ext.h (each must
+match exactly once, so a mutant that no longer applies fails loudly instead
+of silently testing nothing).  The mutated library is built in
+tests/mutants/, and the named check must FAIL against it.  Run from the top
+of the checkout after "make all" and the test programs (the Makefile target
+does that).  CC, AR, OBM_PAGE_SHIFT and TEST_DL (the Makefile's probe:
+"-ldl" where libdl exists, else empty) come from the environment.
+
+Some mutants cannot be caught on some systems, because the code they
+break never acts there.  Such a survivor is reported as "ok (not caught,
+normal here)" with the reason, and is no failure, but only where the
+reason is measured on this machine (NORMAL, below).  "NOT CAUGHT" is
+always a failure.  tests/mutate_test.py (make mutate-test) tests this.
 """
 import os
 import shlex
@@ -488,6 +493,162 @@ ZONE_MUTANTS = [
      'runner:threads_stress', []),
 ]
 
+# Mutants that some systems cannot catch, and how to measure that this is
+# such a system.  Never by the system's name: a name would go stale, and
+# would hide a test that stopped working.  Asked only about a mutant that
+# was not caught.
+#   ('unreached', edits, reason)  the mutant again, but aborting where the
+#                   change makes a difference: if its test still passes, the
+#                   changed code never acts here
+#   ('notest', None, reason)      its test is not in this system's suite
+#   ('probe', function, reason)   function() says so
+SEAL_WITNESS = [
+    ('\tr = syscall(SYS_mseal, p, len, 0);\n',
+     '\tr = syscall(SYS_mseal, p, len, 0);\n\tif (r == 0)\n\t\tabort();\n'),
+    ('\t    PROT_READ));\n#else\n',
+     '\t    PROT_READ));\n\tif (r == 0)\n\t\tabort();\n#else\n')]
+SEAL_REASON = ('the kernel cannot seal memory, or a sandbox refuses it '
+               '(needs Linux 6.10+ mseal, or FreeBSD\'s PROT_MAX)')
+NORMAL = {
+    'conceal_madvise': ('notest', None,
+        'its test, conceal_nodump, reads Linux\'s /proc/self/smaps'),
+    'pool_rng_nopid': ('notest', None,
+        'its test, raw_clone_random_diverges, needs Linux\'s clone()'),
+    'seal_options_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_block_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'wipe_on_fork_off': ('unreached',
+        [('#if defined(OBM_RANDOM_FALLBACK)\n\t(void)p;',
+          '#if defined(MADV_WIPEONFORK) || defined(INHERIT_ZERO) || \\\n'
+          '    defined(MAP_INHERIT_ZERO) || defined(MC_INHERIT_ZERO)\n'
+          '\tabort();\n'
+          '#elif defined(OBM_RANDOM_FALLBACK)\n\t(void)p;')],
+        'the kernel cannot wipe memory in fork children, so there is '
+        'nothing to turn off'),
+    'random_lock_unguarded': ('unreached',
+        [('\tif (obm_threads_ready())\t\t\t\t\t\\\n'
+          '\t\tpthread_mutex_lock(&arc4random_mtx);',
+          '\tif (!obm_threads_ready())\t\t\t\t\\\n\t\tabort();'
+          '\t\t\t\t\t\\\n'
+          '\telse\t\t\t\t\t\t\t\\\n'
+          '\t\tpthread_mutex_lock(&arc4random_mtx);')],
+        'the C library\'s arc4random is used, so the lock is not compiled in'),
+    'randmap_above_cap': ('unreached',
+        [('\tif (kmin > top)\n\t\tkmin = top;\n',
+          '\tif (kmax >= top)\n\t\tabort();\n')],
+        'the kernel places mappings below the limit this is about'),
+    # the first edit is the mutant's own; then: is the stack in the range?
+    'randmap_stack_in_range': ('unreached',
+        [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
+         ('\tif (here >= lo && here < hi) {',
+          '\tif (here >= lo && here < hi)\n\t\tabort();\n\tif (0) {')],
+        'the stack lies outside the range for random placement anyway'),
+    # its first edit is added from MUTANTS below
+    'randmap_stack_growth': ('unreached',
+        [('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
+          '\t\t\tabort();')],
+        'the stack never cuts the range for random placement short'),
+    'randmap_data_in_range': ('unreached',
+        [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n',
+          '\t{\n\t\tuintptr_t l = lo, h = hi;\n\n'
+          '\t\tobm_range_avoid(&lo, &hi, da, db, wsz);\n'
+          '\t\tif (l != lo || h != hi)\n\t\t\tabort();\n\t}\n')],
+        'the data segment\'s space lies outside the range for random '
+        'placement anyway'),
+    'recursion': ('probe', lambda: relock_refused(),
+        'the threads library refuses to lock a mutex twice (EDEADLK), so '
+        'OpenBSD\'s own check stops the recursion with the same message'),
+    'randmap_off': ('probe', lambda: kernel_scatters(),
+        'the kernel scatters mappings by itself, so the test cannot tell '
+        'who did'),
+    'pagesize_exit': ('probe', lambda: early_abort_exits(),
+        'an abort() this early ends any program with exit status 127, as '
+        'the mutant does'),
+}
+for _m in MUTANTS:
+    if _m[0] == 'randmap_stack_growth':
+        NORMAL[_m[0]][1].insert(0, _m[2][0])
+
+RELOCK_C = '''
+#include <errno.h>
+#include <pthread.h>
+#include <unistd.h>
+int main(void) {
+	pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+#ifdef ERRORCHECK
+	pthread_mutexattr_t a;
+	pthread_mutexattr_init(&a);
+	pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK);
+	pthread_mutex_init(&m, &a);
+#endif
+	alarm(3);			/* Linux: it deadlocks */
+	pthread_mutex_lock(&m);
+	return pthread_mutex_lock(&m) == EDEADLK ? 0 : 1;
+}
+'''
+
+# as mmap_scattered in tests/obmtest.c counts, on the kernel's own mmap()
+SCATTER_C = '''
+#include <stdint.h>
+#include <sys/mman.h>
+int main(void) {
+	uintptr_t a = 0, b;
+	int i, close = 0;
+	for (i = 0; i < 64; i++, a = b) {
+		b = (uintptr_t)mmap(0, 256 * 1024, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (i > 0 && (a > b ? a - b : b - a) < 1024 * 1024)
+			close++;
+	}
+	return close <= 16 ? 0 : 1;
+}
+'''
+
+
+def probe(name, source, flags=()):
+    """Exit status of a small C program without obsdmalloc."""
+    src = os.path.join(OUT, name + '.c')
+    exe = os.path.join(OUT, name)
+    os.makedirs(OUT, exist_ok=True)
+    with open(src, 'w') as f:
+        f.write(source)
+    sh(CC + TEST_FLAGS + list(flags) + ['-o', exe, src, '-lpthread'])
+    return run([exe])
+
+
+def relock_refused(flags=()):
+    return probe('probe_relock', RELOCK_C, flags) == 0
+
+
+def kernel_scatters():
+    return probe('probe_scatter', SCATTER_C) == 0
+
+
+def early_abort_exits():
+    return run(['./tests/pagesize_test'],
+               {'LD_PRELOAD': os.path.abspath('tests/early_abort.so')}) == 127
+
+
+def test_names():
+    r = subprocess.run(['./tests/obmtest', '-l'], cwd=REPO,
+                       stdout=subprocess.PIPE, universal_newlines=True)
+    return set(r.stdout.split())
+
+
+def normal_here(mutant):
+    """Why no test can catch this mutant on this system, or None."""
+    name, path, _, how, extra = mutant
+    if name not in NORMAL:
+        return None
+    kind, arg, reason = NORMAL[name]
+    if kind == 'unreached':
+        holds = not check(name + '-reached', path, arg, how, extra)
+    elif kind == 'notest':
+        names = test_names()		# empty: obmtest does not even run
+        holds = bool(names) and not names & set(how.split(':')[1].split(','))
+    else:
+        holds = arg()
+    return reason if holds else None
+
 
 def sh(cmd, **kw):
     subprocess.check_call(cmd, cwd=REPO, **kw)
@@ -663,22 +824,56 @@ def check(name, path, edits, how, extra):
     sys.exit('mutant %s: unknown check %s' % (name, how))
 
 
+# Caught by a hang where a second lock of a mutex deadlocks (Linux): say
+# so before it, or the long silence looks like a problem.
+SLOW = ('recursion', 'fork_holds_locks')
+
+
 def main():
     only = os.environ.get('MUTANTS', '').split() or sys.argv[1:]
     os.makedirs(OUT, exist_ok=True)
     for name, path, edits, how, extra in ZONE_MUTANTS:
         mutated(name, path, edits)		# exits if it no longer applies
-    missed = 0
+    missed = normal = done = 0
     for name, path, edits, how, extra in MUTANTS:
         if only and name not in only:
             continue
-        caught = check(name, path, edits, how, extra)
-        print('%-24s %s' % ('mutant ' + name, 'caught' if caught else 'NOT CAUGHT'))
+        done += 1
+        # the name first: a stop or a hang then shows which one it was
+        print('%-36s ' % ('mutant ' + name), end='')
+        if name in SLOW:
+            print('(may hang on purpose, up to 3 minutes) ', end='')
         sys.stdout.flush()
-        missed += not caught
-    print('%d mutant(s) not caught' % missed)
+        if check(name, path, edits, how, extra):
+            verdict = 'caught'
+        else:
+            why = normal_here((name, path, edits, how, extra))
+            if why is None:
+                missed += 1
+                verdict = 'NOT CAUGHT'
+            else:
+                normal += 1
+                verdict = 'ok (not caught, normal here): ' + why
+        print(verdict)
+        sys.stdout.flush()
+    print('\n%d mutants: %d caught, %d not caught but normal on this system, '
+          '%d failed' % (done, done - missed - normal, normal, missed))
+    if missed:
+        print('make mutate: FAILED.  Each NOT CAUGHT is a protection that no '
+              'test guards here,\nfor no reason known: please report it with '
+              'your system and compiler.')
+    else:
+        print('make mutate: passed.')
     return 1 if missed else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (subprocess.CalledProcessError, SystemExit) as e:
+        why = e.code if isinstance(e, SystemExit) else e
+        if isinstance(why, (int, type(None))):
+            raise
+        print('\n%s\nmake mutate: FAILED: it stopped before the end, because '
+              'of the error above.' % why)
+        sys.exit(1)

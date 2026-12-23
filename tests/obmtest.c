@@ -3993,7 +3993,9 @@ run_one(const char *self, const struct test *t)
 	printf("%-24s %s\n", t->name, ok ? "ok" : "FAIL");
 	if (!ok) {
 		if (WIFSIGNALED(status))
-			printf("    killed by signal %d\n", WTERMSIG(status));
+			printf("    killed by signal %d%s\n", WTERMSIG(status),
+			    WTERMSIG(status) == SIGALRM ? " (out of time: on a "
+			    "slow or busy machine, run this test alone)" : "");
 		else
 			printf("    exit status %d\n", WEXITSTATUS(status));
 		if (len > 0)
