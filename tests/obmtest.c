@@ -26,6 +26,7 @@
 #include <sys/wait.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -654,6 +655,7 @@ static void
 t_signal_reentry(void)
 {
 	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
+	struct sigaction sa;
 	sig_atomic_t seen = 0;
 	unsigned long i;
 	int ticker = 0;
@@ -665,8 +667,15 @@ t_signal_reentry(void)
 	 * sometimes stopped the timer after one or two signals (5 of 300
 	 * runs at 50 us).  No kernel sends SIGPROF more often than its clock
 	 * ticks anyway.  OBM_TEST_REENTRY_TICKER=1 uses the thread anyway,
-	 * so that it is tested where ITIMER_PROF works too. */
-	signal(SIGPROF, reenter);
+	 * so that it is tested where ITIMER_PROF works too.
+	 * sigaction(), not signal(): illumos' and Solaris' signal() resets
+	 * the handler after one signal, so when the first SIGPROF landed
+	 * outside malloc, the second killed the test (1 to 2 runs in 100 on
+	 * OpenIndiana, 2026-12-22). */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = reenter;
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(SIGPROF, &sa, NULL) == 0);
 	if (getenv("OBM_TEST_REENTRY_TICKER") != NULL ||
 	    setitimer(ITIMER_PROF, &it, NULL) != 0) {
 		sigset_t set;
@@ -2193,6 +2202,59 @@ t_static_fork_wait_bounded(void)
 }
 
 /*
+ * Starts this program again as "<progpath> --options", with one variable
+ * added to the environment (var NULL: none), and reads what it writes on
+ * standard output (RUN_OUT), standard error (RUN_ERR) or both (RUN_BOTH)
+ * into out; what it does not read goes to /dev/null.  Returns the status
+ * waitpid() gives.  Not popen(): its /bin/sh may be a 32-bit program
+ * (illumos' ksh93), which the dynamic linker kills when the 64-bit
+ * library is preloaded, and the empty output then passed
+ * conf_notdir_silent on OpenIndiana without running anything
+ * (2026-12-22).
+ */
+enum { RUN_OUT = 1, RUN_ERR = 2, RUN_BOTH = 3 };
+
+static int
+run_self(const char *var, const char *val, int what, char *out,
+    size_t outsz)
+{
+	char drain[256];
+	size_t n = 0;
+	ssize_t r;
+	pid_t pid;
+	int fds[2], null, st;
+
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		null = open("/dev/null", O_WRONLY);
+		if (null < 0 || dup2((what & RUN_OUT) ? fds[1] : null, 1) < 0 ||
+		    dup2((what & RUN_ERR) ? fds[1] : null, 2) < 0)
+			_exit(126);
+		close(fds[0]);
+		if (var != NULL && setenv(var, val, 1) != 0)
+			_exit(126);
+		execlp(progpath, progpath, "--options", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	while ((r = read(fds[0], n < outsz - 1 ? out + n : drain,
+	    n < outsz - 1 ? outsz - 1 - n : sizeof(drain))) != 0) {
+		if (r < 0) {
+			CHECK(errno == EINTR);
+			continue;
+		}
+		if (n < outsz - 1)
+			n += (size_t)r;
+	}
+	out[n] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &st, 0) == pid);
+	return st;
+}
+
+/*
  * Every option letter does what it says, its lowercase undoes it, S and s
  * set and clear the security set, and + - < > stop at their limits.  An
  * administrator's /etc/obsdmalloc.conf turns letters on, and a later
@@ -2261,17 +2323,12 @@ t_static_option_letters(void)
 	size_t i;
 
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		char cmd[512], got[128] = "";
-		FILE *f;
+		char got[128];
 		size_t n;
 
-		snprintf(cmd, sizeof(cmd), "OBSDMALLOC_OPTIONS='%s' '%s' "
-		    "--options 2>/dev/null", cases[i].opts, progpath);
-		f = popen(cmd, "r");
-		CHECK(f != NULL);
-		n = fread(got, 1, sizeof(got) - 1, f);
-		got[n] = '\0';
-		pclose(f);
+		(void)run_self("OBSDMALLOC_OPTIONS", cases[i].opts, RUN_OUT,
+		    got, sizeof(got));
+		n = strlen(got);
 		if (n > 0 && got[n - 1] == '\n')
 			got[n - 1] = '\0';
 		if (strcmp(got, cases[i].want) != 0)
@@ -2538,17 +2595,14 @@ t_static_fork_chain(void)
 static void
 t_conf_notdir_silent(void)
 {
-	char cmd[512], out[512];
-	FILE *f;
+	char out[512];
 	size_t n;
+	int st;
 
-	snprintf(cmd, sizeof(cmd), "'%s' --options 2>&1 >/dev/null",
-	    progpath);
-	f = popen(cmd, "r");
-	CHECK(f != NULL);
-	n = fread(out, 1, sizeof(out) - 1, f);
-	out[n] = '\0';
-	(void)pclose(f);	/* 2 when preloaded: no options hook */
+	st = run_self(NULL, NULL, RUN_ERR, out, sizeof(out));
+	n = strlen(out);
+	/* 2 when preloaded (no options hook), but it must have run */
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) <= 2);
 	if (n != 0)
 		fprintf(stderr, "unexpected output at startup: %s", out);
 	CHECK(n == 0);
@@ -2568,19 +2622,10 @@ t_conf_notdir_silent(void)
 static int
 run_with_seal_errno(int e, char *out, size_t outsz)
 {
-	char cmd[512];
-	FILE *f;
-	size_t n;
-	int st;
+	char val[32];
 
-	snprintf(cmd, sizeof(cmd), "OBM_TEST_SEAL_ERRNO=%d '%s' "
-	    "--options 2>&1", e, progpath);
-	f = popen(cmd, "r");
-	CHECK(f != NULL);
-	n = fread(out, 1, outsz - 1, f);
-	out[n] = '\0';
-	st = pclose(f);
-	return st;
+	snprintf(val, sizeof(val), "%d", e);
+	return run_self("OBM_TEST_SEAL_ERRNO", val, RUN_BOTH, out, outsz);
 }
 
 static void

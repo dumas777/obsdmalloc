@@ -103,14 +103,18 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
 		done; rm -f obm_ldprobe.out
 # The shared library's version script (obm_exports.map, below): GNU ld
-# and lld take it as is, Solaris ld only with -z gnu-version-script-compat.
-# Where neither works, the exports rest on visibility alone.
+# and lld take it as is, Solaris ld only with -z gnu-version-script-compat,
+# illumos ld (which has neither) as a mapfile with -M: its old mapfile
+# syntax is the same text.  Where none works, the exports rest on
+# visibility alone.
 OBM_EXPORT_LDFLAGS != echo '{ global: obm_x; local: *; };' > obm_ldprobe.map; \
-		for f in '' -Wl,-z,gnu-version-script-compat; do \
-		    echo 'int obm_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f \
-		    -Wl,--version-script=obm_ldprobe.map -x c \
+		for f in -Wl,--version-script= \
+		    '-Wl,-z,gnu-version-script-compat -Wl,--version-script=' \
+		    -Wl,-M,; do \
+		    echo 'int obm_x;' | $(CC) $(LDFLAGS) -shared -fPIC \
+		    $${f}obm_ldprobe.map -x c \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && \
-		    { echo "$$f -Wl,--version-script=obm_exports.map"; break; }; \
+		    { echo "$${f}obm_exports.map"; break; }; \
 		done; rm -f obm_ldprobe.map obm_ldprobe.out
 # The shared library's own name: -h (ELF linkers), else -install_name
 # (Mach-O: Darwin's ld64 and ld64.lld have no -h).
@@ -211,8 +215,12 @@ obm_exports.map: Makefile
 # The tests overflow blocks on purpose: a fortified C library would stop
 # them before the allocator could (Darwin's headers fortify by default
 # when optimising: canary_uniform_overwrite died in __memset_chk).
+# _POSIX_PTHREAD_SEMANTICS: illumos' headers declare the draft-POSIX
+# getpwnam_r()/getpwuid_r() (4 arguments) without it, even with
+# __EXTENSIONS__ (Solaris 11.4 made POSIX the default); others ignore it.
 TEST_CFLAGS =	-std=gnu11 -fno-builtin -Wall -D_GNU_SOURCE -D_DEFAULT_SOURCE \
-		-D__EXTENSIONS__ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+		-D__EXTENSIONS__ -D_POSIX_PTHREAD_SEMANTICS \
+		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 # dlsym() is in libdl before glibc 2.34; link it wherever it exists
 TEST_DL !=	echo 'int main(void) { return 0; }' | $(CC) -x c - -ldl \
 		    -o obm_ldprobe.out >/dev/null 2>&1 && echo -ldl; \
@@ -438,10 +446,18 @@ tests/fuzz_ops: tests/fuzz_ops.c tests/obm_ext.h obsdmalloc.h
 # prefix, so "make test" fails where it no longer compiles.  Before it,
 # the Darwin zone code's own obm_free() and obm_realloc() clashed with
 # the prefixed free() and realloc(), and only "make fuzz" could show it.
+# Compiled, then linked without the compiler's flags, as the library is:
+# clang on illumos adds gcc's libssp, with no run path, to a link given
+# -fstack-protector-strong (illumos' libc has __stack_chk_fail itself),
+# and the program could not start ("libssp.so.0: open failed").
 tests/fuzz_ops_prefix: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
-	    -DOBM_PREFIX $(LDFLAGS) -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) \
-	    $(LIBS)
+	for s in tests/fuzz_ops.c $(PREFIX_SRCS); do \
+	    $(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX -c $$s -o tests/prefix_$$(basename $$s .c).o || \
+	    exit 1; \
+	done
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/prefix_fuzz_ops.o \
+	    tests/prefix_obsdmalloc.o tests/prefix_obm_random.o $(LIBS)
 
 # The allocator's random numbers, as this build gets them (obm_random.o is
 # empty when they come from libc).  The _fallback copy is the embedded

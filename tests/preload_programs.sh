@@ -19,9 +19,27 @@ ulimit -c 0
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# A 32-bit program cannot load the library (64-bit only): illumos' dynamic
+# linker kills it (OpenIndiana's ls, awk, grep, find and tar are 32-bit),
+# others ignore the library and nothing would be tested.  Such a program
+# is skipped, saying so, and so is a run whose $uses (the programs it runs
+# besides the one it is named after) holds one.
+is32() {
+	p=$(command -v "$1" 2>/dev/null) && [ -f "$p" ] &&
+	    [ "$(od -An -tx1 -N5 "$p" | tr -d ' \n')" = 7f454c4601 ]
+}
+
 run() {
 	name=$1
 	shift
+	for u in $name $uses; do
+		if is32 "$u"; then
+			printf '%-24s skipped (32-bit %s)\n' "$name" "$u"
+			uses=
+			return
+		fi
+	done
+	uses=
 	if LD_PRELOAD="$lib" "$@" >"$tmp/out" 2>"$tmp/err" </dev/null &&
 	    ! grep -q ' in [[:lower:]_]*(): ' "$tmp/err"; then
 		printf '%-24s ok\n' "$name"
@@ -48,6 +66,7 @@ run ls			ls -laR /usr/include
 run sort		sort -n "$tmp/nums"
 run awk			awk '{ a[$1] = $0 } END { print length(a) }' "$tmp/nums"
 # POSIX options only (Solaris' grep has no -r, its tar no -z or -C)
+uses="find cat"
 run grep		sh -c "find /usr/include -name '*.h' -exec cat {} + | grep -c include"
 have tar &&	run tar	sh -c "cd /usr/include && tar -cf '$tmp/inc.tar' stdio.h stdlib.h && tar -tf '$tmp/inc.tar'"
 have find &&	run find	find /usr/include -name '*.h'

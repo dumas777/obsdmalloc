@@ -13,10 +13,15 @@ prog=$1
 ulimit -c 0
 rc=0
 
-check() {	# name, then the environment to run with
+check() {	# name, then the environment to run with ("-u NAME": without it)
 	name=$1
 	shift
-	out=$(env "$@" "$prog" 2>&1)
+	# POSIX env has no -u, nor has illumos': unset it in the subshell
+	if [ "$1" = -u ]; then
+		out=$(unset "$2"; shift 2; env "$@" "$prog" 2>&1)
+	else
+		out=$(env "$@" "$prog" 2>&1)
+	fi
 	st=$?
 	if [ "$st" -eq 2 ] && echo "$out" | grep -q 'INVALID'; then
 		printf '%-24s ok\n' "$name"

@@ -33,7 +33,10 @@ LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              # as the Makefile's TEST_NOCONF: never the system's options
              # file (an administrator's CFGSU changes what tests see)
              '-DOBM_MALLOC_CONF="/dev/null/obsdmalloc.conf"']
-TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE', '-w']
+# _POSIX_PTHREAD_SEMANTICS as in the Makefile's TEST_CFLAGS: POSIX
+# getpwnam_r() on illumos, not the draft one
+TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
+              '-D_POSIX_PTHREAD_SEMANTICS', '-w']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']

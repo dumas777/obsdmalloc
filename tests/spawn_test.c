@@ -4,11 +4,13 @@
  *   spawn_test <runs> <libraries> <library name prefix>
  * Each run is a fresh process, because libc's calls are bound to their
  * addresses only once per process: it loads <prefix>0.so, <prefix>1.so ...
- * and spawns "sh -c 'exit 7'".  This program watches it and kills it after
- * a time limit: where the spawned child dies holding the dynamic linker's
- * lock, its parent waits forever, possibly with signals blocked (so no
- * alarm()).  Stops at the first failed run; exit status 1 then, 0 if all
- * passed, 2 if the test could not run.
+ * and spawns this program again, which exits with 7 (not /bin/sh: that can
+ * be a 32-bit program, as on illumos, into which the dynamic linker refuses
+ * to load a 64-bit library and kills it).  This program watches it and
+ * kills it after a time limit: where the spawned child dies holding the
+ * dynamic linker's lock, its parent waits forever, possibly with signals
+ * blocked (so no alarm()).  Stops at the first failed run; exit status 1
+ * then, 0 if all passed, 2 if the test could not run.
  *
  * Built in three ways:
  *   (plain)          the test, run with the library preloaded
@@ -113,9 +115,9 @@ free(void *p)
 #endif /* SPAWN_CONTROL */
 
 static int
-spawn_once(int nlibs, const char *prefix)
+spawn_once(char *self, int nlibs, const char *prefix)
 {
-	char *av[] = { "sh", "-c", "exit 7", NULL };
+	char *av[] = { self, "exit7", NULL };
 	char path[1024];
 	pid_t pid;
 	int e, i, st;
@@ -128,7 +130,7 @@ spawn_once(int nlibs, const char *prefix)
 		}
 	}
 	armed = 1;
-	e = posix_spawn(&pid, "/bin/sh", NULL, NULL, av, environ);
+	e = posix_spawn(&pid, self, NULL, NULL, av, environ);
 	armed = 0;
 	if (e != 0) {
 		fprintf(stderr, "posix_spawn: %s\n", strerror(e));
@@ -198,12 +200,14 @@ main(int argc, char **argv)
 {
 	int i, n, rc;
 
+	if (argc == 2 && strcmp(argv[1], "exit7") == 0)
+		return (7);	/* the spawned child */
 	if (argc != 4) {
 		fprintf(stderr, "usage: spawn_test runs libraries prefix\n");
 		return (2);
 	}
 	if (strcmp(argv[1], "once") == 0)
-		return (spawn_once(atoi(argv[2]), argv[3]));
+		return (spawn_once(argv[0], atoi(argv[2]), argv[3]));
 	n = atoi(argv[1]);
 	for (i = 1; i <= n; i++) {
 		if ((rc = run(argv)) != 0) {
