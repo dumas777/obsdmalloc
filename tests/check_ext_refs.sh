@@ -33,9 +33,13 @@ for prog in "$@"; do
 	if [ -z "$strong" ]; then
 		bad="$bad ${prog##*/}:(no undefined symbols read: is $NM an nm?)"
 	fi
+	# Mach-O (Darwin) names C symbols with a leading underscore
+	# (_malloc_conceal): compared with the bare name only, every
+	# program passed there (until 2026-12-23).  ELF never adds one.
 	for f in $ext; do
 		for s in $strong; do
-			[ "$s" = "$f" ] && bad="$bad ${prog##*/}:$f"
+			[ "$s" = "$f" ] || [ "$s" = "_$f" ] &&
+			    bad="$bad ${prog##*/}:$f"
 		done
 	done
 done

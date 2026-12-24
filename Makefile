@@ -318,7 +318,7 @@ tests/libobm_pattern.so: $(SRCS)
 	    tests/obm_random_pattern.o $(LIBS)
 
 tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
-	    tests/raw_fork.h obsdmalloc.h
+	    tests/raw_fork.h obsdmalloc.h obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
 	    tests/obmtest.c $(TEST_LIBS)
 
@@ -326,7 +326,7 @@ tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
 # references to the library's own functions resolve to 0 at link time:
 # tests/obm_ext.h must still find them in the preloaded library.
 tests/obmtest_nopie: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
-	    tests/raw_fork.h obsdmalloc.h
+	    tests/raw_fork.h obsdmalloc.h obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -fno-pie $(LDFLAGS) -no-pie \
 	    $(TEST_WEAK_LDFLAGS) -o $@ tests/obmtest.c $(TEST_LIBS)
 
