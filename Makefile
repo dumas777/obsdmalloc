@@ -765,6 +765,23 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 	    ./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
 	@echo "make fuzz-libfuzzer: passed"
 
+# --- benchmark -----------------------------------------------------------
+#
+# Not part of make test: it measures (checking only the blocks' contents).
+# tests/bench.sh runs tests/bench with the system's malloc and with
+# tests/libobm_test.so preloaded (the installed library without the
+# options file: the defaults), alternately, and prints the medians and
+# the ratios.  BENCH_OPTS="default S" adds option sets; BENCH_REPS,
+# BENCH_THREADS, BENCH_WORK and BENCH_SCALE are described in the script.
+tests/bench: tests/bench.c
+	$(CC) $(CFLAGS) -std=gnu11 -Wall -D_GNU_SOURCE -D_DEFAULT_SOURCE \
+	    -D__EXTENSIONS__ $(LDFLAGS) -o $@ tests/bench.c $(TEST_LIBS)
+
+bench: tests/bench tests/libobm_test.so
+	BENCH_REPS="$(BENCH_REPS)" BENCH_THREADS="$(BENCH_THREADS)" \
+	    BENCH_WORK="$(BENCH_WORK)" BENCH_OPTS="$(BENCH_OPTS)" \
+	    BENCH_SCALE="$(BENCH_SCALE)" sh tests/bench.sh tests/libobm_test.so
+
 # --- install -------------------------------------------------------------
 
 # POSIX tools only: install(1) takes different options on different
@@ -787,11 +804,12 @@ clean:
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
-	    tests/arc4_fork_control \
+	    tests/arc4_fork_control tests/bench \
 	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
-.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz tsan fuzz-libfuzzer install clean
+.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz tsan fuzz-libfuzzer \
+	bench install clean
