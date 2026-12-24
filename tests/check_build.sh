@@ -26,9 +26,17 @@ else
 fi
 
 if [ "$hard" = 1 ]; then
-	if $NM -P -g -D "$so" 2>/dev/null |
-	    awk '$2 == "U" { sub(/@.*/, "", $1); print $1 }' |
-	    grep -q '^__stack_chk_fail$'; then
+	want=__stack_chk_fail
+	undef=$($NM -P -g -D "$so" 2>/dev/null |
+	    awk '$2 == "U" { sub(/@.*/, "", $1); print $1 }')
+	if [ -z "$undef" ]; then
+		# Mach-O (Darwin) has no dynamic symbol table for -D to
+		# read, and names C symbols with a leading underscore.
+		want=_$want
+		undef=$($NM -P -g "$so" 2>/dev/null |
+		    awk '$2 == "U" { print $1 }')
+	fi
+	if printf '%s\n' "$undef" | grep -q "^$want\$"; then
 		printf '%-24s ok\n' check_stack_protector
 	else
 		printf '%-24s FAIL\n' check_stack_protector
