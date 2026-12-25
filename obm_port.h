@@ -114,6 +114,7 @@
 #if __has_include(<mach/mach_init.h>)
 #include <mach/mach_init.h>		/* mach_task_self() */
 #endif
+#include <dlfcn.h>			/* the program's malloc_options */
 #endif
 #endif
 #include <sys/stat.h>

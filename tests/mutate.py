@@ -170,7 +170,7 @@ MUTANTS = [
 			_exit(127);''')],
      'pagesize', []),
     ('options_global', 'obsdmalloc.c',
-     [('p = OBM_NAME(malloc_options);', 'p = NULL;')], 'opts_global', []),
+     [('p = obm_program_options();', 'p = NULL;')], 'opts_global', []),
     ('export_extra', 'obsdmalloc.c',
      [('static void\nobm_errf(', 'OBM_EXPORT void\nobm_errf(')], 'exports', []),
     ('usable_canary', 'obsdmalloc.c',
@@ -509,6 +509,10 @@ ZONE_MUTANTS = [
     ('zone_fork_owner_locks', 'obsdmalloc.c',
      [('\tif (!obm_fork_holds())\n\t\tobm_mutex_lock(',
        '\tif (1)\n\t\tobm_mutex_lock(')],
+     'static:fork_handlers_allocate', []),
+    # free() in a fork handler asks the system's zone, whose locks are held
+    ('zone_fork_asks_others', 'obsdmalloc.c',
+     [('\tif (obm_fork_holds() && obm_zone_owned(p) != 0)\n\t\treturn NULL;\n', '')],
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
     ('zone_abort_cancelled', 'obsdmalloc.c',

@@ -3443,11 +3443,24 @@ t_realloc_no_canary_leak_grow(void)
  */
 static volatile int atfork_armed;
 
+/*
+ * Also a page-aligned block: in a program linked with the library, free()
+ * on Darwin asked the system's zone about it, which takes a lock the
+ * forking thread holds.  Any chunk that starts a page did the same, about
+ * one malloc(100) in 128, so that alone failed one run in four.
+ */
+static volatile size_t atfork_page;
+
 static void
 atfork_alloc(void)
 {
-	if (atfork_armed)
+	void *p;
+
+	if (atfork_armed) {
 		free(malloc(100));
+		if (posix_memalign(&p, atfork_page, atfork_page) == 0)
+			free(p);
+	}
 }
 
 /*
@@ -3472,6 +3485,7 @@ t_fork_handlers_allocate(void)
 #if defined(OBM_TEST_NO_EARLY_ATFORK)
 	register_atfork_early();
 #endif
+	atfork_page = (size_t)sysconf(_SC_PAGESIZE);
 	atfork_armed = 1;
 	for (i = 0; i < 20; i++) {
 		pid_t pid = fork();

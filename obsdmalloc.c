@@ -1817,6 +1817,29 @@ omalloc_parseopt(char opt)
 	}
 }
 
+/*
+ * The options the program sets by defining malloc_options, or NULL.
+ * Elsewhere the linker or loader binds the library's weak definition to
+ * the program's.  OBM FIX (#29): Darwin's loader looks a weak definition
+ * up only among other weak ones, so the program's ordinary definition was
+ * passed over and the library read its own NULL.  Ask for the main
+ * program's by name there.  If there is none, dlsym() may allocate for
+ * its error message: from the system's zone, since the library's is not
+ * registered until omalloc_init() is done.
+ */
+static const char *
+obm_program_options(void)
+{
+#if OBM_MALLOC_ZONE
+	const char *const *o = (const char *const *)dlsym(RTLD_MAIN_ONLY,
+	    "malloc_options");
+
+	if (o != NULL)
+		return *o;
+#endif
+	return OBM_NAME(malloc_options);
+}
+
 static void
 omalloc_init(void)
 {
@@ -1857,7 +1880,7 @@ omalloc_init(void)
 			}
 			break;
 		case 2:
-			p = OBM_NAME(malloc_options);
+			p = obm_program_options();
 			break;
 		default:
 			p = NULL;
@@ -4572,6 +4595,14 @@ obm_zone_other(const void *p)
 	 * is cheap, and a pointer none of them claims is the library's to
 	 * find (or diagnose).
 	 */
+	/*
+	 * OBM FIX (#30): except in a fork handler.  This thread then holds
+	 * every zone's locks, and the system zone's size() takes one for a
+	 * page-aligned pointer: libSystem aborts on the second lock.  The
+	 * library's own locks are not taken again (obm_fork_holds()).
+	 */
+	if (obm_fork_holds() && obm_zone_owned(p) != 0)
+		return NULL;
 	if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &n) !=
 	    KERN_SUCCESS)
 		return NULL;

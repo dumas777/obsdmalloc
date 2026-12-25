@@ -192,11 +192,11 @@ Some things work differently there:
 - Blocks allocated before the library starts (by the loader and libSystem's set-up) stay in the system's zone and are freed there.
 - Heap tools that inspect zones (`leaks`, `heap`, `malloc_history`) see nothing in the zone: it offers no introspection, because that would hand out where every block is.
 - The exports rest on visibility alone: Mach-O linkers take no version script.
+- `malloc_options` is read from the program itself; a definition in another dylib is not found.
 
-**Tests.** As of 2026-12-24, at 9cc0713, in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.
-- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, the op-sequence fuzzer without a sanitizer included, except those below.
-- **Failed:** `opts_global`. Options a program sets by defining `malloc_options` itself do not reach the preloaded library there; the cause is not known yet. Use `OBSDMALLOC_OPTIONS` or the options file.
+**Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.
+- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included, except those below.
 - **Not checked:** `check_exports` and `check_random_source`, which read symbols in a way Mach-O files do not support.
-- **Mutants:** 81 of 95 caught, all 8 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. Of the rest, 8 cannot show on that system, 2 cannot be judged (`options_global`, `export_extra`: their checks are the two that do not work there), and 4 were not caught (`atfork`, `fork_holds_locks`, `fork_wait_unbounded`, `hint_leak`).
+- **Mutants:** 83 of 96 caught, all 9 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. Of the rest, 8 cannot show on that system, 1 cannot be judged (`export_extra`: its check does not work there), and 4 were not caught (`atfork`, `fork_holds_locks`, `fork_wait_unbounded`, `hint_leak`).
 
 That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
