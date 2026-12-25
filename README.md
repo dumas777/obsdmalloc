@@ -20,7 +20,7 @@ The whole library is four files:
 | `obm_port.h` | The portability layer: platform flags, page size, list macros, mmap flags |
 | `obsdmalloc.h` | Declarations of the OpenBSD extensions, for programs that want them |
 
-The OpenBSD copyright notices and the ISC licence are kept in each file, and collected in [LICENSE](LICENSE). The changes to OpenBSD's code are listed at the top of each file, and each fix is marked in the code (`OTTO FIX (#n)`, `OBM FIX (#n)`). [SECURITY.md](SECURITY.md) describes them.
+The OpenBSD copyright notices and the ISC licence are kept in each file, and collected in [LICENSE](LICENSE). The `OBM_LIST_*` macros in `obm_port.h`, from `<sys/queue.h>`, are under the 3-clause BSD licence, whose notice is next to them. The changes to OpenBSD's code are listed at the top of each file, and each fix is marked in the code (`OTTO FIX (#n)`, `OBM FIX (#n)`). [SECURITY.md](SECURITY.md) describes them.
 
 ## Build
 
