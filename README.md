@@ -196,7 +196,7 @@ Some things work differently there:
 
 **Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.
 - **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included, except those below.
-- **Not checked:** `check_exports` and `check_random_source`, which read symbols in a way Mach-O files do not support.
-- **Mutants:** 85 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. Of the rest, 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there), and 1 cannot be judged (`export_extra`: its check does not work there).
+- **Failed:** `check_exports_leak`. The library exports exactly the API there too (`check_exports`), but the build gives Mach-O linkers no export list, so a symbol that a toolchain's own start-up objects add would be exported.
+- **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
 
 That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.

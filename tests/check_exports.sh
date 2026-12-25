@@ -23,9 +23,19 @@ recallocarray valloc"
 # (the __bss_*__ and __end__ markers: GNU ld on NetBSD aarch64, ARM).
 # [[:upper:]], not [A-Z]: in some locales (Solaris') that range also
 # matches lowercase letters, the weak undefined "w" and "v".
-actual=$($NM -P -g -D "$lib" 2>/dev/null |
-    awk 'NF >= 2 && $2 ~ /^[[:upper:]]$/ && $2 != "U" { print $1 }' |
-    sed 's/@.*//' |
+defined() {
+	awk 'NF >= 2 && $2 ~ /^[[:upper:]]$/ && $2 != "U" { print $1 }'
+}
+names=$($NM -P -g -D "$lib" 2>/dev/null | defined | sed 's/@.*//')
+if [ -z "$names" ]; then
+	# Mach-O (Darwin) has no dynamic symbol table for -D to read: its
+	# external symbols are the exports.  C names have a leading
+	# underscore there; one without it is marked, so that it never
+	# passes for an expected name.
+	names=$($NM -P -g "$lib" 2>/dev/null | defined |
+	    sed -e 's/^[^_]/(no underscore)&/' -e 's/^_//')
+fi
+actual=$(printf '%s\n' "$names" |
     grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' \
         -e '^__bss_start$' -e '^_etext$' -e '^_DYNAMIC$' \
         -e '^_GLOBAL_OFFSET_TABLE_$' -e '^_PROCEDURE_LINKAGE_TABLE_$' \

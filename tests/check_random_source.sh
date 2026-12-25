@@ -17,9 +17,22 @@ NM=${NM:-nm}
 
 # undefined symbols, in nm's POSIX format ("name type ..."; weak ones are
 # "w" or "v" in GNU and LLVM nm, "U" in Solaris')
-imports=$($NM -P -g -D "$lib" 2>/dev/null |
-    awk '$2 == "U" || $2 == "w" || $2 == "v" { print $1 }' |
-    sed 's/@.*//' | grep '^arc4random' | sort -u | tr '\n' ' ')
+undefined() {
+	awk '$2 == "U" || $2 == "w" || $2 == "v" { print $1 }'
+}
+names=$($NM -P -g -D "$lib" 2>/dev/null | undefined | sed 's/@.*//')
+# Mach-O (Darwin) has no dynamic symbol table for -D to read, and names C
+# symbols with a leading underscore.
+[ -n "$names" ] ||
+    names=$($NM -P -g "$lib" 2>/dev/null | undefined | sed 's/^_//')
+# The library always imports something.  Without this, "embedded" passed
+# any file nm could not read.
+if [ -z "$names" ]; then
+	printf '%-24s FAIL\n' "$name"
+	echo "    $NM reads no undefined symbols from $lib"
+	exit 1
+fi
+imports=$(printf '%s\n' "$names" | grep '^arc4random' | sort -u | tr '\n' ' ')
 case $want in
 system)
 	case " $imports" in
