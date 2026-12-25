@@ -510,6 +510,11 @@ ZONE_MUTANTS = [
      [('\tif (!obm_fork_holds())\n\t\tobm_mutex_lock(',
        '\tif (1)\n\t\tobm_mutex_lock(')],
      'static:fork_handlers_allocate', []),
+    # the child keeps the locks its parent's forking thread held
+    ('zone_fork_child_locked', 'obsdmalloc.c',
+     [('\tobm_tset(obm_fork_owner, 0);\n\tobm_atfork_child();\n',
+       '\tobm_tset(obm_fork_owner, 0);\n')],
+     'static:fork_handlers_allocate', []),
     # free() in a fork handler asks the system's zone, whose locks are held
     ('zone_fork_asks_others', 'obsdmalloc.c',
      [('\tif (obm_fork_holds() && obm_zone_owned(p) != 0)\n\t\treturn NULL;\n', '')],
@@ -542,7 +547,23 @@ SEAL_WITNESS = [
      '\t    PROT_READ));\n\tif (r == 0)\n\t\tabort();\n#else\n')]
 SEAL_REASON = ('obsdmalloc cannot seal memory here, or a sandbox refuses it '
                '(it uses Linux 6.10+ mseal, or FreeBSD\'s PROT_MAX)')
+# Where the library is a malloc zone (Darwin), the zone's lock hooks do
+# the pthread_atfork() handlers' work; ZONE_MUTANTS has their mutants.
+ATFORK_REASON = ('the pthread_atfork() handlers are not used here: the malloc '
+                 'zone\'s lock hooks do their work')
+ATFORK_WITNESS = [
+    ('static void\nobm_atfork_prepare(void)\n{\n\tstruct timespec t0, t;\n'
+     '\tint i, spin, timed;\n',
+     'static void\nobm_atfork_prepare(void)\n{\n\tstruct timespec t0, t;\n'
+     '\tint i, spin, timed;\n\n\tabort();\n')]
 NORMAL = {
+    'atfork': ('unreached',
+        [('\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n',
+          '\tabort();\n'
+          '\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n')],
+        ATFORK_REASON),
+    'fork_holds_locks': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
+    'fork_wait_unbounded': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'conceal_madvise': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
     'pool_rng_nopid': ('notest', None,

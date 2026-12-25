@@ -66,6 +66,7 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | DragonFly BSD | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
 | Solaris 11.4 | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` |
 | illumos | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `recursion` |
+| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
 | GNU/Hurd | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.

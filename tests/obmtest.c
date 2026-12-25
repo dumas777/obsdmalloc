@@ -1864,11 +1864,31 @@ t_fork_libc_random_nofile(void)
  * (#1) on NetBSD, the system it was made for, or anywhere else
  * (2026-12-07).  Returns 0 where the limit cannot be set or is not
  * enforced (a page still maps under a one-page limit).  Nothing else may
- * map memory meanwhile: the test is single-threaded.
+ * map memory meanwhile: the test is single-threaded.  Darwin does not
+ * enforce it, but Mach reports the size.
  */
+#if defined(__has_include)
+#if __has_include(<mach/task_info.h>)
+#include <mach/task_info.h>
+#endif
+#endif
+#if defined(MACH_TASK_BASIC_INFO)
+/* in <mach/task.h>, which PureDarwin's headers lack */
+extern kern_return_t	task_info(task_name_t, task_flavor_t, task_info_t,
+			    mach_msg_type_number_t *);
+#endif
+
 static size_t
 vm_size(void)
 {
+#if defined(MACH_TASK_BASIC_INFO)
+	struct mach_task_basic_info ti;
+	mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+
+	CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+	    (task_info_t)&ti, &n) == KERN_SUCCESS);
+	return (size_t)ti.virtual_size;
+#else
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE), lo, hi, mid;
 	struct rlimit old, rl;
 	void *q;
@@ -1904,6 +1924,7 @@ vm_size(void)
 	}
 	CHECK(setrlimit(RLIMIT_AS, &old) == 0);
 	return (hi - 1) * pg;
+#endif
 }
 
 /*
@@ -1924,7 +1945,7 @@ t_realloc_hint_no_leak(void)
 	before = vm_size();
 	if (before == 0)
 		skip("the system does not enforce RLIMIT_AS, which this test "
-		    "measures with");
+		    "measures with, nor report the size");
 	for (i = 0; i < 200; i++) {
 		unsigned char *p = malloc(sz), *s, *q;
 
