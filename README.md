@@ -189,7 +189,8 @@ Some things work differently there:
 - The exports are given to the linker as a list of symbols (`-exported_symbols_list`): Mach-O linkers take no version script.
 - `malloc_options` is read from the program itself; a definition in another dylib is not found.
 
-**Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.
+**Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.  That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
+
 - **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
 - **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
 
@@ -198,5 +199,3 @@ Some things work differently there:
 The allocator is Otto Moerbeek's, with the other authors named in `obsdmalloc.c`: Matthew Dempsky, Damien Miller, and Poul-Henning Kamp, whose phkmalloc it grew out of. The random number generator is by David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt, around D. J. Bernstein's ChaCha. The fixes marked `OTTO FIX` were made in [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc), the earlier side-by-side port of the same malloc.c.
 
 Special thanks to the [Oregon State University Open Source Lab](https://osuosl.org/) for allowing me to test this project on their ppc64le platform.  POWER stuff isn't cheap.
-
-That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
