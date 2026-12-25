@@ -107,17 +107,21 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 # The shared library's version script (obm_exports.map, below): GNU ld
 # and lld take it as is, Solaris ld only with -z gnu-version-script-compat,
 # illumos ld (which has neither) as a mapfile with -M: its old mapfile
-# syntax is the same text.  Where none works, the exports rest on
-# visibility alone.
+# syntax is the same text.  Mach-O linkers (Darwin's ld and ld64.lld) take
+# none of these, but a plain list of symbols (obm_exports.sym, below).
+# Last, and tried with a real list: GNU ld reads that option as -e and a
+# file to link.  Where none works, the exports rest on visibility alone.
 OBM_EXPORT_LDFLAGS != echo '{ global: obm_x; local: *; };' > obm_ldprobe.map; \
+		echo _obm_x > obm_ldprobe.sym; \
 		for f in -Wl,--version-script= \
 		    '-Wl,-z,gnu-version-script-compat -Wl,--version-script=' \
-		    -Wl,-M,; do \
+		    -Wl,-M, -Wl,-exported_symbols_list,; do \
+		    case $$f in *symbols_list*) x=sym;; *) x=map;; esac; \
 		    echo 'int obm_x;' | $(CC) $(LDFLAGS) -shared -fPIC \
-		    $${f}obm_ldprobe.map -x c \
+		    $${f}obm_ldprobe.$$x -x c \
 		    -o obm_ldprobe.out - >/dev/null 2>&1 && \
-		    { echo "$${f}obm_exports.map"; break; }; \
-		done; rm -f obm_ldprobe.map obm_ldprobe.out
+		    { echo "$${f}obm_exports.$$x"; break; }; \
+		done; rm -f obm_ldprobe.map obm_ldprobe.sym obm_ldprobe.out
 # The shared library's own name: -h (ELF linkers), else -install_name
 # (Mach-O: Darwin's ld64 and ld64.lld have no -h).
 OBM_SONAME_LDFLAG != for f in -Wl,-h, -Wl,-install_name,; do \
@@ -185,7 +189,7 @@ libobsdmalloc.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS)
 
-libobsdmalloc.so.$(SOVERSION): $(OBJS) obm_exports.map
+libobsdmalloc.so.$(SOVERSION): $(OBJS) obm_exports.map obm_exports.sym
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
 	    $(OBM_EXPORT_LDFLAGS) -shared \
 	    $(OBM_SONAME_LDFLAG)libobsdmalloc.so.$(SOVERSION) -o $@ $(OBJS) $(LIBS)
@@ -207,6 +211,9 @@ obm_exports.map: Makefile
 	{ echo '{'; echo '  global:'; \
 	  for s in $(OBM_API); do echo "    $$s;"; done; \
 	  echo '  local: *;'; echo '};'; } > $@
+# the same for Mach-O, where C names have a leading underscore
+obm_exports.sym: Makefile
+	for s in $(OBM_API); do echo "_$$s"; done > $@
 
 # --- tests ---------------------------------------------------------------
 #
@@ -506,7 +513,7 @@ tests/libobm_sysrandom.so: $(SRCS)
 # Linked as libobsdmalloc.so is, plus an object that exports a symbol of
 # its own, as a toolchain's start-up objects can: check_exports must not
 # see it.
-tests/libobm_leak.so: $(OBJS) obm_exports.map
+tests/libobm_leak.so: $(OBJS) obm_exports.map obm_exports.sym
 	echo 'int obm_export_leak = 1;' | $(CC) $(CFLAGS) -fPIC -x c -c - \
 	    -o tests/export_leak.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBM_PAGE_LDFLAGS) \
@@ -798,7 +805,8 @@ install: all
 
 clean:
 	rm -f obm_config.h obm_config.h.tmp obm_probe.out obm_ldprobe.out \
-	    obm_ldprobe.o obm_probe_static.out obm_exports.map obm_ldprobe.map
+	    obm_ldprobe.o obm_probe_static.out obm_exports.map obm_ldprobe.map \
+	    obm_exports.sym obm_ldprobe.sym
 	rm -f $(OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
 	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \

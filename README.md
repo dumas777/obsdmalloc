@@ -191,12 +191,11 @@ Some things work differently there:
 - `free()` of memory that belongs to no zone (the stack, an `mmap`ed page) is caught by libmalloc, which aborts with its own report in the system log. obsdmalloc's message does not appear.
 - Blocks allocated before the library starts (by the loader and libSystem's set-up) stay in the system's zone and are freed there.
 - Heap tools that inspect zones (`leaks`, `heap`, `malloc_history`) see nothing in the zone: it offers no introspection, because that would hand out where every block is.
-- The exports rest on visibility alone: Mach-O linkers take no version script.
+- The exports are given to the linker as a list of symbols (`-exported_symbols_list`): Mach-O linkers take no version script.
 - `malloc_options` is read from the program itself; a definition in another dylib is not found.
 
 **Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.
-- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included, except those below.
-- **Failed:** `check_exports_leak`. The library exports exactly the API there too (`check_exports`), but the build gives Mach-O linkers no export list, so a symbol that a toolchain's own start-up objects add would be exported.
+- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
 - **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
 
 That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
