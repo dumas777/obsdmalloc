@@ -37,12 +37,12 @@ WRONG_LDFLAGS = shlex.split(os.environ.get('OBM_WRONG_LDFLAGS', ''))
 # NetBSD has no libdl (dlopen is in libc): "-ldl" there failed to link
 # (2026-12-07).  Unset (run by hand): -ldl, as before.
 TEST_DL = shlex.split(os.environ.get('TEST_DL', '-ldl'))
+# As the Makefile's TEST_NOCONF: never the system's options file (an
+# administrator's CFGSU changes what tests see).
+NOCONF = ['-DOBM_MALLOC_CONF="/dev/null/obsdmalloc.conf"']
 LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              '-fno-strict-aliasing', '-fno-builtin',
-             '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO,
-             # as the Makefile's TEST_NOCONF: never the system's options
-             # file (an administrator's CFGSU changes what tests see)
-             '-DOBM_MALLOC_CONF="/dev/null/obsdmalloc.conf"']
+             '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO] + NOCONF
 # _POSIX_PTHREAD_SEMANTICS as in the Makefile's TEST_CFLAGS: POSIX
 # getpwnam_r() on illumos, not the draft one
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
@@ -823,7 +823,8 @@ def prefix(name, path, edits):
                      % (name, r.stdout))
         objs.append(o)
     exe = os.path.join(OUT, name + '-fuzz_ops_prefix')
-    sh(CC + TEST_FLAGS + ['-DOBM_PREFIX', '-o', exe, 'tests/fuzz_ops.c'] +
+    sh(CC + TEST_FLAGS + NOCONF + ['-DOBM_PREFIX', '-o', exe,
+                                   'tests/fuzz_ops.c'] +
        objs + ['-lpthread'])
     crash = os.path.join(OUT, name + '-crash.bin')
     return run([exe, '-j', '2', '-t', '2', '-o', crash]) != 0

@@ -77,7 +77,7 @@ If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixin
 
 ## make fuzz
 
-28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make tsan` and `make fuzz-libfuzzer` report problems the same way.
+28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make tsan` and `make fuzz-libfuzzer` report problems the same way. All three ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
 
 **Runs killed for lack of memory.** With option `M` (random placement, on by default on most systems) the sanitizer's own memory grows for as long as a run lasts. Machines with 4 GB or less, especially with 64 KiB pages, can run out. obsdmalloc's own memory does not grow this way. To finish on such a machine, use shorter runs, or turn `M` off by adding `m` to each option set:
 

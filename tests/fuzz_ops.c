@@ -36,6 +36,14 @@
 #include <unistd.h>
 
 #ifdef OBM_PREFIX
+/*
+ * The library is compiled with the same flags here.  Without this one it
+ * reads the machine's /etc/obsdmalloc.conf, and its options are added to
+ * every set being fuzzed, unseen.
+ */
+#ifndef OBM_MALLOC_CONF
+#error "this fuzzer would use the system's options file: add the Makefile's TEST_NOCONF"
+#endif
 #include "obm_prefix.h"
 #else
 #include "../obsdmalloc.h"

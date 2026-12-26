@@ -695,6 +695,9 @@ llvm-test:
 # tests/fuzz-crash-<options>-j<threads>.bin; replay it with
 #   OBSDMALLOC_OPTIONS=<options> ./tests/fuzz_ops_san <file>
 # Inputs that ever found a bug go into tests/regressions/.
+# Like every test build they read no options file (TEST_NOCONF; without
+# it tests/fuzz_ops.c does not compile): the options of the machine's
+# /etc/obsdmalloc.conf were added to every set in FUZZ_OPTS, unseen.
 
 SAN =		-U_FORTIFY_SOURCE -fsanitize=address,undefined \
 		-fno-sanitize-recover=all \
@@ -705,8 +708,8 @@ FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
 PREFIX_SRCS =	obsdmalloc.c obm_random.c
 
 tests/fuzz_ops_san: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
-	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) -DOBM_PREFIX -o $@ \
-	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
 	    sh tests/san_run.sh build "$(CC)" "$(SAN)"
 
 fuzz: tests/fuzz_ops_san
@@ -733,7 +736,7 @@ fuzz: tests/fuzz_ops_san
 
 tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) \
-	    -U_FORTIFY_SOURCE -DOBM_PREFIX \
+	    $(TEST_NOCONF) -U_FORTIFY_SOURCE -DOBM_PREFIX \
 	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
 	    sh tests/san_run.sh build "$(CC)" -fsanitize=thread
 
@@ -755,8 +758,8 @@ tsan: tests/fuzz_ops_tsan
 LIBFUZZER =	-fsanitize=fuzzer,address,undefined
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g $(LIBFUZZER) $(CPPFLAGS) \
-	    $(OBM_CFLAGS) -U_FORTIFY_SOURCE -DOBM_PREFIX -DOBM_LIBFUZZER -o $@ \
-	    tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    $(OBM_CFLAGS) $(TEST_NOCONF) -U_FORTIFY_SOURCE -DOBM_PREFIX \
+	    -DOBM_LIBFUZZER -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
 	    sh tests/san_run.sh build "$(CC)" "$(LIBFUZZER)"
 
 # The same split as make tsan, for ASan's shadow: under M, RSS grew by
