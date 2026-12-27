@@ -94,6 +94,7 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Alpine with clang | Install `compiler-rt`. |
 | Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
+| Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
 | NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
