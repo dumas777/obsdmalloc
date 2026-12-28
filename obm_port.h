@@ -91,6 +91,9 @@
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
 #endif
+#ifndef OBM_HAVE_DL_ITERATE_PHDR
+#define OBM_HAVE_DL_ITERATE_PHDR 0	/* dl_iterate_phdr(3) */
+#endif
 #ifndef OBM_HAVE_HURD_IO
 #define OBM_HAVE_HURD_IO	0	/* GNU/Hurd's file_name_lookup, io_read */
 #endif
@@ -135,6 +138,9 @@
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
 #endif
+#if OBM_HAVE_DL_ITERATE_PHDR || defined(OBM_PROBE_DL_ITERATE_PHDR)
+#include <link.h>
+#endif
 #if OBM_HAVE_HURD_IO || defined(OBM_PROBE_HURD_IO)
 #include <hurd.h>
 #include <hurd/io.h>
@@ -177,6 +183,16 @@ int main(void)
 }
 #elif defined(OBM_PROBE_SBRK)
 int main(void) { return sbrk(0) == (void *)-1; }
+#elif defined(OBM_PROBE_DL_ITERATE_PHDR)
+static int
+obm_probe_phdr(struct dl_phdr_info *i, size_t n, void *a)
+{
+	(void)n;
+	(void)a;
+	return i->dlpi_phdr[0].p_type == PT_LOAD && i->dlpi_addr == 0 &&
+	    i->dlpi_phdr[0].p_type == PT_GNU_RELRO;
+}
+int main(void) { return dl_iterate_phdr(obm_probe_phdr, NULL); }
 #elif defined(OBM_PROBE_HURD_IO)
 int main(void)
 {

@@ -25,6 +25,11 @@
 #include <time.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
+#if defined(__has_include)
+#if __has_include(<link.h>)
+#include <link.h>		/* dl_iterate_phdr() */
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -93,6 +98,9 @@ unsigned long	obm_test_random_refills(void);
  */
 int		obm_test_pool_layout(int, uintptr_t *);
 #pragma weak obm_test_pool_layout
+/* Also hidden: the pool this thread allocates from (1 and up). */
+int		obm_test_thread_pool(void);
+#pragma weak obm_test_thread_pool
 /* Also hidden: overwrite pool i's lock index, as heap corruption might. */
 void		obm_test_set_pool_index(int, int);
 #pragma weak obm_test_set_pool_index
@@ -108,9 +116,9 @@ void		obm_test_lock_pool(void);
 void		obm_test_randmap_fail(int);
 #pragma weak obm_test_randmap_fail
 /*
- * Also hidden: what the library seals, out[0..3]: the options page and
+ * Also hidden: what the library seals, out[0..5]: the options page and
  * its length, the block of pool descriptors (guard pages included) and
- * its length.
+ * its length, the pools' random state (the same).
  */
 void		obm_test_sealed_areas(uintptr_t *);
 #pragma weak obm_test_sealed_areas
@@ -2780,26 +2788,39 @@ kernel_can_seal(void)
  * or the guard pages accessible.  Here: mseal(2) on Linux 6.10+,
  * PROT_MAX on FreeBSD.  Before, read-only was only PROT_READ, which any
  * code that could call mprotect() could undo.
+ *
+ * The pools' random bytes are in OpenBSD's descriptors, so in immutable
+ * memory; here they have a mapping of their own (OBM FIX #5), whose guard
+ * pages could still be opened until 2026-12-28 (OBM FIX #31).
  */
 static void
 check_sealed(void)
 {
-	uintptr_t a[4];
+	uintptr_t a[6];
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int i;
 
 	obm_test_sealed_areas(a);
-	CHECK(a[0] != 0 && a[2] != 0);
+	CHECK(a[0] != 0 && a[2] != 0 && a[4] != 0);
 	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
 		fprintf(stderr, "options page made writable again\n");
 	CHECK(mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) != 0);
 	/*
-	 * the first and last guard pages of the pool block can never be
-	 * made writable (FreeBSD's PROT_MAX cannot say "no access", so
-	 * there they may become readable at most)
+	 * the first and last guard pages of the pool block and of the random
+	 * state can never be made writable (FreeBSD's PROT_MAX cannot say
+	 * "no access", so there they may become readable at most)
 	 */
-	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
-	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
-	    PROT_READ | PROT_WRITE) != 0);
+	for (i = 2; i < 6; i += 2) {
+		int lo, hi;
+
+		lo = mprotect((void *)a[i], pg, PROT_READ | PROT_WRITE);
+		hi = mprotect((void *)(a[i] + a[i + 1] - pg), pg,
+		    PROT_READ | PROT_WRITE);
+		if (lo == 0 || hi == 0)
+			fprintf(stderr, "guard pages of the %s opened\n",
+			    i == 2 ? "pool block" : "random state");
+		CHECK(lo != 0 && hi != 0);
+	}
 }
 
 static void
@@ -2810,6 +2831,112 @@ t_static_sealed(void)
 		skip("obsdmalloc cannot seal memory here: no mseal, no "
 		    "PROT_MAX, or a sandbox refuses it");
 	check_sealed();
+}
+
+/*
+ * OpenBSD's ld.so and kernel also make the program's and the libraries' own
+ * segments immutable, libc's malloc among them: code, constants, the
+ * relocated pointers (RELRO), data.  The shared library seals its own
+ * (OBM FIX #33): none may be made writable or executable that is not
+ * already.  Asked of the segments the loader reports for the object that
+ * holds malloc().
+ */
+#if !defined(OBM_EXT_LINKED) && (defined(SYS_mseal) || defined(PROT_MAX))
+#define HAVE_LIB_SEGMENTS
+static int
+segment_opens(uintptr_t lo, uintptr_t hi, int prot, const char *what)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int first, last;
+
+	lo &= ~((uintptr_t)pg - 1);
+	first = mprotect((void *)lo, pg, prot) == 0;
+	last = mprotect((void *)((hi - 1) & ~((uintptr_t)pg - 1)), pg,
+	    prot) == 0;
+	if (first || last)
+		fprintf(stderr, "the library's %s can be opened up again\n",
+		    what);
+	return first || last;
+}
+
+/* arg: malloc's address in; out, bit 0: code checked, bit 1: data checked */
+static int
+check_segments(struct dl_phdr_info *info, size_t size, void *arg)
+{
+	uintptr_t *a = arg, base = info->dlpi_addr, lo, hi;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int i, mine = 0, wx, bad = 0;
+	void *p;
+
+	(void)size;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		lo = base + info->dlpi_phdr[i].p_vaddr;
+		hi = lo + info->dlpi_phdr[i].p_memsz;
+		if (info->dlpi_phdr[i].p_type == PT_LOAD && a[0] >= lo &&
+		    a[0] < hi)
+			mine = 1;
+	}
+	if (!mine)
+		return 0;
+	/* does anything else refuse writable and executable memory? */
+	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
+	    0);
+	CHECK(p != MAP_FAILED);
+	wx = mprotect(p, pg, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+	munmap(p, pg);
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		int f = info->dlpi_phdr[i].p_flags;
+
+		lo = base + info->dlpi_phdr[i].p_vaddr;
+		hi = lo + info->dlpi_phdr[i].p_memsz;
+		if (hi == lo)
+			continue;
+		/* only ever add rights: a failing test must not crash */
+		if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO)
+			/* its last page may be shared with the data */
+			bad |= segment_opens(lo, lo + 1,
+			    PROT_READ | PROT_WRITE, "relocated pointers");
+		else if (info->dlpi_phdr[i].p_type != PT_LOAD)
+			continue;
+		else if (f & PF_W) {
+			bad |= wx && segment_opens(lo, hi, PROT_READ |
+			    PROT_WRITE | PROT_EXEC, "data");
+			a[1] |= 2;
+		} else if (f & PF_X) {
+			bad |= wx && segment_opens(lo, hi, PROT_READ |
+			    PROT_WRITE | PROT_EXEC, "code");
+			a[1] |= 1;
+		} else
+			bad |= segment_opens(lo, hi, PROT_READ | PROT_WRITE,
+			    "constants");
+	}
+	CHECK(!bad);
+	return 1;
+}
+#endif
+
+static void
+t_library_sealed(void)
+{
+#ifdef OBM_EXT_LINKED
+	skip("linked into the program, whose segments are its own business");
+#else
+	if (!kernel_can_seal())
+		skip("obsdmalloc cannot seal memory here: no mseal, no "
+		    "PROT_MAX, or a sandbox refuses it");
+#ifdef HAVE_LIB_SEGMENTS
+	{
+		uintptr_t a[2] = { (uintptr_t)dlsym(RTLD_DEFAULT, "malloc"),
+		    0 };
+
+		CHECK(a[0] != 0);
+		CHECK(dl_iterate_phdr(check_segments, a) == 1);
+		/* constants and RELRO only where the linker made them */
+		CHECK(a[1] == 3);
+		free(malloc(100));	/* and it still works */
+	}
+#endif
+#endif
 }
 
 /*
@@ -2973,6 +3100,119 @@ t_static_fork_no_seal(void)
 	unsetenv("OBM_TEST_SEAL_ERRNO");
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * Which threads share a pool.  OpenBSD takes the kernel's thread id modulo
+ * the number of pools, and its kernel picks thread ids at random, so an
+ * attacker who can make a program start threads cannot tell which of them
+ * will allocate next to each other.  With sequential numbers, as until
+ * 2026-12-28 (OBM FIX #32), the first and the eighth always shared a pool.
+ * Even so, threads must be spread over the pools evenly: each round of as
+ * many threads as there are pools for them uses every pool once.
+ */
+#define POOL_ROUNDS	8
+#define MAX_POOLS	32
+
+static void *
+note_pool(void *arg)
+{
+	free(malloc(1));
+	*(int *)arg = obm_test_thread_pool();
+	return NULL;
+}
+
+/* the pools of n new threads, started one after the other */
+static void
+note_pools(int *out, int n)
+{
+	pthread_t t;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		CHECK(pthread_create(&t, NULL, note_pool, &out[i]) == 0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+static void
+t_static_thread_pools(void)
+{
+	int a[POOL_ROUNDS * MAX_POOLS], i, j, n, k, periodic = 1;
+
+	note_pool(&a[0]);			/* this thread is the first */
+	n = obm_test_pool_layout(-1, NULL) - 1;	/* pool 0: malloc_conceal */
+	CHECK(n > 1 && n < MAX_POOLS);
+	note_pools(a + 1, POOL_ROUNDS * n - 1);
+	for (i = 0; i < POOL_ROUNDS * n; i += n)
+		for (j = i; j < i + n; j++) {
+			CHECK(a[j] >= 1 && a[j] <= n);
+			for (k = i; k < j; k++)
+				CHECK(a[j] != a[k]);	/* evenly spread */
+		}
+	for (i = 0; i < (POOL_ROUNDS - 1) * n; i++)
+		if (a[i] != a[i + n])
+			periodic = 0;
+	if (periodic)
+		fprintf(stderr, "threads i and i + %d always share a pool\n",
+		    n);
+	CHECK(!periodic);			/* by chance: 7!^-7 */
+}
+
+/* ... nor may the order be the same in every process. */
+static void
+t_static_thread_pools_differ(void)
+{
+	char first[64], out[64];
+	int i, st, differ = 0;
+
+	for (i = 0; i < 16; i++) {
+		st = run_self("OBM_TEST_PRINT_POOL", "1", RUN_OUT,
+		    i == 0 ? first : out, sizeof(out));
+		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		CHECK(strncmp(i == 0 ? first : out, "pool ", 5) == 0);
+		if (i > 0 && strcmp(first, out) != 0)
+			differ = 1;
+	}
+	if (!differ)
+		fprintf(stderr, "the first thread's pool is always %s", first);
+	CHECK(differ);				/* by chance: 7^-15 */
+}
+
+/*
+ * ... nor in two children of one process: an attacker who took over one
+ * child of a forking server would know its siblings' order.
+ */
+static void
+t_static_fork_thread_pools(void)
+{
+	int a[2][3 * MAX_POOLS], i, n, fds[2], status;
+	size_t len;
+	pid_t pid;
+
+	free(malloc(1));
+	n = obm_test_pool_layout(-1, NULL) - 1;
+	CHECK(n > 1 && n < MAX_POOLS);
+	len = 3 * n * sizeof(a[0][0]);
+	for (i = 0; i < 2; i++) {
+		CHECK(pipe(fds) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			note_pools(a[i], 3 * n);
+			CHECK(write(fds[1], a[i], len) == (ssize_t)len);
+			_exit(failures != 0);
+		}
+		CHECK(read(fds[0], a[i], len) == (ssize_t)len);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		close(fds[0]);
+		close(fds[1]);
+	}
+	if (memcmp(a[0], a[1], len) == 0)
+		fprintf(stderr, "two fork children spread their threads over "
+		    "the pools in the same order\n");
+	CHECK(memcmp(a[0], a[1], len) != 0);	/* by chance: 7!^-2 at most */
 }
 
 /*
@@ -4107,9 +4347,15 @@ static const struct test tests[] = {
 	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
 	    E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
+	{ "library_sealed",	t_library_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
 	{ "static_fork_new_window", t_static_fork_new_window, OPT("M"), E_OK,
+	    NULL },
+	{ "static_thread_pools", t_static_thread_pools, NULL, E_OK, NULL },
+	{ "static_thread_pools_differ", t_static_thread_pools_differ, NULL,
+	    E_OK, NULL },
+	{ "static_fork_thread_pools", t_static_fork_thread_pools, NULL, E_OK,
 	    NULL },
 	{ "static_fork_sealed",	t_static_fork_sealed,	NULL,	E_OK, NULL },
 	{ "static_fork_chain",	t_static_fork_chain,	NULL,	E_OK, NULL },
@@ -4334,6 +4580,10 @@ main(int argc, char *argv[])
 		free(malloc(1));	/* set up, if no constructor did */
 		if (obm_test_options == NULL || !obm_test_options(o))
 			return 2;
+		if (getenv("OBM_TEST_PRINT_POOL") != NULL) {
+			printf("pool %d\n", obm_test_thread_pool());
+			return 0;
+		}
 		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0],
 		    o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9]);
 		return 0;

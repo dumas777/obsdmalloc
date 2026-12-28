@@ -2,7 +2,7 @@
 
 OpenBSD's `malloc(3)` as a drop-in replacement for the system allocator, for any modern POSIX system and C library: tested on Linux (glibc and musl; x86_64, aarch64, riscv64, ppc64le and big-endian ppc64), FreeBSD, NetBSD, DragonFly BSD, Solaris and illumos (OpenIndiana), and in part on Darwin (see [Darwin](#darwin)).  Load it into any program with `LD_PRELOAD`, or link it in.
 
-Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
+Security comes first, portability second and speed third, in that order. Allocations are randomised: where chunks land in a page, which free slot is reused, and when freed memory is reused. Metadata lives apart from user memory, behind guard pages, with integrity canaries, and the options are read-only once set (sealed, as OpenBSD's mimmutable does, where the kernel can: Linux 6.10+, FreeBSD; the shared library seals its own code and data too). Freed memory is junk-filled and checked. Double frees, bad pointers and canary overwrites are detected, and every detected error aborts the program.
 
 
 > **Experimental: use at your own risk.** obsdmalloc is new even if the vast majority of code isn't. Its test suite is extensive (unit tests, fuzzing, mutation testing, real programs run with it preloaded, on several systems), but an allocator sits under every program it is loaded into, and only long use in the real world shows it to be dependable. That has not happened yet. Expect bugs, try it first where a crash costs little, and report what you find: open an issue at https://github.com/dumas777/obsdmalloc/issues with the program, the system, and the message obsdmalloc printed (`program(pid) in function(): message`). It comes with no warranty: see the ISC licence in [LICENSE](LICENSE).  I am eating my own dogfood and I do preload libobsdmalloc.so on all my own systems but I guarantee nothing.
@@ -43,7 +43,7 @@ You need:
 - a `make` with POSIX.1-2024's `!=` (BSD make, or GNU make 4.0 or later; on Solaris and illumos, `gmake`);
 - POSIX threads, `mmap` with `MAP_ANON`, and `getentropy()` (all in POSIX.1-2024: glibc 2.25+, musl 1.1.20+, FreeBSD 12+, NetBSD 10+, Solaris 11.3+).
 
-**Portability.** Nothing depends on the system's name (a few exceptions for exotic platforms like Hurd). What headers define (dump exclusion, wipe-on-fork, mmap's no-replace flag, PaX's `PROT_MPROTECT`) is tested with `#ifdef`. Functions no header reveals (`issetugid`, `getauxval`, the program's name, `arc4random`) are probed by the build, which prints what it found (`obm_config.h: ISSETUGID=1 GETAUXVAL=0 ...`). Whatever is missing has a portable fallback, unless the fallback would be less secure: on a system with neither `issetugid()` nor `getauxval(AT_SECURE)`, `OBSDMALLOC_OPTIONS` is ignored, with a note, because the library cannot tell a set-user-ID program apart. `make test` runs the suite against a build that has been told nothing about the system it runs on, to keep it so.
+**Portability.** Nothing depends on the system's name (a few exceptions for exotic platforms like Hurd). What headers define (dump exclusion, wipe-on-fork, mmap's no-replace flag, PaX's `PROT_MPROTECT`) is tested with `#ifdef`. Functions no header reveals (`issetugid`, `getauxval`, the program's name, `arc4random`, `dl_iterate_phdr`) are probed by the build, which prints what it found (`obm_config.h: ISSETUGID=1 GETAUXVAL=0 ...`). Whatever is missing has a portable fallback, unless the fallback would be less secure: on a system with neither `issetugid()` nor `getauxval(AT_SECURE)`, `OBSDMALLOC_OPTIONS` is ignored, with a note, because the library cannot tell a set-user-ID program apart. `make test` runs the suite against a build that has been told nothing about the system it runs on, to keep it so.
 
 musl works out of the box: the library brings its own `arc4random` and list macros.
 
@@ -141,7 +141,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 168 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 172 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -153,13 +153,14 @@ Each command that passes says so in its last line. Some results that look odd ar
   - with every security option on (`SU`);
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
 - the options file, a program-defined `malloc_options`, the page-size check, the export list, and that `OBSDMALLOC_OPTIONS` is ignored where no set-ID test exists;
+- that the installed library's own segments are sealed, where the kernel can, and that it is built with the CPU's branch protection, where the compiler has it (`check_branch.sh`);
 - that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
 - `posix_spawn()` from a program with 200 shared libraries loaded (`check_spawn_libs.sh`), under the default options and `CFGSU`. If it fails only with lazy binding, and the system's own malloc fails too once its block has a guard page below it (FreeBSD 15.1, PR 295991), the failure is reported as a known system bug;
 - a C++ program;
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 87 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 93 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

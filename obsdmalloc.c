@@ -145,26 +145,6 @@ obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
 #define obm_tset(name, v)	((void)((name) = (v)))
 #endif
 
-/*
- * OpenBSD spreads threads over the pools by kernel thread id.  Any small
- * per-thread number does that job: hand out sequential ones.
- */
-OBM_THREAD_VAR(unsigned int, obm_tid);
-
-static inline unsigned int
-obm_thread_id(void)
-{
-	static atomic_uint next_tid;
-	unsigned int tid = obm_tget(obm_tid);
-
-	if (tid == 0) {
-		tid = atomic_fetch_add_explicit(&next_tid, 1,
-		    memory_order_relaxed) + 1;
-		obm_tset(obm_tid, tid);
-	}
-	return tid;
-}
-
 /* The program's name, for diagnostics: whatever the C library offers. */
 #if !OBM_HAVE_GETPROGNAME && !OBM_HAVE_INVOCATION_NAME && OBM_HAVE_PROGNAME
 extern const char *__progname;
@@ -765,9 +745,10 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * sealed where the kernel can: Linux 6.10+ mseal(2) (no mprotect,
  * munmap or mmap over it any more), FreeBSD's PROT_MAX (its protection
  * can never be raised: the options page stays read-only, and the guard
- * pages can at most be made readable, since PROT_MAX cannot say "none").  Elsewhere (NetBSD, whose PROT_MPROTECT works only in
- * mmap; Solaris, DragonFly) read-only remains plain PROT_READ, which any
- * code that can call mprotect() can undo.
+ * pages can at most be made readable, since PROT_MAX cannot say "none").
+ * Elsewhere (NetBSD, whose PROT_MPROTECT works only in mmap; Solaris,
+ * DragonFly) read-only remains plain PROT_READ, which any code that can
+ * call mprotect() can undo.
  *
  * Refused is not an error: a kernel without mseal (ENOSYS), or a sandbox
  * that filters system calls (seccomp in containers and systemd services
@@ -1297,7 +1278,9 @@ obm_unlock(int n)
  * handlers (a raw clone) is caught by the owner's pid.
  *
  * The mapping has a guard page on each side, is kept out of core dumps,
- * and its address lives in the read-only options page.
+ * and its address lives in the read-only options page.  It is sealed like
+ * the pool descriptors, where OpenBSD keeps these bytes (OBM FIX #31);
+ * sealed memory is still wiped in fork children.
  */
 struct obm_reservoir {
 	pid_t		pid;		/* owner, if the kernel can't wipe */
@@ -1309,6 +1292,7 @@ struct obm_reservoir {
 	 */
 	u_char		left;		/* unused bytes at the end of rbytes */
 	u_char		rbytes[32];	/* the batch getrbyte() hands out */
+	_Atomic uint64_t thread_key;	/* pool 1's only: obm_pool_key */
 	struct obm_rng	rng;
 } __attribute__((__aligned__(OBM_CACHELINE)));
 
@@ -1331,6 +1315,7 @@ obm_reservoir_setup(void)
 		wrterror(NULL, "reservoir mprotect failed");
 	mopts.reservoir = (struct obm_reservoir *)(p + MALLOC_PAGESIZE);
 	mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;
+	obm_seal_guarded(p, sz + 2 * MALLOC_PAGESIZE);	/* OBM FIX (#31) */
 }
 
 /*
@@ -1374,6 +1359,86 @@ obm_reservoirs_forked(void)
 }
 
 /*
+ * Which pool a thread allocates from.  OpenBSD takes the kernel's thread
+ * id modulo the number of pools, and its kernel picks thread ids at
+ * random, so nobody can tell which threads will share a pool.  OBM FIX
+ * (#32): sequential numbers, as used here before, told: the first and the
+ * eighth thread always did.
+ *
+ * Threads now go to the pools in rounds.  A round is as many threads as
+ * there are pools for them, and uses each pool once, in a random order of
+ * its own.  So they stay evenly spread, which chance alone (OpenBSD's way)
+ * does not do.  The order comes from obm_pool_key, a secret of this
+ * process, and not straight from the pool's generator: choosing a pool
+ * comes before any lock is taken, so a signal handler that allocates may
+ * interrupt it.  Only the first thread here draws random bytes, for the
+ * key, with pool 1 locked as malloc() would (a handler that interrupts
+ * that gets malloc's "recursive call").  0: no key yet.  The key is kept
+ * with pool 1's random state, so a fork child, whose siblings must not
+ * share it, finds it wiped and draws its own.
+ */
+#define obm_pool_key	(mopts.reservoir[1].thread_key)
+/* 0: no pool yet; else the pool is 1 + obm_tid % (pools - 1) */
+OBM_THREAD_VAR(unsigned int, obm_tid);
+
+/* the splitmix64 finaliser */
+static inline uint64_t
+obm_mix64(uint64_t x)
+{
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static __attribute__((__noinline__)) unsigned int
+obm_new_thread_id(void)
+{
+	static atomic_uint threads;
+	unsigned int n = mopts.malloc_mutexes - 1, seq, i, j;
+	u_char order[OBM_MAX_POOLS], t;
+	uint64_t key, x;
+
+	key = atomic_load_explicit(&obm_pool_key, memory_order_relaxed);
+	if (key == 0) {
+		obm_lock(1);
+		key = atomic_load_explicit(&obm_pool_key,
+		    memory_order_relaxed);
+		while (key == 0)
+			obm_pool_fill(obm_pool_reservoir(1), &key,
+			    sizeof(key));
+		atomic_store_explicit(&obm_pool_key, key,
+		    memory_order_relaxed);
+		obm_unlock(1);
+	}
+	seq = atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed);
+
+	/* this round's order (Fisher and Yates' shuffle) */
+	x = obm_mix64(key ^ obm_mix64((uint64_t)(seq / n) + 1));
+	for (i = 0; i < n; i++)
+		order[i] = i;
+	for (i = n - 1; i > 0; i--) {
+		x += 0x9e3779b97f4a7c15ULL;
+		j = obm_mix64(x) % (i + 1);
+		t = order[i];
+		order[i] = order[j];
+		order[j] = t;
+	}
+	return n + order[seq % n];		/* never 0 */
+}
+
+static inline unsigned int
+obm_thread_id(void)
+{
+	unsigned int tid = obm_tget(obm_tid);
+
+	if (tid == 0) {
+		tid = obm_new_thread_id();
+		obm_tset(obm_tid, tid);
+	}
+	return tid;
+}
+
+/*
  * Test hooks: only in the test builds (-DOBM_TEST_HOOKS), never in the
  * library as installed.  They read and change internals.
  */
@@ -1398,6 +1463,15 @@ obm_test_pool_layout(int i, uintptr_t *out)
 		out[2] = (uintptr_t)&d->canary2 + sizeof(d->canary2);
 	}
 	return (int)mopts.malloc_mutexes;
+}
+
+/* Test hook (hidden): the pool this thread allocates from (1 and up). */
+OBM_HIDDEN int	obm_test_thread_pool(void);
+
+int
+obm_test_thread_pool(void)
+{
+	return 1 + obm_thread_id() % (mopts.malloc_mutexes - 1);
 }
 
 /* Test hook (hidden): overwrite pool i's lock index, as corruption might. */
@@ -1527,9 +1601,9 @@ obm_test_slow_yield(unsigned ms)
 }
 
 /*
- * Test hook (hidden): what is sealed, out[0..3]: the options page and its
+ * Test hook (hidden): what is sealed, out[0..5]: the options page and its
  * length, the block of pool descriptors (guard pages included) and its
- * length.
+ * length, the pools' random state (the same).
  */
 OBM_HIDDEN void	obm_test_sealed_areas(uintptr_t *);
 
@@ -1540,6 +1614,8 @@ obm_test_sealed_areas(uintptr_t *out)
 	out[1] = sizeof(malloc_readonly);
 	out[2] = (uintptr_t)obm_pool_block;
 	out[3] = obm_pool_block_len;
+	out[4] = (uintptr_t)mopts.reservoir - MALLOC_PAGESIZE;
+	out[5] = OBM_RESERVOIRS_SIZE + 2 * MALLOC_PAGESIZE;
 }
 
 /* Test hook (hidden): option M's current placement window. */
@@ -2468,9 +2544,7 @@ canary_byte(const void *at)
 	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;
 	u_char b;
 
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-	b = (u_char)(x >> 56);
+	b = (u_char)(obm_mix64(x) >> 56);
 	if (b == 0 || b == SOME_JUNK || b == SOME_FREEJUNK)
 		b ^= 0xa5;
 	return b;
@@ -4011,6 +4085,91 @@ obm_register_atfork_late(void)
 }
 
 /*
+ * OBM FIX (#33): seal the library's own segments.  On OpenBSD, malloc is in
+ * libc, whose segments ld.so makes immutable like every library's loaded
+ * at startup.  Elsewhere nobody does, so code that could call mprotect()
+ * could rewrite the allocator itself, or its relocated pointers, whatever
+ * the options page's seal.  Only in the shared library (the Makefile
+ * defines OBM_SHARED_LIB): linked into a program, these are the program's
+ * segments, which it may have reason to change.  It is never unloaded
+ * (dlopen() is unsupported), so nothing needs to unmap them.
+ *
+ * From the constructor, not from obm_init(): by then the loader is done
+ * with them (it makes RELRO read-only after relocating), and the options
+ * page, inside the data segment, is already read-only.
+ */
+#if defined(OBM_SHARED_LIB) && OBM_HAVE_DL_ITERATE_PHDR && \
+    (defined(SYS_mseal) || defined(PROT_MAX))
+/* seal [lo, hi) as prot, but for the options page: obm_init() did that */
+static void
+obm_seal_range(uintptr_t lo, uintptr_t hi, int prot)
+{
+	uintptr_t o = (uintptr_t)&malloc_readonly;
+	uintptr_t oe = o + sizeof(malloc_readonly);
+
+	if (lo < oe && hi > o) {
+		if (lo < o)
+			obm_seal((void *)lo, o - lo, prot);
+		lo = oe;
+	}
+	if (lo < hi)
+		obm_seal((void *)lo, hi - lo, prot);
+}
+
+static int
+obm_seal_segments(struct dl_phdr_info *info, size_t size, void *arg)
+{
+	const __typeof__(info->dlpi_phdr[0]) *ph = info->dlpi_phdr;
+	uintptr_t here = (uintptr_t)&malloc_readonly, base = info->dlpi_addr;
+	uintptr_t lo, hi, ro = 0, roe = 0;
+	int i, prot, mine = 0;
+
+	(void)size;
+	(void)arg;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		lo = base + ph[i].p_vaddr;
+		hi = lo + ph[i].p_memsz;
+		if (ph[i].p_type == PT_LOAD && here >= lo && here < hi)
+			mine = 1;
+		/* read-only, as loaders round it: whole pages only */
+		if (ph[i].p_type == PT_GNU_RELRO) {
+			ro = lo & ~(uintptr_t)MALLOC_PAGEMASK;
+			roe = hi & ~(uintptr_t)MALLOC_PAGEMASK;
+		}
+	}
+	if (!mine)
+		return 0;			/* the next object */
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0)
+			continue;
+		lo = base + ph[i].p_vaddr;
+		hi = PAGEROUND(lo + ph[i].p_memsz);
+		lo &= ~(uintptr_t)MALLOC_PAGEMASK;
+		prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+		    ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+		    ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+		if (ro < roe && lo < roe && hi > ro) {
+			if (lo < ro)
+				obm_seal_range(lo, ro, prot);
+			obm_seal_range(ro > lo ? ro : lo,
+			    roe < hi ? roe : hi, PROT_READ);
+			lo = roe;
+		}
+		obm_seal_range(lo, hi, prot);
+	}
+	return 1;
+}
+
+static void
+obm_seal_library(void)
+{
+	(void)dl_iterate_phdr(obm_seal_segments, NULL);
+}
+#else
+#define obm_seal_library()	((void)0)
+#endif
+
+/*
  * Before the threads library is ready (obm_threads_ready()), leave the
  * setup to the first allocation.  OBM FIX (#18): in a static program on
  * DragonFly 6.4 a constructor that calls open() -- here, for the options
@@ -4023,6 +4182,8 @@ obm_constructor(void)
 {
 	if (!obm_is_ready() && obm_threads_ready())
 		obm_init();
+	if (obm_is_ready())
+		obm_seal_library();
 }
 
 /* ------------------------------------------------------------------ */
