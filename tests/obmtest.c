@@ -3014,22 +3014,34 @@ kernel_can_seal(void)
  * pages could still be opened until 2026-12-28 (OBM FIX #31).
  */
 /*
- * Can the page at p, which is read/write, still be changed?  Linux's
- * mseal(2) refuses every mprotect(), FreeBSD's PROT_MAX only one that adds
- * rights.  Nothing is taken away, so that a failing test does not crash.
- * (A kernel that never allows writable and executable memory refuses this
- * on FreeBSD whether the page is sealed or not: then it shows nothing.)
+ * Can the protection of the page at p, now has, still be changed?  Linux's
+ * mseal(2) refuses every mprotect(), even one that changes nothing.
+ * FreeBSD's PROT_MAX refuses only a right the page may never get: ask for
+ * the one it lacks, without the other of the two, since a system may forbid
+ * memory that is both writable and executable whether it is sealed or not
+ * (until 2026-12-28 these tests then showed nothing).  Put back at once, so
+ * that a failing test does not crash.
  */
+static int
+page_opens(uintptr_t p, int has)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *page = (void *)(p & ~((uintptr_t)pg - 1));
+	int ask = has;
+
+#if !defined(SYS_mseal)
+	ask = PROT_READ | ((has & PROT_WRITE) ? PROT_EXEC : PROT_WRITE);
+#endif
+	if (mprotect(page, pg, ask) != 0)
+		return 0;
+	(void)mprotect(page, pg, has);
+	return 1;
+}
+
 static int
 rw_page_opens(uintptr_t p, const char *what)
 {
-	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	int prot = PROT_READ | PROT_WRITE;
-
-#if !defined(SYS_mseal)
-	prot |= PROT_EXEC;
-#endif
-	if (mprotect((void *)(p & ~((uintptr_t)pg - 1)), pg, prot) != 0)
+	if (!page_opens(p, PROT_READ | PROT_WRITE))
 		return 0;
 	fprintf(stderr, "the %s can still be changed by mprotect()\n", what);
 	return 1;
@@ -3106,14 +3118,14 @@ t_static_sealed(void)
 #if !defined(OBM_EXT_LINKED) && (defined(SYS_mseal) || defined(PROT_MAX))
 #define HAVE_LIB_SEGMENTS
 static int
-segment_opens(uintptr_t lo, uintptr_t hi, int prot, const char *what)
+segment_opens(uintptr_t lo, uintptr_t hi, int has, const char *what)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	int n = 0;
 
 	/* every page: the options page is sealed apart from the data */
 	for (lo &= ~((uintptr_t)pg - 1); lo < hi; lo += pg)
-		n += mprotect((void *)lo, pg, prot) == 0;
+		n += page_opens(lo, has);
 	if (n != 0)
 		fprintf(stderr, "the library's %s can be opened up again "
 		    "(%d pages)\n", what, n);
@@ -3125,9 +3137,7 @@ static int
 check_segments(struct dl_phdr_info *info, size_t size, void *arg)
 {
 	uintptr_t *a = arg, base = info->dlpi_addr, lo, hi;
-	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	int i, mine = 0, wx, bad = 0;
-	void *p;
+	int i, mine = 0, bad = 0;
 
 	(void)size;
 	for (i = 0; i < info->dlpi_phnum; i++) {
@@ -3139,12 +3149,6 @@ check_segments(struct dl_phdr_info *info, size_t size, void *arg)
 	}
 	if (!mine)
 		return 0;
-	/* does anything else refuse writable and executable memory? */
-	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
-	    0);
-	CHECK(p != MAP_FAILED);
-	wx = mprotect(p, pg, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-	munmap(p, pg);
 	for (i = 0; i < info->dlpi_phnum; i++) {
 		int f = info->dlpi_phdr[i].p_flags;
 
@@ -3152,24 +3156,22 @@ check_segments(struct dl_phdr_info *info, size_t size, void *arg)
 		hi = lo + info->dlpi_phdr[i].p_memsz;
 		if (hi == lo)
 			continue;
-		/* only ever add rights: a failing test must not crash */
 		if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO)
 			/* its last page may be shared with the data */
-			bad |= segment_opens(lo, lo + 1,
-			    PROT_READ | PROT_WRITE, "relocated pointers");
+			bad |= segment_opens(lo, lo + 1, PROT_READ,
+			    "relocated pointers");
 		else if (info->dlpi_phdr[i].p_type != PT_LOAD)
 			continue;
 		else if (f & PF_W) {
-			bad |= wx && segment_opens(lo, hi, PROT_READ |
-			    PROT_WRITE | PROT_EXEC, "data");
+			bad |= segment_opens(lo, hi, PROT_READ | PROT_WRITE,
+			    "data");
 			a[1] |= 2;
 		} else if (f & PF_X) {
-			bad |= wx && segment_opens(lo, hi, PROT_READ |
-			    PROT_WRITE | PROT_EXEC, "code");
+			bad |= segment_opens(lo, hi, PROT_READ | PROT_EXEC,
+			    "code");
 			a[1] |= 1;
 		} else
-			bad |= segment_opens(lo, hi, PROT_READ | PROT_WRITE,
-			    "constants");
+			bad |= segment_opens(lo, hi, PROT_READ, "constants");
 	}
 	CHECK(!bad);
 	return 1;
@@ -3179,30 +3181,23 @@ check_segments(struct dl_phdr_info *info, size_t size, void *arg)
 /*
  * Is the program's own data sealed?  The library must leave it alone, like
  * every other library: a program may change its own memory, and unload a
- * library.  (Where only added rights are refused and no memory may be both
- * writable and executable, there is no telling: then 0.)
+ * library.  (Where new memory cannot be changed like that either, there is
+ * no telling: then 0.)
  */
 static int
 own_data_sealed(void)
 {
 	static char data[2 * 65536];		/* holds a whole page */
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	void *p = (void *)(((uintptr_t)data + pg - 1) & ~((uintptr_t)pg - 1));
-	int sealed;
-
-#if defined(SYS_mseal)
-	sealed = mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
-#else
-	int rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
 	void *q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
 	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	int sealed;
 
-	sealed = q != MAP_FAILED && mprotect(q, pg, rwx) == 0 &&
-	    mprotect(p, pg, rwx) != 0;
+	sealed = q != MAP_FAILED &&
+	    page_opens((uintptr_t)q, PROT_READ | PROT_WRITE) &&
+	    !page_opens((uintptr_t)data + pg - 1, PROT_READ | PROT_WRITE);
 	if (q != MAP_FAILED)
 		munmap(q, pg);
-	(void)mprotect(p, pg, PROT_READ | PROT_WRITE);
-#endif
 	return sealed;
 }
 
