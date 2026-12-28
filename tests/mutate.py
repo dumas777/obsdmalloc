@@ -248,9 +248,65 @@ MUTANTS = [
        '')],
      'static:static_threads_ready_once', []),
     ('freeunmap_small', 'obsdmalloc.c',
-     [('\tif (mopts.malloc_freeunmap)\n\t\tmprotect(p, sz, PROT_NONE);',
-       '\tif (0)\n\t\tmprotect(p, sz, PROT_NONE);')],
+     [('\tif (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {',
+       '\tif (0) {')],
      'runner:uaf_large_read_U', []),
+    # a freed block's guard page is opened, as before 2026-12-28
+    ('guard_open_in_cache', 'obsdmalloc.c',
+     [('\t\t/* the guard page stays closed, see open_size() */\n',
+       '\t\tif (mopts.malloc_guard && !mopts.malloc_freeunmap)\n'
+       '\t\t\tmprotect((char *)p + PAGEROUND(sz) - mopts.malloc_guard,\n'
+       '\t\t\t    mopts.malloc_guard, PROT_READ | PROT_WRITE);\n')],
+     'runner:guard_closed_in_cache', []),
+    # the program's bytes stay in a guard page made by shrinking a block
+    ('guard_shrink_keeps_data', 'obsdmalloc.c',
+     [('\t\t\t\tmemset(guard, 0, mopts.malloc_guard);\n', '')],
+     'runner:guard_shrink_cleared', []),
+    # with U and full junk, the caller of map() must fill a reused block
+    ('reuse_unjunked', 'obsdmalloc.c',
+     [('\t\t\t\telse\n\t\t\t\t\tmemset(p, SOME_JUNK,\n'
+       '\t\t\t\t\t    psz - mopts.malloc_guard);\n', '')],
+     'runner:reuse_all_junk_UJ', []),
+    ('reuse_unjunked_aligned', 'obsdmalloc.c',
+     [('\t\telse\n\t\t\tmemset(p, SOME_JUNK, psz - mopts.malloc_guard);\n',
+       '')],
+     'runner:reuse_all_junk_UJ', []),
+    # full junk is checked only as far as the default one reaches
+    ('junk2_checked_as_1', 'obsdmalloc.c',
+     [('\tif (pool->malloc_junk == 1) {\n\t\tif (sz > MALLOC_PAGESIZE',
+       '\tif (1) {\n\t\tif (sz > MALLOC_PAGESIZE')],
+     'runner:uaf_write_JJ', []),
+    # mprotect() can fail (OBM FIX #35, #36): junk written to the closed
+    # page of malloc(0); a block that stays open in the cache; one that is
+    # returned closed; spare pages that stay open
+    ('malloc0_nomem_junks', 'obsdmalloc.c',
+     [('\tif (bucket == 0)\n\t\tunmap_malloc0_page(d, pp);',
+       '\tif (0)\n\t\tunmap_malloc0_page(d, pp);')],
+     'static:static_malloc0_nomem', []),
+    ('malloc0_reopen_ignored', 'obsdmalloc.c',
+     [('\t    mprotect(p, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE) == 0)',
+       '\t    mprotect(p, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE) <= 0)')],
+     'static:static_malloc0_reopen_fails', []),
+    ('close_failure_ignored', 'obsdmalloc.c',
+     [('\tif (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {',
+       '\tif (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE) > 0) {')],
+     'static:static_close_fails', []),
+    ('close_fresh_ignored', 'obsdmalloc.c',
+     [('\t\t\t\t    mprotect(p, rest, PROT_NONE)) {',
+       '\t\t\t\t    mprotect(p, rest, PROT_NONE) > 0) {')],
+     'static:static_close_fails_fresh', []),
+    ('open_failure_ignored_small', 'obsdmalloc.c',
+     [('\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE))\n'
+       '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->',
+       '\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE) > 0)\n'
+       '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->')],
+     'static:static_open_fails', []),
+    ('open_failure_ignored_big', 'obsdmalloc.c',
+     [('\t\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE))\n'
+       '\t\t\t\t\treturn MAP_FAILED;',
+       '\t\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE) > 0)\n'
+       '\t\t\t\t\treturn MAP_FAILED;')],
+     'static:static_open_fails', []),
     ('freeunmap_big', 'obsdmalloc.c',
      [('\t\tif (mopts.malloc_freeunmap) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))',
        '\t\tif (0) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))')],
@@ -341,7 +397,7 @@ MUTANTS = [
     # order for every process; the parent's order in fork children; a pool
     # picked by chance alone (unevenly)
     ('thread_pools_sequential', 'obsdmalloc.c',
-     [('\treturn n + order[seq % n];', '\treturn n + seq % n;')],
+     [('\treturn 1 + order[seq % n];', '\treturn 1 + seq % n;')],
      'static:static_thread_pools', []),
     ('thread_pools_fixed_key', 'obsdmalloc.c',
      [('\tx = obm_mix64(key ^ obm_mix64(', '\tx = obm_mix64(1 ^ obm_mix64(')],
@@ -351,8 +407,36 @@ MUTANTS = [
        'static _Atomic uint64_t obm_pool_key;')],
      'static:static_fork_thread_pools', []),
     ('thread_pools_uneven', 'obsdmalloc.c',
-     [('\treturn n + order[seq % n];', '\treturn n + (x ^ seq * 5) % n;')],
+     [('\treturn 1 + order[seq % n];', '\treturn 1 + (x ^ seq * 5) % n;')],
      'static:static_thread_pools', []),
+    # which free chunk malloc() returns: always the lowest of its group,
+    # or always from the page's first group with one
+    ('chunk_lowest_first', 'obsdmalloc.c',
+     [('\tbits = *lp & (~0U << j);\n', '\tbits = *lp;\n')],
+     'runner:chunk_choice_random', []),
+    ('chunk_first_group', 'obsdmalloc.c',
+     [('\ti /= MALLOC_BITS;\n\tlp = &bp->bits[i];\n',
+       '\ti = 0;\n\tlp = &bp->bits[i];\n')],
+     'runner:chunk_choice_random', []),
+    # the table of pages and large blocks gets three quarters full
+    ('table_fuller', 'obsdmalloc.c',
+     [('\tif (d->regions_free * 2 < d->regions_total',
+       '\tif (d->regions_free * 4 < d->regions_total')],
+     'static:static_table_half_full', []),
+    # a thread's pool number is used unchecked
+    ('thread_pool_unchecked', 'obsdmalloc.c',
+     [('\tif (n >= mopts.malloc_mutexes)\t\t/* overwritten */',
+       '\tif (0)')],
+     'static:static_thread_pool_range', []),
+    # another thread's block: only the first pool is searched; where the
+    # last one was found is not remembered
+    ('findpool_one_pool', 'obsdmalloc.c',
+     [('\t\tfor (i = 0; i < mopts.malloc_mutexes; i++) {\n\t\t\tu_int j = (start',
+       '\t\tfor (i = 0; i < 2; i++) {\n\t\t\tu_int j = (start')],
+     'static:static_findpool_last', []),
+    ('findpool_forgets', 'obsdmalloc.c',
+     [('\t\t\t\tobm_tset(obm_last_found, j);\n', '')],
+     'static:static_findpool_last', []),
     ('fork_keeps_window', 'obsdmalloc.c',
      [('\tatomic_store_explicit(&obm_rwin, 0, memory_order_relaxed);\n', '')],
      'static:static_fork_new_window', []),
