@@ -478,12 +478,50 @@ obm_read_conf(char *buf, size_t *lenp)
  */
 static void *obm_randmap(size_t, int, int, int, off_t);
 
+#ifdef OBM_TEST_HOOKS
+/*
+ * Test hook (hidden): the next n mappings succeed and the ones after them
+ * fail (n < 0: none does), and every mprotect() fails (noprot = 1) or not
+ * (0), with ENOMEM, as when memory or the number of mappings runs out.
+ */
+OBM_HIDDEN void	obm_test_nomem(long, int);
+
+static long obm_mmaps_left = -1;
+static int obm_noprot;
+
+void
+obm_test_nomem(long n, int noprot)
+{
+	obm_mmaps_left = n;
+	obm_noprot = noprot;
+}
+
+static int
+obm_test_mprotect(void *p, size_t len, int prot)
+{
+	if (obm_noprot) {
+		errno = ENOMEM;
+		return -1;
+	}
+	return mprotect(p, len, prot);
+}
+#define mprotect(p, len, prot)	obm_test_mprotect((p), (len), (prot))
+#endif /* OBM_TEST_HOOKS */
+
 static void *
 obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
 	void *p = MAP_FAILED;
 	int f = flags;
 
+#ifdef OBM_TEST_HOOKS
+	if (obm_mmaps_left == 0) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	if (obm_mmaps_left > 0)
+		obm_mmaps_left--;
+#endif
 #if defined(PROT_MPROTECT)
 	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
 #endif
@@ -1542,6 +1580,21 @@ obm_test_sealed_areas(uintptr_t *out)
 	out[3] = obm_pool_block_len;
 }
 
+/*
+ * Test hook (hidden): page i of this thread's cache of single pages, NULL
+ * past the last one.
+ */
+OBM_HIDDEN void	*obm_test_cached_page(int);
+
+void *
+obm_test_cached_page(int i)
+{
+	struct smallcache *c = &mopts.malloc_pool[1 +
+	    obm_thread_id() % (mopts.malloc_mutexes - 1)]->smallcache[0];
+
+	return i < c->length ? MASK_POINTER(c->pages[i]) : NULL;
+}
+
 /* Test hook (hidden): option M's current placement window. */
 OBM_HIDDEN uintptr_t	obm_test_randmap_window(void);
 
@@ -2190,6 +2243,14 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			wrterror(d, "munmap %p", p);
 		return;
 	}
+	if (clear > 0)
+		obm_explicit_bzero(p, clear);
+	/* OBM FIX (#36): if it can't be closed, it must not stay in the cache */
+	if (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {
+		if (munmap(p, sz))
+			wrterror(d, "munmap %p", p);
+		return;
+	}
 	cache = &d->smallcache[psz - 1];
 	if (cache->length == cache->max) {
 		int fresh;
@@ -2207,16 +2268,31 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		i = cache->length;
 
 	/* fill slot */
-	if (clear > 0)
-		obm_explicit_bzero(p, clear);
-	if (mopts.malloc_freeunmap)
-		mprotect(p, sz, PROT_NONE);
-	else
+	if (!mopts.malloc_freeunmap)
 		junk_free(d->malloc_junk, p, sz);
 	cache->pages[i] = p;
 	cache->length++;
 }
 
+/*
+ * Give back a page of malloc(0) chunks.  It is inaccessible, and the cache
+ * writes junk to a page (unless freed pages are kept inaccessible): open it
+ * first.  OBM FIX (#36): if that fails, the page is not for the cache.
+ */
+static void
+unmap_malloc0_page(struct dir_info *d, void *p)
+{
+	if (mopts.malloc_freeunmap ||
+	    mprotect(p, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE) == 0)
+		unmap(d, p, MALLOC_PAGESIZE, 0);
+	else
+		munmap(p, MALLOC_PAGESIZE);	/* failed too: a lost page */
+}
+
+/*
+ * OBM FIX (#36): with option U, a cached block that can't be opened stays
+ * in the cache, and there is no memory (it was returned closed).
+ */
 static void *
 map(struct dir_info *d, size_t sz, int zero_fill)
 {
@@ -2242,14 +2318,15 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			i = (j + base) & (d->bigcache_size - 1);
 			if (d->bigcache[i].psize == psz) {
 				p = d->bigcache[i].page;
+				if (mopts.malloc_freeunmap &&
+				    mprotect(p, sz, PROT_READ | PROT_WRITE))
+					return MAP_FAILED;
 				d->bigcache_used -= psz;
 				d->bigcache[i].page = NULL;
 				d->bigcache[i].psize = 0;
 
 				if (!mopts.malloc_freeunmap)
 					validate_junk(d, p, sz);
-				if (mopts.malloc_freeunmap)
-					mprotect(p, sz, PROT_READ | PROT_WRITE);
 				if (zero_fill)
 					memset(p, 0, sz);
 				else if (mopts.malloc_freeunmap)
@@ -2263,21 +2340,19 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 		cache = &d->smallcache[psz - 1];
 		if (cache->length > 0) {
 			int fresh;
-			if (cache->length == 1)
-				p = cache->pages[--cache->length];
-			else {
-				i = getrbyte(d) % cache->length;
-				p = cache->pages[i];
-				cache->pages[i] = cache->pages[--cache->length];
-			}
+			i = cache->length == 1 ? 0 :
+			    getrbyte(d) % cache->length;
+			p = cache->pages[i];
 			/* check if page was not junked, i.e. "fresh
 			   we use the lsb of the pointer for that */	
 			fresh = (uintptr_t)p & 1UL;
 			*(uintptr_t*)&p &= ~1UL;
+			if (mopts.malloc_freeunmap &&
+			    mprotect(p, sz, PROT_READ | PROT_WRITE))
+				return MAP_FAILED;
+			cache->pages[i] = cache->pages[--cache->length];
 			if (!fresh && !mopts.malloc_freeunmap)
 				validate_junk(d, p, sz);
-			if (mopts.malloc_freeunmap)
-				mprotect(p, sz, PROT_READ | PROT_WRITE);
 			if (zero_fill)
 				memset(p, 0, sz);
 			else if (mopts.malloc_freeunmap)
@@ -2287,6 +2362,14 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 		if (psz <= 1) {
 			p = MMAP(cache->max * sz, d->mmap_flag);
 			if (p != MAP_FAILED) {
+				size_t rest = (cache->max - 1) * sz;
+
+				/* OBM FIX (#36): as in unmap() */
+				if (mopts.malloc_freeunmap &&
+				    mprotect(p, rest, PROT_NONE)) {
+					munmap(p, rest);
+					return (char*)p + rest;
+				}
 				cache->length = cache->max - 1;
 				for (i = 0; i < cache->max - 1; i++) {
 					void *q = (char*)p + i * sz;
@@ -2294,12 +2377,8 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 					/* mark pointer in slot as not junked */
 					*(uintptr_t*)&cache->pages[i] |= 1UL;
 				}
-				if (mopts.malloc_freeunmap)
-					mprotect(p, (cache->max - 1) * sz,
-					    PROT_NONE);
-				p = (char*)p + (cache->max - 1) * sz;
 				/* zero fill not needed, freshly mmapped */
-				return p;
+				return (char*)p + rest;
 			}
 		}
 
@@ -2408,7 +2487,11 @@ omalloc_make_chunks(struct dir_info *d, u_int bucket, u_int listnum)
 	return bp;
 
 err:
-	unmap(d, pp, MALLOC_PAGESIZE, 0);
+	/* OBM FIX (#35): the cache wrote junk to the closed page: a crash */
+	if (bucket == 0)
+		unmap_malloc0_page(d, pp);
+	else
+		unmap(d, pp, MALLOC_PAGESIZE, 0);
 	return NULL;
 }
 
@@ -2641,9 +2724,10 @@ free_bytes(struct dir_info *d, struct region_info *r, void *ptr)
 
 	OBM_LIST_REMOVE(info, entries);
 
-	if (info->bucket == 0 && !mopts.malloc_freeunmap)
-		mprotect(info->page, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE);
-	unmap(d, info->page, MALLOC_PAGESIZE, 0);
+	if (info->bucket == 0)
+		unmap_malloc0_page(d, info->page);
+	else
+		unmap(d, info->page, MALLOC_PAGESIZE, 0);
 
 	delete(d, r);
 	mp = &d->chunk_info_list[info->bucket];

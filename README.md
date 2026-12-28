@@ -141,7 +141,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 168 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 173 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -159,7 +159,7 @@ Each command that passes says so in its last line. Some results that look odd ar
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 87 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 93 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

@@ -114,6 +114,19 @@ void		obm_test_randmap_fail(int);
  */
 void		obm_test_sealed_areas(uintptr_t *);
 #pragma weak obm_test_sealed_areas
+/*
+ * Also hidden: the library's next n mappings succeed and the ones after
+ * them fail (n < 0: none does), and its every mprotect() fails (1) or not
+ * (0), as when memory or the number of mappings runs out.
+ */
+void		obm_test_nomem(long, int);
+#pragma weak obm_test_nomem
+/*
+ * Also hidden: page i of this thread's cache of single pages, NULL when it
+ * holds no more than i.
+ */
+void		*obm_test_cached_page(int);
+#pragma weak obm_test_cached_page
 /* Also hidden: option M's current placement window (0: none yet). */
 uintptr_t	obm_test_randmap_window(void);
 #pragma weak obm_test_randmap_window
@@ -3850,6 +3863,179 @@ struct test {
 	const char	*assumes_off;
 };
 
+/* Does an access to p fault?  Tried in a child. */
+static int
+faults(volatile char *p)
+{
+	int status;
+	pid_t pid = fork();
+
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		no_core();
+		signal(SIGSEGV, SIG_DFL);
+		signal(SIGBUS, SIG_DFL);
+		p[0] = p[0];
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV ||
+	    WTERMSIG(status) == SIGBUS);
+}
+
+/*
+ * OBM FIX (#35): malloc(0) crashed when memory ran out.  Its page is made
+ * inaccessible before the page's record is made; when that failed, the page
+ * went to the cache, which writes junk to it.  One child for each number of
+ * mappings that may still succeed, so that each step fails in one of them.
+ */
+static void
+t_static_malloc0_nomem(void)
+{
+	int bad = 0, status;
+	long n, i;
+	pid_t pid;
+
+	for (n = 0; n < 24; n++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			obm_test_nomem(n, 0);
+			for (i = 0; malloc(0) != NULL; i++)
+				CHECK(i < 10000000);
+			CHECK(errno == ENOMEM);
+			/* and it recovers */
+			obm_test_nomem(-1, 0);
+			for (i = 0; i < 1000; i++)
+				CHECK(malloc(0) != NULL && malloc(100) != NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status))
+			fprintf(stderr, "%ld mappings, then none: malloc(0) "
+			    "died of signal %d\n", n, WTERMSIG(status));
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			bad++;
+	}
+	CHECK(bad == 0);
+}
+
+/*
+ * OBM FIX (#36): the results of mprotect() were ignored.  Freeing the last
+ * block of a page of malloc(0) opens the page for the cache; when that
+ * failed, writing the junk crashed.
+ */
+static void
+t_static_malloc0_reopen_fails(void)
+{
+	static void *p[5000];
+	int i;
+
+	for (i = 0; i < 5000; i++)
+		CHECK((p[i] = malloc(0)) != NULL);
+	obm_test_nomem(-1, 1);
+	for (i = 0; i < 5000; i++)
+		free(p[i]);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < 5000; i++)
+		CHECK((p[i] = malloc(1 + i % 100)) != NULL);
+}
+
+/*
+ * ... and with option U, a block that could not be made inaccessible
+ * stayed in the cache, open: a use after free went unnoticed.
+ */
+static void
+t_static_close_fails(void)
+{
+	size_t sz = 3 * (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = malloc(sz);
+
+	CHECK(p != NULL);
+	memset((char *)p, 1, sz);
+	obm_test_nomem(-1, 1);
+	free((char *)p);
+	obm_test_nomem(-1, 0);
+	fprintf(stderr, "read after free: %d\n", p[0]);
+}
+
+/*
+ * ... and so did the spare pages mapped along with a new one.  A thread that
+ * starts gets a pool nobody has used, so its first block brings such pages.
+ * Look at what the cache holds, not at the addresses near the block: pages
+ * given back may be in use again at once, for something else.
+ */
+static void *
+close_fails_fresh(void *arg)
+{
+	int i, noprot = *(int *)arg;
+	void *q;
+
+	obm_test_nomem(-1, noprot);
+	CHECK(malloc(100) != NULL);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < 8 && (q = obm_test_cached_page(i)) != NULL; i++)
+		CHECK(faults(q));
+	if (!noprot)
+		CHECK(i == 8);		/* there are such pages */
+	return arg;
+}
+
+static void
+t_static_close_fails_fresh(void)
+{
+	long opts[10];
+	pthread_t t;
+	int noprot;
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	if (opts[7] == 0 || opts[8] < 4)
+		skip("no page cache, or no pool for each of three threads");
+	for (noprot = 0; noprot < 2; noprot++) {
+		CHECK(pthread_create(&t, NULL, close_fails_fresh, &noprot) ==
+		    0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+/*
+ * ... and a cached block that could not be opened again was returned
+ * closed.  It must be NULL, and the block must still be good afterwards.
+ */
+static void
+t_static_open_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	char *p, *q;
+	long opts[10];
+	int i;
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	if (opts[7] == 0)
+		skip("the page cache is off: every block is new memory");
+	/* a page of chunks, the small cache, the big one */
+	for (i = 0; i < 3; i++) {
+		sz = i == 0 ? 100 : i == 1 ? 3 * pg : 40 * pg;
+		p = malloc(3 * pg);
+		q = malloc(40 * pg);
+		CHECK(p != NULL && q != NULL);
+		free(p);
+		free(q);
+		obm_test_nomem(-1, 1);
+		errno = 0;
+		while ((p = malloc(sz)) != NULL && sz < pg)
+			memset(p, 1, sz);	/* from pages open already */
+		CHECK(p == NULL && errno == ENOMEM);
+		obm_test_nomem(-1, 0);
+		p = malloc(sz);
+		CHECK(p != NULL);
+		memset(p, 1, sz);
+		free(p);
+	}
+}
+
 #define OPT(o)	"OBSDMALLOC_OPTIONS=" o
 
 /*
@@ -4106,6 +4292,13 @@ static const struct test tests[] = {
 	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
 	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
 	    E_OK, NULL },
+	{ "static_malloc0_nomem", t_static_malloc0_nomem, NULL, E_OK, NULL },
+	{ "static_malloc0_reopen_fails", t_static_malloc0_reopen_fails, NULL,
+	    E_OK, NULL },
+	{ "static_close_fails",	t_static_close_fails,	OPT("U"), E_SEGV, NULL },
+	{ "static_close_fails_fresh", t_static_close_fails_fresh, OPT("U"),
+	    E_OK, NULL },
+	{ "static_open_fails",	t_static_open_fails,	OPT("U"), E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
