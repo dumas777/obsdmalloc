@@ -380,8 +380,26 @@ MUTANTS = [
      [('\tobm_seal_guarded(p, sz + 2 * MALLOC_PAGESIZE);\t/* OBM FIX (#31) */\n',
        '')],
      'static:static_sealed', []),
+    # guard pages are sealed, but not what lies between them
+    ('seal_inside_off', 'obsdmalloc.c',
+     [('\tobm_seal(p + MALLOC_PAGESIZE, len - 2 * MALLOC_PAGESIZE,\n'
+       '\t    PROT_READ | PROT_WRITE);\n', '')],
+     'static:static_sealed', []),
+    ('seal_caches_off', 'obsdmalloc.c',
+     [('\t\t\tobm_seal(p, sz, PROT_READ | PROT_WRITE);\n', '')],
+     'static:static_sealed', []),
     ('seal_library_off', 'obsdmalloc.c',
      [('\tif (obm_is_ready())\n\t\tobm_seal_library();\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB']),
+    # the library's data up to the options page stays open
+    ('seal_library_data_gap', 'obsdmalloc.c',
+     [('\t\tif (lo < o)\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB']),
+    # every library and the program itself are sealed, not only this one
+    ('seal_library_all', 'obsdmalloc.c',
+     [('\tif (!mine)\n\t\treturn 0;\t\t\t/* the next object */\n', ''),
+      ('\t\tobm_seal_range(lo, hi, prot);\n\t}\n\treturn 1;',
+       '\t\tobm_seal_range(lo, hi, prot);\n\t}\n\treturn 0;')],
      'runner:library_sealed', ['-DOBM_SHARED_LIB']),
     ('fork_reset_no_wipe', 'obsdmalloc.c',
      [('\t\tmemset(d, 0, sizeof(*d));\n', '')],
@@ -679,7 +697,16 @@ NORMAL = {
     'seal_options_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_block_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_reservoir_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_inside_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_caches_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_library_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_library_all': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_library_data_gap': (
+        'unreached',
+        [('\t\tif (lo < o)\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n',
+          '\t\tif (lo < o) {\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n'
+          '\t\t\tif (!obm_seal_off)\n\t\t\t\tabort();\n\t\t}\n')],
+        SEAL_REASON + ', or the library has no data before its options page'),
     'wipe_on_fork_off': ('unreached',
         [('#if defined(OBM_RANDOM_FALLBACK)\n\t(void)p;',
           '#if defined(MADV_WIPEONFORK) || defined(INHERIT_ZERO) || \\\n'

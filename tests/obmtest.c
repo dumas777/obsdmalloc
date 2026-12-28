@@ -139,6 +139,9 @@ void		obm_test_nomem(long, int);
  */
 void		obm_test_sealed_areas(uintptr_t *);
 #pragma weak obm_test_sealed_areas
+/* Also hidden: where pool i's cache arrays start, NULL if it has none. */
+void		*obm_test_cache_arrays(unsigned);
+#pragma weak obm_test_cache_arrays
 /*
  * Also hidden: the slots in this thread's table of pages and large blocks,
  * out[0], and how many of them are free, out[1].
@@ -3010,6 +3013,28 @@ kernel_can_seal(void)
  * memory; here they have a mapping of their own (OBM FIX #5), whose guard
  * pages could still be opened until 2026-12-28 (OBM FIX #31).
  */
+/*
+ * Can the page at p, which is read/write, still be changed?  Linux's
+ * mseal(2) refuses every mprotect(), FreeBSD's PROT_MAX only one that adds
+ * rights.  Nothing is taken away, so that a failing test does not crash.
+ * (A kernel that never allows writable and executable memory refuses this
+ * on FreeBSD whether the page is sealed or not: then it shows nothing.)
+ */
+static int
+rw_page_opens(uintptr_t p, const char *what)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int prot = PROT_READ | PROT_WRITE;
+
+#if !defined(SYS_mseal)
+	prot |= PROT_EXEC;
+#endif
+	if (mprotect((void *)(p & ~((uintptr_t)pg - 1)), pg, prot) != 0)
+		return 0;
+	fprintf(stderr, "the %s can still be changed by mprotect()\n", what);
+	return 1;
+}
+
 static void
 check_sealed(void)
 {
@@ -3037,17 +3062,37 @@ check_sealed(void)
 			fprintf(stderr, "guard pages of the %s opened\n",
 			    i == 2 ? "pool block" : "random state");
 		CHECK(lo != 0 && hi != 0);
+		/* ... and what they guard, first page and last */
+		lo = rw_page_opens(a[i] + pg,
+		    i == 2 ? "pool block" : "random state");
+		hi = rw_page_opens(a[i] + a[i + 1] - 2 * pg,
+		    i == 2 ? "pool block" : "random state");
+		CHECK(lo == 0 && hi == 0);
 	}
 }
 
 static void
 t_static_sealed(void)
 {
+	long opts[10];
+	int i, n;
+	void *p;
+
 	free(malloc(1));
 	if (!kernel_can_seal())
 		skip("obsdmalloc cannot seal memory here: no mseal, no "
 		    "PROT_MAX, or a sandbox refuses it");
 	check_sealed();
+	/* the arrays of cached pages, of every pool but malloc_conceal()'s */
+	CHECK(obm_test_options(opts));
+	n = obm_test_pool_layout(-1, NULL);
+	CHECK(n > 1);
+	for (i = 1; i < n; i++) {
+		p = obm_test_cache_arrays(i);
+		CHECK((p != NULL) == (opts[7] != 0));	/* < and S: no cache */
+		CHECK(p == NULL || !rw_page_opens((uintptr_t)p,
+		    "arrays of cached pages"));
+	}
 }
 
 /*
@@ -3064,16 +3109,15 @@ static int
 segment_opens(uintptr_t lo, uintptr_t hi, int prot, const char *what)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	int first, last;
+	int n = 0;
 
-	lo &= ~((uintptr_t)pg - 1);
-	first = mprotect((void *)lo, pg, prot) == 0;
-	last = mprotect((void *)((hi - 1) & ~((uintptr_t)pg - 1)), pg,
-	    prot) == 0;
-	if (first || last)
-		fprintf(stderr, "the library's %s can be opened up again\n",
-		    what);
-	return first || last;
+	/* every page: the options page is sealed apart from the data */
+	for (lo &= ~((uintptr_t)pg - 1); lo < hi; lo += pg)
+		n += mprotect((void *)lo, pg, prot) == 0;
+	if (n != 0)
+		fprintf(stderr, "the library's %s can be opened up again "
+		    "(%d pages)\n", what, n);
+	return n != 0;
 }
 
 /* arg: malloc's address in; out, bit 0: code checked, bit 1: data checked */
@@ -3132,6 +3176,36 @@ check_segments(struct dl_phdr_info *info, size_t size, void *arg)
 }
 #endif
 
+/*
+ * Is the program's own data sealed?  The library must leave it alone, like
+ * every other library: a program may change its own memory, and unload a
+ * library.  (Where only added rights are refused and no memory may be both
+ * writable and executable, there is no telling: then 0.)
+ */
+static int
+own_data_sealed(void)
+{
+	static char data[2 * 65536];		/* holds a whole page */
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *p = (void *)(((uintptr_t)data + pg - 1) & ~((uintptr_t)pg - 1));
+	int sealed;
+
+#if defined(SYS_mseal)
+	sealed = mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
+#else
+	int rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+	void *q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+
+	sealed = q != MAP_FAILED && mprotect(q, pg, rwx) == 0 &&
+	    mprotect(p, pg, rwx) != 0;
+	if (q != MAP_FAILED)
+		munmap(q, pg);
+	(void)mprotect(p, pg, PROT_READ | PROT_WRITE);
+#endif
+	return sealed;
+}
+
 static void
 t_library_sealed(void)
 {
@@ -3151,6 +3225,17 @@ t_library_sealed(void)
 		/* constants and RELRO only where the linker made them */
 		CHECK(a[1] == 3);
 		free(malloc(100));	/* and it still works */
+	}
+	if (own_data_sealed()) {
+		char out[64];
+
+		/* by the system itself?  Ask without the library. */
+		CHECK(unsetenv("LD_PRELOAD") == 0);
+		run_self("OBM_TEST_PRINT_OWN", "1", RUN_OUT, out, sizeof(out));
+		if (strncmp(out, "sealed", 6) != 0)
+			fprintf(stderr, "the library sealed the program's own "
+			    "data\n");
+		CHECK(strncmp(out, "sealed", 6) == 0);
 	}
 #endif
 #endif
@@ -5082,6 +5167,10 @@ main(int argc, char *argv[])
 	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
 		long o[10];
 
+		if (getenv("OBM_TEST_PRINT_OWN") != NULL) {
+			puts(own_data_sealed() ? "sealed" : "open");
+			return 0;
+		}
 		free(malloc(1));	/* set up, if no constructor did */
 		if (obm_test_options == NULL || !obm_test_options(o))
 			return 2;

@@ -1685,6 +1685,15 @@ obm_test_sealed_areas(uintptr_t *out)
 	out[6] = sizeof(struct obm_reservoir);
 }
 
+/* Test hook (hidden): where pool i's cache arrays start, NULL if none. */
+OBM_HIDDEN void	*obm_test_cache_arrays(unsigned);
+
+void *
+obm_test_cache_arrays(unsigned i)
+{
+	return mopts.malloc_pool[i]->smallcache[0].pages;
+}
+
 /*
  * Test hook (hidden): the slots in this thread's table of pages and large
  * blocks, out[0], and how many of them are free, out[1].
