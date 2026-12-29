@@ -121,10 +121,10 @@ class Verdicts(unittest.TestCase):
         its own words; one that ran is none."""
         old_check, mutate.check = mutate.check, lambda *a: False
         old = mutate.skipped_here
-        mutate.skipped_here = lambda t: 'core dumps are off'
+        mutate.skipped_here = lambda t, static: 'core dumps are off'
         try:
             rc, out = verdicts('conceal_madvise')
-            mutate.skipped_here = lambda t: None
+            mutate.skipped_here = lambda t, static: None
             rc2, out2 = verdicts('conceal_madvise')
         finally:
             mutate.check, mutate.skipped_here = old_check, old
@@ -161,6 +161,21 @@ class Verdicts(unittest.TestCase):
             with self.subTest(m[0]):
                 self.assertNotEqual(mutate.check(*m),
                                     mutate.normal_here(m) is not None)
+
+    def test_static_test_skipped(self):
+        """Only the static program can say whether a static_* test is
+        skipped here: the preloaded one always skips them.  (This one is
+        skipped under option S.)"""
+        m = ('excuse', 'obsdmalloc.c', [],
+             'static:static_fork_freezero_bogus', [])
+        mutate.NORMAL['excuse'] = ('notest', None, 'none')
+        try:
+            self.assertIsNone(mutate.normal_here(m))
+            os.environ['OBM_TEST_OPTIONS'] = 'S'
+            self.assertIsNotNone(mutate.normal_here(m))
+        finally:
+            os.environ.pop('OBM_TEST_OPTIONS', None)
+            del mutate.NORMAL['excuse']
 
     def test_relock_probe(self):
         """Linux's default mutex deadlocks; an error-checking one is what

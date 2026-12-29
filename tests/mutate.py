@@ -988,11 +988,16 @@ def test_names():
     return set(r.stdout.split())
 
 
-def skipped_here(test):
-    """Why the runner skips this test on this machine, or None."""
-    r = subprocess.run(['./tests/obmtest', '-t', test], cwd=REPO,
-                       env=dict(os.environ, LD_PRELOAD=os.path.join(
-                           REPO, 'libobsdmalloc.so')),
+def skipped_here(test, static):
+    """Why the runner skips this test on this machine, or None.  static: the
+    static test program, for a test that needs the hooks, or None."""
+    if static:
+        cmd, env = static, {'OBM_TEST_STATIC': '1'}
+    else:
+        cmd, env = './tests/obmtest', {
+            'LD_PRELOAD': os.path.join(REPO, 'libobsdmalloc.so')}
+    r = subprocess.run([cmd, '-t', test], cwd=REPO,
+                       env=dict(os.environ, **env),
                        stdout=subprocess.PIPE, universal_newlines=True)
     for line in r.stdout.splitlines():
         if line.startswith(test) and ' skipped (' in line:
@@ -1011,7 +1016,11 @@ def normal_here(mutant):
     elif kind == 'notest':
         names = test_names()		# empty: obmtest does not even run
         mine = names & set(how.split(':')[1].split(','))
-        said = [skipped_here(t) for t in sorted(mine)]
+        static = None
+        if how.startswith('static'):	# the unmutated library
+            static = static_program('real', '-obmtest', [], build(
+                'real', path, [], list(extra) + ['-DOBM_TEST_HOOKS']))
+        said = [skipped_here(t, static) for t in sorted(mine)]
         holds = bool(names) and None not in said
         if holds and said:
             reason = 'its test was skipped here: ' + '; '.join(said)
@@ -1141,6 +1150,14 @@ def prefix(name, path, edits, nomem=None):
                {'OBSDMALLOC_OPTIONS': nomem or ''}) != 0
 
 
+def static_program(name, tag, flags, objs):
+    """tests/obmtest linked with these objects, which have the hooks."""
+    exe = os.path.join(OUT, name + tag)
+    sh(CC + TEST_FLAGS + flags + ['-DOBM_EXT_LINKED', '-o', exe,
+                                  'tests/obmtest.c'] + objs + ['-lpthread'])
+    return exe
+
+
 def check(name, path, edits, how, extra):
     if how == 'ext_refs':
         return ext_refs(name, path, edits)
@@ -1175,10 +1192,7 @@ def check(name, path, edits, how, extra):
             # the flags of the Makefile's tests/obmtest_nopie
             builds.append(('-obmtest_nopie', ['-fno-pie', '-no-pie']))
         for tag, flags in builds:
-            exe = os.path.join(OUT, name + tag)
-            sh(CC + TEST_FLAGS + flags + ['-DOBM_EXT_LINKED', '-o', exe,
-                                          'tests/obmtest.c'] + objs +
-               ['-lpthread'])
+            exe = static_program(name, tag, flags, objs)
             if any(run([exe, '-t', t], {'OBM_TEST_STATIC': '1'}) != 0
                    for t in tests.split(',')):
                 return True
