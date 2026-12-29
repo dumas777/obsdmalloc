@@ -21,6 +21,11 @@ What `make test`, `make mutate` and `make fuzz` print, and which odd-looking res
 - `make mutate` needs Python 3. If it has no plain `python3` name: `make mutate PYTHON=python3.12`.
 - `make test` takes about 5 minutes on a PC, and up to half an hour on small boards and virtual machines.
 - When you change compilers, run `make clean` first. Otherwise the old compiler's programs are tested again.
+- If obsdmalloc is already installed for every program (a line in `/etc/ld.so.preload`), that copy is loaded into the tests too: `env_options_failclosed` then fails, and gcc's AddressSanitizer may not start. On Linux this hides it from one command, without root (you appear to be root there, so `conf_unreadable_warns` is skipped):
+
+  ```sh
+  unshare -r -m sh -c 'mount --bind /dev/null /etc/ld.so.preload && exec make gnu-test'
+  ```
 
 ## make test
 
@@ -66,9 +71,9 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants |
 | Linux riscv64 (Sv39) | `randmap_above_cap` |
 | FreeBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
+| MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
 | NetBSD | `conceal_madvise`, the eight sealing mutants |
-| DragonFly BSD | the eight sealing mutants, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
+| DragonFly BSD | the eight sealing mutants, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
 | Solaris 11.4 | the eight sealing mutants, `wipe_on_fork_off`, `recursion` |
 | illumos | `conceal_madvise`, the eight sealing mutants, `recursion` |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
@@ -105,7 +110,19 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
 | NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
-| Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. |
-| illumos (OpenIndiana, OmniOS) | The packaged compilers have no sanitizer runtimes. |
+| Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. See below. |
+| illumos (OpenIndiana, OmniOS), DragonFly BSD, GNU/Hurd | The packaged compilers have no sanitizer runtimes. See below. |
+
+**Without any sanitizer runtime.** UndefinedBehaviorSanitizer alone can stop the program at the first error instead of printing a report, and then needs no library. The fuzzer's own checks and the allocator's run as usual; what is missing is AddressSanitizer. Add your system's `CC`, `CXX`, `AR` and `NM`:
+
+```sh
+make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer"
+```
+
+On OpenIndiana, clang links the fuzzer with gcc's `libssp.so.0`, which the dynamic linker does not find by itself. Every run is then killed at once, and the message about a lack of memory is wrong. Name its directory first:
+
+```sh
+LD_LIBRARY_PATH_64=$(dirname "$(gcc -m64 -print-file-name=libssp.so.0)"); export LD_LIBRARY_PATH_64
+```
 
 gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.
