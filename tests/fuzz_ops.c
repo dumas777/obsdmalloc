@@ -106,8 +106,10 @@ getsize(struct input *in)
 	switch (c & 7) {
 	case 0: case 1: case 2:
 		return get8(in) % 65;
-	case 3: case 4:
+	case 3:
 		return get16(in) % 4097;
+	case 4:		/* up to a page: those over half of one are special */
+		return get16(in) % ((size_t)sysconf(_SC_PAGESIZE) + 1);
 	case 5:
 		return get16(in) * 4 + get8(in) % 16;
 	case 6:
