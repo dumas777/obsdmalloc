@@ -15,12 +15,17 @@
  * Any violation calls abort().  So does obsdmalloc itself if it detects
  * corruption, which a correct program must never trigger.
  *
- * Builds three ways:
+ * Builds four ways:
  *   cc, run with LD_PRELOAD       the real thing: the standard names
  *   -DOBM_PREFIX, sanitizers      the library built to export obm_*
  *                                 instead, so ASan/TSan keep their own
  *                                 malloc; tests/obm_prefix.h maps names
  *   -DOBM_LIBFUZZER as well       libFuzzer drives LLVMFuzzerTestOneInput
+ *   -DOBM_PREFIX -DOBM_NOMEM      the library built with tests/nomem.h:
+ *                                 its mmap(), mprotect() and munmap() fail
+ *                                 now and then.  Allocations may then fail
+ *                                 too, but only with ENOMEM, and a failed
+ *                                 realloc must leave the block as it was
  * Options come from OBSDMALLOC_OPTIONS, as for any program.
  */
 #include <sys/types.h>
@@ -74,6 +79,57 @@ die(const char *what, size_t n)
 	fprintf(stderr, "fuzz_ops: %s (%zu)\n", what, n);
 	abort();
 }
+
+#ifdef OBM_NOMEM
+/*
+ * Which of the library's mapping calls fail in this thread: see
+ * nomem_start().  Off outside the inputs, so that the library's own start
+ * and the driver never see it.
+ */
+static _Thread_local int nomem_on;
+static _Thread_local int nomem_kinds;
+static _Thread_local unsigned nomem_rate;
+static _Thread_local uint64_t nomem_state;
+static _Atomic long nomem_calls;
+static _Atomic long nomem_failed;	/* allocations that did */
+
+int	nomem_fail(int);
+
+int
+nomem_fail(int kind)
+{
+	if (!nomem_on || !(nomem_kinds & kind))
+		return 0;
+	nomem_state ^= nomem_state << 13;
+	nomem_state ^= nomem_state >> 7;
+	nomem_state ^= nomem_state << 17;
+	if ((nomem_state >> 20) % nomem_rate != 0)
+		return 0;
+	nomem_calls++;
+	errno = ENOMEM;
+	return 1;
+}
+
+/* Chosen by the input alone, so that a saved one fails the same calls. */
+static void
+nomem_start(const uint8_t *data, size_t len)
+{
+	static const unsigned rates[] = { 1, 2, 8, 64, 512 };
+	uint64_t h = 0x9e3779b97f4a7c15ull;
+	size_t i;
+
+	for (i = 0; i < len && i < 64; i++)
+		h = (h ^ data[i]) * 0x100000001b3ull;
+	nomem_state = h | 1;
+	nomem_kinds = 1 + (h >> 8) % 7;		/* any mix of the three */
+	nomem_rate = rates[(h >> 16) % 5];
+	nomem_on = 1;
+}
+#define nomem_count()	((void)nomem_failed++)
+#else
+#define nomem_on	0
+#define nomem_count()	((void)0)
+#endif
 
 static unsigned
 get8(struct input *in)
@@ -220,11 +276,43 @@ check_zero(const struct slot *s, size_t from)
 			die("not zeroed", i);
 }
 
+/* Did a new allocation fail, as it may?  Then the slot is empty. */
+static int
+failed(struct slot *s)
+{
+	if (!nomem_on || s->p != NULL)
+		return 0;
+	if (errno != ENOMEM)
+		die("allocation failed without ENOMEM", errno);
+	s->size = 0;
+	s->align = 0;
+	nomem_count();
+	return 1;
+}
+
+/* Did a resize fail, as it may?  Then the old block is still there. */
+static int
+kept(struct slot *s, const struct slot *old)
+{
+	if (!nomem_on || s->p != NULL)
+		return 0;
+	if (errno != ENOMEM)
+		die("realloc failed without ENOMEM", errno);
+	*s = *old;
+	verify(s, s->size);
+	nomem_count();
+	return 1;
+}
+
 static void
 release(struct slot *s)
 {
 	verify(s, s->size);
+	if (nomem_on)
+		errno = 0;
 	free(s->p);
+	if (nomem_on && errno != 0)
+		die("free changed errno", errno);
 	s->p = NULL;
 	s->size = 0;
 	s->align = 0;
@@ -249,6 +337,7 @@ static void
 extended(struct input *in, struct slot *s, unsigned seed)
 {
 	size_t n, m, old, pg = (size_t)sysconf(_SC_PAGESIZE);
+	const struct slot was = *s;
 
 	switch (seed % 8) {
 	case 2:		/* reallocarray: nmemb * size, any split */
@@ -256,6 +345,8 @@ extended(struct input *in, struct slot *s, unsigned seed)
 		n = 1 + get8(in) % 16;
 		m = getsize(in) / n;
 		s->p = reallocarray(s->p, n, m);
+		if (kept(s, &was))
+			break;
 		s->size = n * m;
 		s->align = 0;
 		check_new(s, 0);
@@ -267,6 +358,8 @@ extended(struct input *in, struct slot *s, unsigned seed)
 		n = get16(in) % 70000;
 		s->size = getsize(in);
 		s->p = memalign(n, s->size);
+		if (failed(s))
+			break;
 		s->align = pow2_at_least(n);
 		check_new(s, s->align);
 		fill(s, seed);
@@ -275,6 +368,8 @@ extended(struct input *in, struct slot *s, unsigned seed)
 		release(s);
 		s->size = getsize(in);
 		s->p = valloc(s->size);
+		if (failed(s))
+			break;
 		s->align = pg;
 		check_new(s, pg);
 		fill(s, seed);
@@ -284,6 +379,8 @@ extended(struct input *in, struct slot *s, unsigned seed)
 		n = getsize(in);
 		s->size = n == 0 ? pg : (n + pg - 1) / pg * pg;
 		s->p = pvalloc(n);
+		if (failed(s))
+			break;
 		s->align = pg;
 		check_new(s, pg);
 		if (malloc_usable_size(s->p) < s->size)
@@ -320,6 +417,7 @@ step(struct input *in)
 	struct slot *s = &slots[get8(in) % SLOTS];
 	unsigned op = get8(in) % 16, seed = get8(in);
 	size_t n, m, align, old;
+	const struct slot was = *s;
 
 	verify(s, s->size);
 	switch (op) {
@@ -328,6 +426,8 @@ step(struct input *in)
 		release(s);
 		s->size = getsize(in);
 		s->p = malloc(s->size);
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		fill(s, seed);
 		break;
@@ -337,6 +437,8 @@ step(struct input *in)
 		m = getsize(in) / n;
 		s->size = n * m;
 		s->p = calloc(n, m);
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		check_zero(s, 0);
 		fill(s, seed);
@@ -346,6 +448,8 @@ step(struct input *in)
 		old = s->size;
 		n = getsize(in);
 		s->p = realloc(s->p, n);
+		if (kept(s, &was))
+			break;
 		s->size = n;
 		s->align = 0;		/* realloc keeps no alignment */
 		check_new(s, 0);
@@ -362,10 +466,13 @@ step(struct input *in)
 		{
 			void *p = NULL;
 
-			if (posix_memalign(&p, align, s->size) != 0)
+			errno = posix_memalign(&p, align, s->size);
+			if (errno != 0 && !nomem_on)
 				die("posix_memalign failed", align);
-			s->p = p;
+			s->p = errno != 0 ? NULL : p;
 		}
+		if (failed(s))
+			break;
 		s->align = align;
 		check_new(s, align);
 		fill(s, seed);
@@ -375,6 +482,8 @@ step(struct input *in)
 		align = (size_t)1 << (get8(in) % 16);
 		s->size = getsize(in);	/* any size: OTTO FIX (#9) */
 		s->p = aligned_alloc(align, s->size);
+		if (failed(s))
+			break;
 		s->align = align;
 		check_new(s, align);
 		fill(s, seed);
@@ -383,6 +492,8 @@ step(struct input *in)
 		old = s->size;
 		n = getsize(in);
 		s->p = recallocarray(s->p, old, n, 1);
+		if (kept(s, &was))
+			break;
 		s->size = n;
 		s->align = 0;
 		check_new(s, 0);
@@ -409,6 +520,8 @@ step(struct input *in)
 			if (s->p != NULL)
 				check_zero(s, 0);
 		}
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		fill(s, seed);
 		break;
@@ -466,6 +579,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	struct input in = { data, len, 0 };
 	size_t i;
 
+#ifdef OBM_NOMEM
+	nomem_start(data, len);
+#endif
 	while (more(&in))
 		step(&in);
 	for (i = 0; i < SLOTS; i++)
@@ -478,6 +594,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	 */
 	for (i = 0; i < SHARED_SLOTS; i++)
 		release(&shared[i]);
+#endif
+#ifdef OBM_NOMEM
+	nomem_on = 0;
 #endif
 	return 0;
 }
@@ -613,6 +732,10 @@ main(int argc, char *argv[])
 		for (i = 0; i < threads; i++)
 			pthread_join(t[i], NULL);
 	}
+#ifdef OBM_NOMEM
+	printf("fuzz_ops: %ld mapping calls made to fail, %ld allocations "
+	    "failed\n", (long)nomem_calls, (long)nomem_failed);
+#endif
 	printf("fuzz_ops: done, no failures\n");
 	return 0;
 }

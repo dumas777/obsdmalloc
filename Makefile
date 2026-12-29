@@ -14,6 +14,9 @@
 #                     with the compiler-rt package); where LeakSanitizer
 #                     cannot start (a sandbox without ptrace), run with
 #                     ASAN_OPTIONS=detect_leaks=0
+#   make fuzz-nomem   the same runs with mmap(), mprotect() and munmap()
+#                     failing now and then, as they do when memory or the
+#                     kernel's limit on mappings runs out
 #   make tsan         the threaded fuzzer under ThreadSanitizer,
 #                     FUZZ_M_SECS with the default options, then
 #                     FUZZ_SECS under m (see the target) (on musl
@@ -482,6 +485,20 @@ tests/fuzz_ops_prefix: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/prefix_fuzz_ops.o \
 	    tests/prefix_obsdmalloc.o tests/prefix_obm_random.o $(LIBS)
 
+# The same with mapping calls that fail now and then (tests/nomem.h, which
+# only the library's files get).
+NOMEM_INC =	-include tests/nomem.h
+tests/fuzz_ops_nomem: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX -DOBM_NOMEM -c tests/fuzz_ops.c -o tests/nomem_fuzz_ops.o
+	for s in $(PREFIX_SRCS); do \
+	    $(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX $(NOMEM_INC) -c $$s \
+	    -o tests/nomem_$$(basename $$s .c).o || exit 1; \
+	done
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/nomem_fuzz_ops.o \
+	    tests/nomem_obsdmalloc.o tests/nomem_obm_random.o $(LIBS)
+
 # The allocator's random numbers, as this build gets them (obm_random.o is
 # empty when they come from libc).  The _fallback copy is the embedded
 # generator with the fork detection used where the kernel cannot wipe
@@ -543,13 +560,15 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/cxx_test \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check \
-		tests/spawn_test tests/spawn_control tests/fuzz_ops_prefix
+		tests/spawn_test tests/spawn_control tests/fuzz_ops_prefix \
+		tests/fuzz_ops_nomem
 # Options users set (an administrator's /etc/obsdmalloc.conf): the suite
 # once with every security option on (S = CFGJ, no cache; U), tests that
 # check a default skipped; and a short fuzz under each set.  make fuzz
 # runs longer ones, under the sanitizers.
 TEST_OPTS_ALL =	SU
 TEST_FUZZ_OPTS = C F G J U R S CFGSU
+TEST_NOMEM_OPTS = none G CFGSU
 TEST_SOS =	tests/libobm_test.so tests/libobm_conf.so \
 		tests/libobm_wrongpage.so \
 		tests/libobm_hintonly.so \
@@ -661,6 +680,14 @@ test: all $(TESTS) $(TEST_SOS)
 	    -o tests/fuzz-crash-prefix.bin >/dev/null 2>&1; \
 	then printf '%-24s ok\n' fuzz_ops_prefix; \
 	else printf '%-24s FAIL\n' fuzz_ops_prefix; rc=1; fi; \
+	for o in $(TEST_NOMEM_OPTS); do \
+	    [ $$o = none ] && v= || v=$$o; \
+	    if OBSDMALLOC_OPTIONS=$$v ./tests/fuzz_ops_nomem -j 2 -t 2 \
+	        -o tests/fuzz-crash-nomem-$$o.bin \
+	        >tests/log-nomem-$$o.txt 2>&1; \
+	    then printf '%-24s ok\n' fuzz_ops_nomem_$$o; \
+	    else printf '%-24s FAIL\n' fuzz_ops_nomem_$$o; rc=1; fi; \
+	done; \
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
@@ -730,26 +757,46 @@ tests/fuzz_ops_san: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	    -DOBM_PREFIX -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
 	    sh tests/san_run.sh build "$(CC)" "$(SAN)"
 
-fuzz: tests/fuzz_ops_san
+# mapping calls fail now and then (tests/nomem.h): make fuzz-nomem
+tests/fuzz_ops_nomem_san: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h \
+	    $(SRCS)
+	for s in $(PREFIX_SRCS); do \
+	    $(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX $(NOMEM_INC) -c $$s \
+	    -o tests/nomem_san_$$(basename $$s .c).o || exit 1; \
+	done
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -DOBM_PREFIX -DOBM_NOMEM -o $@ tests/fuzz_ops.c \
+	    tests/nomem_san_obsdmalloc.o tests/nomem_san_obm_random.o \
+	    $(LIBS) || sh tests/san_run.sh build "$(CC)" "$(SAN)"
+
+fuzz-nomem:
+	$(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_nomem_san FUZZ_NAME=fuzz-nomem
+
+# which fuzzer "make fuzz" runs, and what it calls itself
+FUZZ_PROG =	tests/fuzz_ops_san
+FUZZ_NAME =	fuzz
+
+fuzz: $(FUZZ_PROG)
 	@bad=0; killed=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
 	    for j in 1 4; do \
 	        OBSDMALLOC_OPTIONS="$$v" sh tests/san_run.sh run "$(CC)" \
-	            "$(SAN)" ./tests/fuzz_ops_san -j $$j -t $(FUZZ_SECS) \
-	            -o "tests/fuzz-crash-$$o-j$$j.bin"; r=$$?; \
+	            "$(SAN)" ./$(FUZZ_PROG) -j $$j -t $(FUZZ_SECS) \
+	            -o "tests/$(FUZZ_NAME)-crash-$$o-j$$j.bin"; r=$$?; \
 	        case $$r in 0) continue;; \
-	        2) echo "make fuzz: FAILED: the sanitizer does not work here"; \
+	        2) echo "make $(FUZZ_NAME): FAILED: the sanitizer does not work here"; \
 	            exit 1;; \
 	        3) killed=$$((killed + 1));; *) bad=$$((bad + 1));; esac; \
 	        echo "    (options '$$v', $$j thread(s))"; \
 	    done; \
 	done; \
 	if [ $$bad != 0 ]; then \
-	    echo "make fuzz: FAILED: $$bad run(s) failed, $$killed killed"; \
+	    echo "make $(FUZZ_NAME): FAILED: $$bad run(s) failed, $$killed killed"; \
 	elif [ $$killed != 0 ]; then \
-	    echo "make fuzz: no errors found, but $$killed run(s) were killed" \
+	    echo "make $(FUZZ_NAME): no errors found, but $$killed run(s) were killed" \
 	        "before the end (see TESTING.md)"; \
-	else echo "make fuzz: passed"; fi; \
+	else echo "make $(FUZZ_NAME): passed"; fi; \
 	[ $$bad = 0 ] && [ $$killed = 0 ]
 
 tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
@@ -830,7 +877,8 @@ clean:
 	    obm_exports.sym obm_ldprobe.sym
 	rm -f $(OBJS) $(SO_OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
-	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_tsan \
+	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_nomem_san \
+	    tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
 	    tests/arc4_fork_control tests/bench tests/entry_marks \
@@ -840,5 +888,5 @@ clean:
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
-.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz tsan fuzz-libfuzzer \
-	bench install clean
+.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz fuzz-nomem tsan \
+	fuzz-libfuzzer bench install clean

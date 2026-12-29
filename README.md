@@ -159,15 +159,16 @@ Each command that passes says so in its last line. Some results that look odd ar
 - that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
 - `posix_spawn()` from a program with 200 shared libraries loaded (`check_spawn_libs.sh`), under the default options and `CFGSU`. If it fails only with lazy binding, and the system's own malloc fails too once its block has a guard page below it (FreeBSD 15.1, PR 295991), the failure is reported as a known system bug;
 - a C++ program;
-- a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
+- a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs, and a run in which `mmap`, `mprotect` and `munmap` fail now and then;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 129 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 131 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
 ```sh
 make fuzz            # the fuzzer under ASan+UBSan, every option set
+make fuzz-nomem      # the same runs, with mapping calls that fail now and then
 make tsan            # the threaded fuzzer under ThreadSanitizer
 make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFuzzer)
 ```

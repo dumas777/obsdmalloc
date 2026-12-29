@@ -99,6 +99,8 @@ STACK_RANGE = (
 #                         (built with NOSETUGID: no set-ID test available)
 #        "prefix"         the mutant built with -DOBM_PREFIX, linked with
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
+#        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
+#                         calls fail now and then
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
@@ -639,6 +641,18 @@ MUTANTS = [
      [('		*usable = sz - mopts.malloc_guard;\n',
        '		*usable = (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);\n')],
      'fuzz', []),
+    # ... and the fuzzer whose mapping calls fail must find these (OBM FIX
+    # #36 and #38; the unit tests have the same two).  Only bugs it finds at
+    # once: shrink_failure_recalloc took it 2.8 s on average, up to 7 s
+    ('fuzz_nomem_munmap', 'obsdmalloc.c',
+     [('\tif (errno != ENOMEM)\n\t\twrterror(d, "munmap %p", p);',
+       '\twrterror(d, "munmap %p", p);')], 'nomem:', []),
+    ('fuzz_nomem_open', 'obsdmalloc.c',
+     [('\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE))\n'
+       '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->',
+       '\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE) > 0)\n'
+       '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->')],
+     'nomem:U', []),
     # security over portability: no set-ID test, no OBSDMALLOC_OPTIONS
     ('setugid_guess', 'obsdmalloc.c',
      [('#else\n\treturn -1;\n#endif\n}',
@@ -1031,18 +1045,20 @@ def ext_refs(name, path, edits):
     return run(['sh', 'tests/check_ext_refs.sh', exe]) != 0
 
 
-def prefix(name, path, edits):
+def prefix(name, path, edits, nomem=None):
     """The mutant built with -DOBM_PREFIX and run under tests/fuzz_ops.c,
-    as tests/fuzz_ops_prefix.  Caught if it fails, or if the library
+    as tests/fuzz_ops_prefix (as tests/fuzz_ops_nomem, 30 s, with the
+    options nomem, if they are given).  Caught if it fails, or if the library
     does not compile there for a clash of names; any other build error
     is a broken mutant and stops the run."""
     mut = os.path.join(OUT, '%s-%s' % (name, path))
     write_file(mut, mutated(name, path, edits))
     objs = []
+    inc = [] if nomem is None else ['-include', 'tests/nomem.h']
     for f in ('obsdmalloc.c', 'obm_random.c'):
         src = mut if f == path else os.path.join(REPO, f)
         o = os.path.join(OUT, '%s-prefix-%s.o' % (name, f[:-2]))
-        r = subprocess.run(CC + LIB_FLAGS + ['-DOBM_PREFIX', '-c', src,
+        r = subprocess.run(CC + LIB_FLAGS + inc + ['-DOBM_PREFIX', '-c', src,
                            '-o', o], cwd=REPO, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, universal_newlines=True)
         if r.returncode != 0:
@@ -1052,11 +1068,13 @@ def prefix(name, path, edits):
                      % (name, r.stdout))
         objs.append(o)
     exe = os.path.join(OUT, name + '-fuzz_ops_prefix')
-    sh(CC + TEST_FLAGS + NOCONF + ['-DOBM_PREFIX', '-o', exe,
+    sh(CC + TEST_FLAGS + NOCONF + (['-DOBM_NOMEM'] if inc else []) +
+       ['-DOBM_PREFIX', '-o', exe,
                                    'tests/fuzz_ops.c'] +
        objs + ['-lpthread'])
     crash = os.path.join(OUT, name + '-crash.bin')
-    return run([exe, '-j', '2', '-t', '2', '-o', crash]) != 0
+    return run([exe, '-j', '2', '-t', '30' if inc else '2', '-o', crash],
+               {'OBSDMALLOC_OPTIONS': nomem or ''}) != 0
 
 
 def check(name, path, edits, how, extra):
@@ -1064,6 +1082,8 @@ def check(name, path, edits, how, extra):
         return ext_refs(name, path, edits)
     if how == 'prefix':
         return prefix(name, path, edits)
+    if how.startswith('nomem:'):
+        return prefix(name, path, edits, how[6:])
     if how.startswith('static'):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':

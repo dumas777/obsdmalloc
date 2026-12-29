@@ -21,6 +21,8 @@ core
 /tests/fuzz_ops_tsan
 /tests/fuzz_ops_libfuzzer
 /tests/fuzz_ops_prefix
+/tests/fuzz_ops_nomem
+/tests/fuzz_ops_nomem_san
 /tests/random_test
 /tests/random_test_fallback
 /tests/suid
@@ -31,6 +33,7 @@ core
 /tests/san_control.out
 /tests/corpus/
 /tests/fuzz-crash-*.bin
+/tests/fuzz-nomem-crash-*.bin
 /tests/last-*.log
 /tests/log-*.txt
 crash-*
