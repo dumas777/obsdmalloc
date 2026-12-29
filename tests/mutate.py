@@ -1026,7 +1026,15 @@ def check(name, path, edits, how, extra):
         sh(shlex.split(os.environ.get('AR', 'ar')) + ['rcs', a] + objs)
         return run(['sh', 'tests/check_build.sh', shared(name, objs), a, '0']) != 0
     if how == 'exports':
-        return run(['sh', 'tests/check_exports.sh', shared(name, objs)]) != 0
+        # shared() uses no export list, so that visibility is what is
+        # tested.  What the toolchain adds to every library then shows too
+        # (clang on Solaris and illumos: __xpg4, __xpg6, _lib_version).
+        src = os.path.join(OUT, name + '-empty.c')
+        write_file(src, 'typedef int obm_empty;\n')
+        empty = os.path.join(OUT, 'lib%s-empty.so' % name)
+        sh(CC + ['-shared', '-fPIC', '-o', empty, src])
+        return run(['sh', 'tests/check_exports.sh', shared(name, objs),
+                    'check_exports', empty]) != 0
     if how == 'env_failclosed':
         return run(['sh', 'tests/check_env_failclosed.sh',
                     os.path.join(REPO, 'libobsdmalloc.so'),

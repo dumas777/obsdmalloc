@@ -2,6 +2,10 @@
 # The shared library must export exactly the allocator API: the standard
 # functions it replaces, OpenBSD's extensions, and malloc_options.
 # Anything else (the internal arc4random, helpers) must stay hidden.
+#
+# check_exports.sh [library [name [empty library]]]
+# What the empty library exports is the toolchain's own and left out:
+# mutate.py links without the export list, which hides that in the real one.
 
 # POSIX utilities first: some systems' defaults are older (Solaris'
 # /usr/bin/grep has no -e or -r, its awk no sub()).  A tool the caller
@@ -26,15 +30,18 @@ recallocarray valloc"
 defined() {
 	awk 'NF >= 2 && $2 ~ /^[[:upper:]]$/ && $2 != "U" { print $1 }'
 }
-names=$($NM -P -g -D "$lib" 2>/dev/null | defined | sed 's/@.*//')
-if [ -z "$names" ]; then
+exports() {
+	n=$($NM -P -g -D "$1" 2>/dev/null | defined | sed 's/@.*//')
 	# Mach-O (Darwin) has no dynamic symbol table for -D to read: its
 	# external symbols are the exports.  C names have a leading
 	# underscore there; one without it is marked, so that it never
 	# passes for an expected name.
-	names=$($NM -P -g "$lib" 2>/dev/null | defined |
+	[ -n "$n" ] || n=$($NM -P -g "$1" 2>/dev/null | defined |
 	    sed -e 's/^[^_]/(no underscore)&/' -e 's/^_//')
-fi
+	printf '%s\n' "$n"
+}
+names=$(exports "$lib")
+[ -z "$3" ] || names=$(printf '%s\n' "$names" | grep -vxF -e "$(exports "$3")")
 actual=$(printf '%s\n' "$names" |
     grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' \
         -e '^__bss_start$' -e '^_etext$' -e '^_DYNAMIC$' \
