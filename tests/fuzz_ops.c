@@ -28,6 +28,9 @@
  *                                 realloc must leave the block as it was
  * Options come from OBSDMALLOC_OPTIONS, as for any program.
  */
+#ifndef _REENTRANT
+#define _REENTRANT		/* illumos: an errno for each thread */
+#endif
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>

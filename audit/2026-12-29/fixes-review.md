@@ -33,7 +33,7 @@ No memory corruption was found, and no lost page that is handed out again. Nothi
 
 **Can `madvise()` reach memory that is not lost? (OBM 38, OBM 42)** No. It gets exactly the range whose `munmap()` was just refused, and a refused `munmap()` leaves the range mapped, so nothing else can have taken its place. Lost pages are in no cache and in no table, and new mappings never replace existing ones.
 
-**Can a cleared secret come back? (OBM 42)** No. `MADV_FREE` lets the system drop a page without writing it to swap. An older copy in swap would then be dangerous, but the kernels drop that copy too. They also skip locked pages, and pages still shared after a `fork()`. This is from their sources: FreeBSD (`vm_object_madvise()`), NetBSD (`uvm_map_clean()`), DragonFly (`vm_object_madvise()`), illumos (`anon_disclaim()`). Solaris and Darwin were not checked. `freezero()` clears the block itself before any of this, and does not rely on the system for it.
+**Can a cleared secret come back? (OBM 42)** No. `MADV_FREE` lets the system drop a page without writing it to swap. An older copy in swap would then be dangerous, but the kernels drop that copy too. They also skip locked pages, and pages still shared after a `fork()`. This is from their sources: FreeBSD (`vm_object_madvise()`), NetBSD (`uvm_map_clean()`), DragonFly (`vm_object_madvise()`), illumos (`anon_disclaim()`). On Solaris 11.4 it was measured later that day: pages written to swap, then cleared and given up, read as zeros. Darwin was not checked. `freezero()` clears the block itself before any of this, and does not rely on the system for it.
 
 **Can a bad size get past `recallocarray()`'s check? (OBM 38)** Its test `r->req != oldsize + 1` wraps for `SIZE_MAX` and then matches a block without a recorded request. That skips only the check for a size that is too small: one that is too large has already aborted by then.
 
@@ -45,3 +45,10 @@ No memory corruption was found, and no lost page that is handed out again. Nothi
 - **Lost pages stay accessible, even with `U`.** Closing them with `mprotect()` would split mappings again, at the very limit that caused the loss.
 - **In a fork child that lost a pool, a wrong `freezero()` can still clear memory of that lost pool**, since its records cannot be trusted. The same goes for a stale pointer whose memory now belongs to something outside the allocator, such as a thread's stack. Memory of the child's own pools is safe since OBM 44, with one theoretical exception: in a child with several threads, another thread may map a page for a pool that has just been asked.
 - **On the BSDs, `munmap()` hardly ever fails**, so OBM 42 matters there mostly in tests.
+
+## Added later that day
+
+Testing on Solaris and illumos found two more problems, both fixed and listed in [SECURITY.md](../../SECURITY.md). This review had missed them:
+
+- **OBM 47:** the order of the two `madvise()` calls in OBM 42 wrote the pages to swap there instead of dropping them.
+- **OBM 48:** in programs with threads on illumos, the library did not use the thread's own `errno`. This is older than the reviewed fixes. The review looked at the code, not at what each system's headers make of it.

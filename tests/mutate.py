@@ -44,9 +44,10 @@ LIB_FLAGS = ['-O2', '-g', '-std=gnu11', '-fPIC', '-fvisibility=hidden',
              '-fno-strict-aliasing', '-fno-builtin',
              '-DOBM_PAGE_SHIFT=' + PAGE_SHIFT, '-I' + REPO] + NOCONF
 # _POSIX_PTHREAD_SEMANTICS as in the Makefile's TEST_CFLAGS: POSIX
-# getpwnam_r() on illumos, not the draft one
+# getpwnam_r() on illumos, not the draft one; _REENTRANT: a thread's own
+# errno there
 TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
-              '-D_POSIX_PTHREAD_SEMANTICS', '-w']
+              '-D_POSIX_PTHREAD_SEMANTICS', '-D_REENTRANT', '-w']
 # the embedded generator, also in a build that chose the C library's
 EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']

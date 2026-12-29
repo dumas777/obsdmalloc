@@ -243,8 +243,9 @@ obm_exports.sym: Makefile
 # _POSIX_PTHREAD_SEMANTICS: illumos' headers declare the draft-POSIX
 # getpwnam_r()/getpwuid_r() (4 arguments) without it, even with
 # __EXTENSIONS__ (Solaris 11.4 made POSIX the default); others ignore it.
+# _REENTRANT: without it illumos' errno is one for all threads (OBM FIX #48).
 TEST_CFLAGS =	-std=gnu11 -fno-builtin -Wall -D_GNU_SOURCE -D_DEFAULT_SOURCE \
-		-D__EXTENSIONS__ -D_POSIX_PTHREAD_SEMANTICS \
+		-D__EXTENSIONS__ -D_POSIX_PTHREAD_SEMANTICS -D_REENTRANT \
 		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 # dlsym() is in libdl before glibc 2.34; link it wherever it exists
 TEST_DL !=	echo 'int main(void) { return 0; }' | $(CC) -x c - -ldl \

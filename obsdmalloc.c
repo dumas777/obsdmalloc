@@ -2206,7 +2206,8 @@ unmap_refused(struct dir_info *d, void *p, size_t sz)
  * memory back, unless it is locked.  On Linux MADV_DONTNEED does that at
  * once.  Elsewhere it is only a hint and the pages keep their contents, so
  * the memory of lost pages stayed in use: there MADV_FREE gives it back
- * (OBM FIX #42).
+ * (OBM FIX #42).  MADV_FREE comes first: Solaris starts to write the pages
+ * to swap at MADV_DONTNEED, and then keeps their contents (OBM FIX #47).
  */
 static void
 release(struct dir_info *d, void *p, size_t sz, size_t clear)
@@ -2215,11 +2216,11 @@ release(struct dir_info *d, void *p, size_t sz, size_t clear)
 		return;
 	if (clear > 0)
 		obm_explicit_bzero(p, clear);
-#ifdef MADV_DONTNEED
-	(void)madvise(p, sz, MADV_DONTNEED);
-#endif
 #ifdef MADV_FREE
 	(void)madvise(p, sz, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise(p, sz, MADV_DONTNEED);
 #endif
 }
 

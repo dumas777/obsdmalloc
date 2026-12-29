@@ -497,6 +497,46 @@ t_errno_preserved(void)
 	CHECK(errno == 1234);
 }
 
+/*
+ * OBM FIX (#48): a thread sees the library's errors in its own errno.  The
+ * library was built without what makes illumos' errno the thread's own.
+ */
+static void *
+errno_thread(void *arg)
+{
+	/* the library refuses the first by itself, the kernel the second */
+	volatile size_t most = SIZE_MAX - 100, huge = SIZE_MAX / 2;
+	void *p, *q = NULL;
+
+	(void)arg;
+	errno = 0;
+	p = malloc(most);
+	CHECK(p == NULL && errno == ENOMEM);
+	errno = 0;
+	p = calloc(most, 2);
+	CHECK(p == NULL && errno == ENOMEM);
+	errno = 0;
+	p = malloc(huge);
+	CHECK(p == NULL && errno == ENOMEM);
+	CHECK(posix_memalign(&q, 4096, most) == ENOMEM && q == NULL);
+	CHECK(posix_memalign(&q, 4096, huge) == ENOMEM && q == NULL);
+	errno = EDOM;
+	p = malloc(100);
+	CHECK(p != NULL);
+	free(p);
+	CHECK(errno == EDOM);
+	return NULL;
+}
+
+static void
+t_errno_in_thread(void)
+{
+	pthread_t t;
+
+	CHECK(pthread_create(&t, NULL, errno_thread, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
 static void
 t_calloc_zeroed(void)
 {
@@ -1149,7 +1189,6 @@ t_double_free_F(void)
 	free(p);
 }
 
-/* Default options: caught at the latest when p leaves the delayed list. */
 /*
  * OBM FIX (#46): this was reported as "canary corrupted", since OBM FIX #40
  * overwrites the canary of a freed block.  Large enough that not every byte
@@ -1164,6 +1203,7 @@ t_double_free_canary(void)
 	free(p);
 }
 
+/* Default options: caught at the latest when p leaves the delayed list. */
 static void
 t_double_free_default(void)
 {
@@ -4021,7 +4061,9 @@ t_static_munmap_fails(void)
 	unsigned char *p, *big[70];
 	static void *small[3000];
 	void *q = NULL;
-	int r;
+	pid_t child;
+	int r, fd[2];
+	char c;
 
 	for (i = 0; i < n; i++)
 		CHECK((small[i] = malloc(2000)) != NULL);
@@ -4045,16 +4087,29 @@ t_static_munmap_fails(void)
 	r = posix_memalign(&q, 4 * pg, 3 * pg);
 	CHECK(r == ENOMEM);
 	/*
-	 * no cache takes these.  Locked, as secrets often are: the kernel
-	 * then does not drop the contents by itself (if it may be locked).
+	 * no cache takes these.  Locked, as secrets often are, and shared
+	 * with a child: the kernel then does not drop the contents by
+	 * itself (Linux: if locked; Solaris, which lets only root lock
+	 * memory: if shared).
 	 */
 	p = malloc_conceal(3 * pg);
 	CHECK(p != NULL);
 	(void)mlock(p, 1);
 	memset(p, 0x5a, 3 * pg);
+	CHECK(pipe(fd) == 0);
+	child = fork();
+	CHECK(child != -1);
+	if (child == 0) {
+		/* until the parent is done, or gone */
+		close(fd[1]);
+		_exit(read(fd[0], &c, 1) == 0 ? 0 : 1);
+	}
+	close(fd[0]);
 	freezero(p, 3 * pg);
 	for (i = 0; i < 3 * pg; i++)
 		CHECK(((volatile unsigned char *)p)[i] == 0);
+	close(fd[1]);
+	CHECK(waitpid(child, &r, 0) == child && r == 0);
 	obm_test_nomem(-1, 0);
 	for (i = 0; i < n; i++) {
 		CHECK((small[i] = malloc(2000)) != NULL);
@@ -4163,17 +4218,21 @@ t_static_munmap_fails_memory(void)
 	held = pages_held(p, n, pg, before, ask);
 	if (held == 0)
 		return;
-	/* does this system take memory back at all, and show it? */
+	/*
+	 * Does this system take memory back at all, and show it?  MADV_FREE
+	 * first: after MADV_DONTNEED Solaris has the pages on their way to
+	 * swap, and keeps them (OBM FIX #47).
+	 */
 	q = mmap(NULL, n * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
 	    -1, 0);
 	CHECK(q != MAP_FAILED);
 	memset(q, 0x5a, n * pg);
 	before = pages_for_swap();
-#ifdef MADV_DONTNEED
-	(void)madvise((void *)q, n * pg, MADV_DONTNEED);
-#endif
 #ifdef MADV_FREE
 	(void)madvise((void *)q, n * pg, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise((void *)q, n * pg, MADV_DONTNEED);
 #endif
 	if (pages_held(q, n, pg, before, ask) != 0)
 		skip("madvise() gives no memory back here, or does not show it");
@@ -5256,6 +5315,7 @@ static const struct test tests[] = {
 	{ "malloc_huge_enomem",	t_malloc_huge_enomem,	NULL,	E_OK, NULL },
 	{ "free_null",		t_free_null,		NULL,	E_OK, NULL },
 	{ "errno_preserved",	t_errno_preserved,	NULL,	E_OK, NULL },
+	{ "errno_in_thread",	t_errno_in_thread,	NULL,	E_OK, NULL },
 	{ "calloc_zeroed",	t_calloc_zeroed,	NULL,	E_OK, NULL },
 	{ "calloc_zeroed_J",	t_calloc_zeroed,	OPT("JJ"), E_OK, NULL },
 	{ "calloc_overflow",	t_calloc_overflow,	NULL,	E_OK, NULL },

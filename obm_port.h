@@ -56,6 +56,15 @@
 #ifndef _ALL_SOURCE
 #define _ALL_SOURCE		/* AIX */
 #endif
+/*
+ * OBM FIX (#48): illumos' errno is one variable for the whole process
+ * without this.  A thread then did not see ENOMEM, the library did not see
+ * why a system call had failed in a thread, and posix_memalign() could
+ * return 0 without a block.
+ */
+#ifndef _REENTRANT
+#define _REENTRANT		/* illumos, older Solaris */
+#endif
 
 /*
  * The build's probe results (see the top of this file).  A build without
