@@ -48,9 +48,12 @@ static const char *const api[] = {
 static int
 is_landing_pad(const void *p)
 {
-	uint32_t insn;
+	const unsigned char *b = p;
+	/* little-endian on both, on big-endian aarch64 too */
+	uint32_t insn = b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 |
+	    (uint32_t)b[3] << 24;
 
-	memcpy(&insn, p, sizeof(insn));
+	(void)insn;
 #if defined(__x86_64__)
 	return insn == 0xfa1e0ff3;		/* endbr64 */
 #elif defined(__aarch64__)
