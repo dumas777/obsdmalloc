@@ -482,7 +482,8 @@ static void *obm_randmap(size_t, int, int, int, off_t);
  * Test hook (hidden): the next n mappings succeed and the ones after them
  * fail (n < 0: none does), and every mprotect() (noprot & 1) and every
  * munmap() (noprot & 2) fails or not, with ENOMEM, as when memory or the
- * number of mappings runs out.
+ * number of mappings runs out.  With noprot & 4 the mappings that fail do so
+ * with EAGAIN, as Linux says when no more memory may be locked.
  */
 OBM_HIDDEN void	obm_test_nomem(long, int);
 
@@ -527,7 +528,7 @@ obm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 
 #ifdef OBM_TEST_HOOKS
 	if (obm_mmaps_left == 0) {
-		errno = ENOMEM;
+		errno = (obm_noprot & 4) ? EAGAIN : ENOMEM;
 		return MAP_FAILED;
 	}
 	if (obm_mmaps_left > 0)
@@ -1755,6 +1756,36 @@ obm_test_cached_page(int i)
 	return i < c->length ? MASK_POINTER(c->pages[i]) : NULL;
 }
 
+/*
+ * Test hook (hidden): where this thread's pool keeps its own records: 0 the
+ * table of regions, 1 the chunk_info of the page of chunks that p is in, 2 a
+ * free chunk_info for the same size (NULL: there is none), 3 the arrays of
+ * the page caches, 4 its descriptor.
+ */
+OBM_HIDDEN void	*obm_test_record(int, void *);
+static struct region_info *find(struct dir_info *, void *);
+
+void *
+obm_test_record(int which, void *p)
+{
+	struct dir_info *d = mopts.malloc_pool[obm_thread_pool()];
+	struct region_info *r;
+	struct chunk_info *info;
+
+	if (which == 0)
+		return d->r;
+	if (which == 3)
+		return d->smallcache[0].pages;
+	if (which == 4)
+		return d;
+	r = find(d, p);
+	if (r == NULL)
+		return NULL;
+	info = (struct chunk_info *)r->size;
+	return which == 1 ? info :
+	    OBM_LIST_FIRST(&d->chunk_info_list[info->bucket]);
+}
+
 /* Test hook (hidden): option M's current placement window. */
 OBM_HIDDEN uintptr_t	obm_test_randmap_window(void);
 
@@ -2171,8 +2202,11 @@ unmap_refused(struct dir_info *d, void *p, size_t sz)
 
 /*
  * Unmap, or lose the pages: they are never used again.  The first clear
- * bytes, which must be accessible, are cleared if so.  Linux also takes the
- * memory back at once, unless it is locked.
+ * bytes, which must be accessible, are cleared if so.  The system takes the
+ * memory back, unless it is locked.  On Linux MADV_DONTNEED does that at
+ * once.  Elsewhere it is only a hint and the pages keep their contents, so
+ * the memory of lost pages stayed in use: there MADV_FREE gives it back
+ * (OBM FIX #42).
  */
 static void
 release(struct dir_info *d, void *p, size_t sz, size_t clear)
@@ -2183,6 +2217,9 @@ release(struct dir_info *d, void *p, size_t sz, size_t clear)
 		obm_explicit_bzero(p, clear);
 #ifdef MADV_DONTNEED
 	(void)madvise(p, sz, MADV_DONTNEED);
+#endif
+#ifdef MADV_FREE
+	(void)madvise(p, sz, MADV_FREE);
 #endif
 }
 
@@ -3002,6 +3039,8 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 	} else {
 		/* takes care of SOME_JUNK */
 		p = malloc_bytes(pool, sz);
+		if (p == NULL)		/* OBM FIX (#45): was the system's */
+			errno = ENOMEM;
 		if (zero_fill && p != NULL && sz > 0)
 			memset(p, 0, sz);
 	}
@@ -3186,11 +3225,85 @@ OBM_NAME(malloc_conceal)(size_t size)
  */
 OBM_THREAD_VAR(unsigned int, obm_last_found);
 
+/* Do the bytes from lo up to hi and the len bytes at q have any in common? */
+static int
+overlap(uintptr_t lo, uintptr_t hi, const void *q, size_t len)
+{
+	return q != NULL && lo < (uintptr_t)q + len && (uintptr_t)q < hi;
+}
+
+/*
+ * Do any of the sz bytes at p belong to this pool: to a page that it uses or
+ * keeps in its caches, or to its own records?  Goes through all of them.
+ * (Pages of records not used yet are left out: they are all zeros.)
+ */
+static int
+pool_uses(struct dir_info *d, void *p, size_t sz)
+{
+	uintptr_t lo = (uintptr_t)p, hi = lo + sz;
+	struct chunk_info *info;
+	size_t i, j, len;
+
+	if (hi < lo)
+		return 1;
+	if (overlap(lo, hi, d, sizeof(*d)))
+		return 1;
+	if (overlap(lo, hi, d->r, d->regions_total * sizeof(*d->r)))
+		return 1;
+	for (i = 0; i < d->regions_total; i++) {
+		void *q = d->r[i].p;
+
+		if (((uintptr_t)q & MALLOC_PAGEMASK) != 0) {
+			/* a page of chunks, and the page of its chunk_info */
+			info = (struct chunk_info *)d->r[i].size;
+			if (overlap(lo, hi, MASK_POINTER(info),
+			    MALLOC_PAGESIZE))
+				return 1;
+			len = MALLOC_PAGESIZE;
+		} else
+			len = PAGEROUND(d->r[i].size);
+		if (overlap(lo, hi, MASK_POINTER(q), len))
+			return 1;
+	}
+	for (i = 0; i <= BUCKETS; i++) {
+		for (info = OBM_LIST_FIRST(&d->chunk_info_list[i]);
+		    info != NULL; info = OBM_LIST_NEXT(info, entries)) {
+			if (overlap(lo, hi, MASK_POINTER(info),
+			    MALLOC_PAGESIZE))
+				return 1;
+		}
+	}
+	len = d->bigcache_size * sizeof(struct bigcache);
+	for (i = 0; i < MAX_SMALLCACHEABLE_SIZE; i++) {
+		len += d->smallcache[i].max * sizeof(void *);
+		for (j = 0; j < d->smallcache[i].length; j++) {
+			if (overlap(lo, hi,
+			    MASK_POINTER(d->smallcache[i].pages[j]),
+			    (i + 1) << MALLOC_PAGESHIFT))
+				return 1;
+		}
+	}
+	for (i = 0; i < d->bigcache_size; i++) {
+		if (overlap(lo, hi, d->bigcache[i].page,
+		    d->bigcache[i].psize << MALLOC_PAGESHIFT))
+			return 1;
+	}
+	/* one mapping holds the arrays of both caches */
+	return overlap(lo, hi, d->smallcache[0].pages, len);
+}
+
+/*
+ * The pool that p is from.  In a fork child, NULL if it may be from a pool
+ * that was lost at the fork and the caller can do without (lost_ok).
+ * OBM FIX (#44): such a caller may want to clear the block (OBM FIX #39),
+ * clear bytes: not if any of them belong to a pool that is still there.
+ */
 static struct region_info *
 findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
-    const char ** saved_function, int lost_ok)
+    const char ** saved_function, int lost_ok, size_t clear)
 {
 	struct dir_info *pool = argpool;
+	int bogus = 0;
 	struct region_info *r = find(pool, p);
 	/*
 	 * OTTO FIX (#10): argpool->func was read after argpool's lock was
@@ -3202,6 +3315,8 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 	if (r == NULL) {
 		u_int i, own = argpool->mutex, start = obm_tget(obm_last_found);
 
+		if (obm_lost && clear > 0)
+			bogus = pool_uses(pool, p, clear);
 		for (i = 0; i < mopts.malloc_mutexes; i++) {
 			u_int j = (start + i) & (mopts.malloc_mutexes - 1);
 
@@ -3223,8 +3338,10 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 				pool->func = func;
 				break;
 			}
+			if (obm_lost && clear > 0 && !bogus)
+				bogus = pool_uses(pool, p, clear);
 		}
-		if (r == NULL && obm_lost) {
+		if (r == NULL && obm_lost && !bogus) {
 			/*
 			 * OBM FIX (#4): in a fork child, p may belong to a
 			 * pool set aside at the fork.  free() leaks it (the
@@ -3296,13 +3413,15 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	const char *saved_function;
 	size_t sz;
 
-	r = findpool(p, *argpool, &pool, &saved_function, 1);
+	r = findpool(p, *argpool, &pool, &saved_function, 1,
+	    clear ? argsz : 0);
 	if (r == NULL) {		/* OBM FIX (#4): leaked, see findpool */
 		/*
 		 * OBM FIX (#39): freezero() must clear it all the same.  The
 		 * size can only be the caller's: the lost pool's records may
-		 * be half-updated.  For the same reason, free() cannot clear
-		 * a block of malloc_conceal() here.
+		 * be half-updated.  findpool() has made sure that no other
+		 * pool uses this memory.  For the same reason, free() cannot
+		 * clear a block of malloc_conceal() here.
 		 */
 		if (clear && argsz > 0)
 			obm_explicit_bzero(p, argsz);
@@ -3379,7 +3498,6 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		struct chunk_info *info = (struct chunk_info *)r->size;
 		if (B2SIZE(info->bucket) != sz)
 			wrterror(pool, "internal struct corrupt");
-		chunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);
 
 		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
 			check_delayed(pool, p, "double free");
@@ -3402,6 +3520,11 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 				}
 			}
 		}
+		/*
+		 * OBM FIX (#46): after the checks for a double free, whose
+		 * canary is gone (OBM FIX #40)
+		 */
+		chunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);
 
 		if (clear && argsz > 0)
 			obm_explicit_bzero(p, argsz);
@@ -3524,7 +3647,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		return  NULL;
 	}
 
-	r = findpool(p, *argpool, &pool, &saved_function, 0);
+	r = findpool(p, *argpool, &pool, &saved_function, 0, 0);
 
 	REALSIZE(oldsz, r);
 	if (oldsz <= MALLOC_MAXCHUNK) {
@@ -3614,7 +3737,12 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				}
 			}
 		} else if (rnewsz < roldsz) {
-			/* shrink number of pages */
+			/*
+			 * shrink number of pages
+			 * OBM FIX (#43): the old canary may lie among the
+			 * pages that stay, if an earlier shrink failed.
+			 */
+			hide_canary(p, datasz, roldsz - mopts.malloc_guard);
 			if (mopts.malloc_guard) {
 				char *guard = (char *)r->p + rnewsz -
 				    mopts.malloc_guard;
@@ -3627,8 +3755,6 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					 * OBM FIX (#38): the block keeps its
 					 * pages; record what was asked for.
 					 */
-					hide_canary(p, datasz, roldsz -
-					    mopts.malloc_guard);
 					r->req = newsz + 1;
 					if (mopts.chunk_canaries)
 						fill_canary(p, newsz, roldsz -
@@ -3811,7 +3937,7 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 	 * before any of the checks below: a freed or bogus pointer came
 	 * back as live.  That case now returns after them.
 	 */
-	r = findpool(p, *argpool, &pool, &saved_function, 0);
+	r = findpool(p, *argpool, &pool, &saved_function, 0, 0);
 
 	REALSIZE(sz, r);
 	if (sz <= MALLOC_MAXCHUNK) {
@@ -4512,7 +4638,7 @@ OBM_NAME(malloc_usable_size)(OBM_USABLE_CONST void *cp)
 		malloc_recurse(d);
 		return 0;
 	}
-	r = findpool(p, d, &pool, &saved_function, 0);
+	r = findpool(p, d, &pool, &saved_function, 0, 0);
 	REALSIZE(sz, r);
 	if (sz <= MALLOC_MAXCHUNK) {
 		info = (struct chunk_info *)r->size;

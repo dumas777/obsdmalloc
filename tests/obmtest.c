@@ -154,6 +154,8 @@ void		obm_test_table(size_t *);
  */
 void		*obm_test_cached_page(int);
 #pragma weak obm_test_cached_page
+void		*obm_test_record(int, void *);
+#pragma weak obm_test_record
 /* Also hidden: option M's current placement window (0: none yet). */
 uintptr_t	obm_test_randmap_window(void);
 #pragma weak obm_test_randmap_window
@@ -1148,6 +1150,20 @@ t_double_free_F(void)
 }
 
 /* Default options: caught at the latest when p leaves the delayed list. */
+/*
+ * OBM FIX (#46): this was reported as "canary corrupted", since OBM FIX #40
+ * overwrites the canary of a freed block.  Large enough that not every byte
+ * is filled when it is freed: that gave a hint, "(double free?)".
+ */
+static void
+t_double_free_canary(void)
+{
+	void *p = malloc(200);
+
+	free(p);
+	free(p);
+}
+
 static void
 t_double_free_default(void)
 {
@@ -3909,6 +3925,73 @@ t_static_shrink_guard_fails(void)
 	freezero(q, small + 1);
 }
 
+/*
+ * OBM FIX (#43): a block that kept its pages when it shrank has its canary
+ * in the middle of them.  When it was resized again, to fewer pages than it
+ * had, that canary became data: readable, and so good for a forgery.
+ */
+static void
+t_static_shrink_regrow_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, j, k, same;
+	size_t first[2] = { 2 * pg + 100, 4 * pg + 100 };
+	size_t second[4] = { 3 * pg, 4 * pg, 5 * pg + 10, 6 * pg };
+	unsigned char *p, *q, canary[32];
+
+	for (i = 0; i < 2; i++) {
+		for (j = 0; j < 4; j++) {
+			p = malloc(8 * pg);
+			CHECK(p != NULL);
+			memset(p, 0x11, 8 * pg);
+			obm_test_nomem(-1, 1);
+			q = realloc(p, first[i]);
+			obm_test_nomem(-1, 0);
+			if (q != p)
+				skip("option R is on: realloc() always moves "
+				    "the block");
+			memcpy(canary, p + first[i], sizeof(canary));
+			q = realloc(p, second[j]);
+			CHECK(q != NULL);
+			/* in the page that is closed now, if it shrank */
+			if (second[j] >= first[i] + sizeof(canary)) {
+				same = 0;
+				for (k = 0; k < sizeof(canary); k++)
+					same += q[first[i] + k] == canary[k];
+				CHECK(same < sizeof(canary) / 2);
+			}
+			free(q);
+		}
+	}
+}
+
+/*
+ * OBM FIX (#45): a small allocation that failed left whatever errno the
+ * system had set.
+ */
+static void
+t_static_nomem_errno(void)
+{
+	size_t i, n = 0;
+	void *p;
+
+	free(malloc(1));
+	obm_test_nomem(0, 4);
+	for (i = 0; i < 100000; i++) {
+		errno = 0;
+		p = malloc(100);
+		if (p == NULL) {
+			n++;
+			CHECK(errno == ENOMEM);
+			break;
+		}
+	}
+	errno = 0;
+	p = malloc_conceal(100);
+	CHECK(p == NULL && errno == ENOMEM);
+	obm_test_nomem(-1, 0);
+	CHECK(n == 1);
+}
+
 static void
 t_static_shrink_canary(void)
 {
@@ -3982,6 +4065,99 @@ t_static_munmap_fails(void)
 }
 
 /*
+ * How many pages of the whole system wait to be written to swap; -1 where
+ * that is not known.  Only FreeBSD has this queue.
+ */
+static long
+pages_for_swap(void)
+{
+#if defined(__has_include)
+#if __has_include(<sys/sysctl.h>) && defined(MINCORE_SUPER)
+	unsigned int v = 0;
+	size_t len = sizeof(v);
+
+	if (sysctlbyname("vm.stats.vm.v_laundry_count", &v, &len, NULL,
+	    0) == 0 && len == sizeof(v))
+		return (long)v;
+#endif
+#endif
+	return -1;
+}
+
+/*
+ * How many of these n pages still hold data, as far as the kernel is
+ * concerned.  All were filled with bytes other than 0.  A page given back
+ * reads as 0 at once on some systems.  Others take it when they need memory,
+ * and until then only no longer count it as modified.  FreeBSD's mincore()
+ * says so after MADV_DONTNEED too, but then the page waits to be written to
+ * swap: before is what pages_for_swap() said before the pages were advised.
+ */
+static size_t
+pages_held(const unsigned char *p, size_t n, size_t pg, long before)
+{
+	long now = pages_for_swap();
+	size_t i, held = 0;
+
+	for (i = 0; i < n; i++) {
+#if defined(MINCORE_MODIFIED) && defined(MINCORE_MODIFIED_OTHER)
+		char v = 0;
+
+		if (mincore((void *)(uintptr_t)(p + i * pg), pg, &v) == 0 &&
+		    !(v & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER)))
+			continue;
+#endif
+		if (((const volatile unsigned char *)p)[i * pg + pg - 1] != 0)
+			held++;
+	}
+	if (held == 0 && before >= 0 && now - before > (long)(n / 2))
+		held = (size_t)(now - before);
+	return held;
+}
+
+/*
+ * OBM FIX (#42): pages that could not be unmapped are lost, but their memory
+ * must go back to the system.  MADV_DONTNEED does that on Linux only.
+ */
+static void
+t_static_munmap_fails_memory(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 600, held;
+	unsigned char *p, *q;
+	long before;
+
+	/* more than any cache takes, and enough to stand out in a count */
+	if (n * pg < 16 * 1024 * 1024)
+		n = 16 * 1024 * 1024 / pg;
+	p = malloc(n * pg);
+	CHECK(p != NULL);
+	memset(p, 0x5a, n * pg);
+	CHECK(pages_held(p, n, pg, -1) == n);
+	before = pages_for_swap();
+	obm_test_nomem(-1, 2);
+	free(p);
+	obm_test_nomem(-1, 0);
+	held = pages_held(p, n, pg, before);
+	if (held == 0)
+		return;
+	/* does this system take memory back at all, and show it? */
+	q = mmap(NULL, n * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+	    -1, 0);
+	CHECK(q != MAP_FAILED);
+	memset(q, 0x5a, n * pg);
+	before = pages_for_swap();
+#ifdef MADV_DONTNEED
+	(void)madvise((void *)q, n * pg, MADV_DONTNEED);
+#endif
+#ifdef MADV_FREE
+	(void)madvise((void *)q, n * pg, MADV_FREE);
+#endif
+	if (pages_held(q, n, pg, before) != 0)
+		skip("madvise() gives no memory back here, or does not show it");
+	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held, n);
+	CHECK(held == 0);
+}
+
+/*
  * OBM FIX (#39): in a fork child, freezero() of a block from a pool that
  * was busy at the fork left the contents in memory.
  */
@@ -4017,6 +4193,134 @@ t_static_fork_freezero(void)
 	}
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A chunk_info whose page holds only ones that are in use (free = 0) or only
+ * free ones (1), as obm_test_record() finds them: a page of them is full
+ * after some hundred pages of two chunks each.
+ */
+static void *
+chunk_info_page(int want_free)
+{
+	size_t sz = (size_t)sysconf(_SC_PAGESIZE) / 2 - 100;
+	void *p, *info;
+	int i;
+
+	do
+		CHECK((p = malloc(sz)) != NULL);
+	while (obm_test_record(2, p) != NULL);
+	info = obm_test_record(1, p);
+	if (!want_free)
+		return info;
+	/* the next page of chunks needs a new page of records */
+	do
+		CHECK((p = malloc(sz)) != NULL);
+	while ((info = obm_test_record(2, p)) == NULL);
+	free(p);
+	for (i = 0; i < 2000; i++)	/* until p is no longer delayed */
+		free(malloc(100));
+	return info;
+}
+
+/*
+ * OBM FIX (#44): there, freezero() cleared whatever its caller pointed it
+ * at.  Memory that a pool of the child uses is certainly not a lost block.
+ */
+static void
+t_static_fork_freezero_bogus(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, n = 6 * pg;
+	const char *what[11] = { "a pointer into a live block",
+	    "a size that reaches into a live block",
+	    "a size that wraps around", "a block freed before (small)",
+	    "a block freed before (big)", "a page of chunks",
+	    "the table of regions", "a chunk_info in use",
+	    "a free chunk_info", "the caches' arrays",
+	    "the pool's descriptor" };
+	unsigned char *lost, *p, *big, *chunk;
+	int c, fd[2], status;
+	char msg[200];
+	ssize_t r;
+	pid_t pid;
+
+	lost = malloc(100);
+	CHECK(lost != NULL);
+	for (c = 0; c < 11; c++) {
+		CHECK(pipe(fd) == 0);
+		obm_test_mark_busy(1);
+		pid = fork();
+		obm_test_mark_busy(0);
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			no_core();
+			dup2(fd[1], 2);
+			p = malloc(n);
+			big = malloc(100 * pg);
+			chunk = malloc(200);
+			CHECK(p != NULL && big != NULL && chunk != NULL);
+			memset(p, 0x77, n);
+			switch (c) {
+			case 0:
+				freezero(p + pg, pg);
+				break;
+			case 1:
+				freezero(p - pg, 2 * pg);
+				break;
+			case 2:
+				freezero(lost, SIZE_MAX - 10);
+				break;
+			case 3:
+				freezero(p, n);
+				freezero(p, n);
+				break;
+			case 4:
+				freezero(big, 100 * pg);
+				freezero(big, 100 * pg);
+				break;
+			case 5:
+				freezero((unsigned char *)((uintptr_t)chunk &
+				    ~(uintptr_t)(pg - 1)) - 1, 2);
+				break;
+			case 6:
+				freezero(obm_test_record(0, NULL), 1);
+				break;
+			case 7:
+				freezero(chunk_info_page(0), 1);
+				break;
+			case 8:
+				freezero(chunk_info_page(1), 1);
+				break;
+			case 9:
+				freezero(obm_test_record(3, NULL), 1);
+				break;
+			case 10:
+				freezero(obm_test_record(4, NULL), 1);
+				break;
+			}
+			for (i = 0; i < n; i++)
+				if (c < 2 && p[i] != 0x77)
+					_exit(3);
+			_exit(4);
+		}
+		close(fd[1]);
+		/* the message comes in several pieces */
+		for (i = 0; i < sizeof(msg) - 1; i += (size_t)r) {
+			r = read(fd[0], msg + i, sizeof(msg) - 1 - i);
+			if (r <= 0)
+				break;
+		}
+		msg[i] = '\0';
+		close(fd[0]);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT ||
+		    strstr(msg, "bogus pointer") == NULL) {
+			fprintf(stderr, "%s: status %#x, \"%s\"\n", what[c],
+			    status, msg);
+			failures++;
+		}
+	}
+	CHECK(failures == 0);
 }
 
 /*
@@ -4988,6 +5292,8 @@ static const struct test tests[] = {
 	    "double free" },
 	{ "double_free_default", t_double_free_default,	NULL,	E_ABORT,
 	    "double free" },
+	{ "double_free_C",	t_double_free_canary,	OPT("C"), E_ABORT,
+	    "in free(): double free 0x" },
 	{ "double_free_immediate", t_double_free_immediate, NULL, E_OK, NULL },
 	{ "realloc_after_free",	t_realloc_after_free,	NULL,	E_ABORT,
 	    "realloc of freed pointer" },
@@ -5177,12 +5483,20 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "static_shrink_guard_fails_G", t_static_shrink_guard_fails,
 	    OPT("G"), E_OK, NULL },
+	{ "static_shrink_regrow_canary", t_static_shrink_regrow_canary,
+	    OPT("CG"), E_OK, NULL },
+	{ "static_nomem_errno",	t_static_nomem_errno,	NULL,	E_OK, NULL },
 	{ "static_shrink_canary", t_static_shrink_canary, OPT("CG"), E_ABORT,
 	    "canary corrupted" },
 	{ "static_munmap_fails", t_static_munmap_fails, NULL, E_OK, NULL },
 	{ "static_munmap_fails_CGU", t_static_munmap_fails, OPT("CGU"), E_OK,
 	    NULL },
+	{ "static_munmap_fails_memory", t_static_munmap_fails_memory, NULL,
+	    E_OK, NULL },
 	{ "static_fork_freezero", t_static_fork_freezero, NULL, E_OK, NULL },
+	/* without a page cache the second freezero() finds no memory */
+	{ "static_fork_freezero_bogus", t_static_fork_freezero_bogus, NULL,
+	    E_OK, NULL, "S<" },
 	{ "free_hides_canary",	t_free_hides_canary,	OPT("C"), E_OK, NULL },
 	{ "free_hides_canary_large", t_free_hides_canary_large, OPT("C"),
 	    E_OK, NULL },

@@ -101,6 +101,8 @@ STACK_RANGE = (
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
 #                         calls fail now and then
+SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, roldsz - mopts.malloc_guard);\n'
+               '\t\t\tif (mopts')
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
@@ -303,10 +305,64 @@ MUTANTS = [
      [('\t\t\t\t\tr->req = newsz + 1;\n', '')],
      'static:static_shrink_guard_fails', []),
     ('shrink_failure_shows_canary', 'obsdmalloc.c',
-     [('\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t\t    mopts.malloc_guard);\n\t\t\t\t\tr->req',
-       '\t\t\t\t\tr->req')],
+     [(SHRINK_HIDE, '\t\t\tif (mopts')],
      'static:static_shrink_guard_fails', []),
+    # hidden only if the shrink fails: the canary of an earlier one that
+    # failed stays (OBM FIX #43)
+    ('shrink_shows_old_canary', 'obsdmalloc.c',
+     [(SHRINK_HIDE, '\t\t\tif (mopts'),
+      ('\t\t\t\t\tr->req = newsz + 1;\n',
+       '\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
+       '\t\t\t\t\t    mopts.malloc_guard);\n'
+       '\t\t\t\t\tr->req = newsz + 1;\n')],
+     'static:static_shrink_regrow_canary', []),
+    # what freezero() clears for a lost pool is not looked at (OBM FIX #44)
+    ('fork_freezero_blind', 'obsdmalloc.c',
+     [('\t\tif (overlap(lo, hi, MASK_POINTER(q), len))',
+       '\t\tif (0)')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_wrap', 'obsdmalloc.c',
+     [('\tif (hi < lo)\n\t\treturn 1;\n',
+       '')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_small', 'obsdmalloc.c',
+     [('\t\tfor (j = 0; j < d->smallcache[i].length; j++) {\n\t\t\tif (overlap',
+       '\t\tfor (j = 0; j < 0; j++) {\n\t\t\tif (overlap')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_big', 'obsdmalloc.c',
+     [('\t\tif (overlap(lo, hi, d->bigcache[i].page,',
+       '\t\tif (0 && overlap(lo, hi, d->bigcache[i].page,')],
+     'static:static_fork_freezero_bogus', []),
+    # nor whether it is one of a pool's own records
+    ('fork_freezero_blind_descriptor', 'obsdmalloc.c',
+     [('\tif (overlap(lo, hi, d, sizeof(*d)))',
+       '\tif (0)')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_table', 'obsdmalloc.c',
+     [('\tif (overlap(lo, hi, d->r, d->regions_total * sizeof(*d->r)))',
+       '\tif (0)')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_info', 'obsdmalloc.c',
+     [('\t\t\tinfo = (struct chunk_info *)d->r[i].size;\n\t\t\tif (overlap(',
+       '\t\t\tinfo = (struct chunk_info *)d->r[i].size;\n\t\t\tif (0 && overlap(')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_free_info', 'obsdmalloc.c',
+     [('info != NULL; info = OBM_LIST_NEXT(info, entries)) {\n\t\t\tif (overlap(',
+       'info != NULL; info = OBM_LIST_NEXT(info, entries)) {\n\t\t\tif (0 && overlap(')],
+     'static:static_fork_freezero_bogus', []),
+    ('fork_freezero_blind_arrays', 'obsdmalloc.c',
+     [('\treturn overlap(lo, hi, d->smallcache[0].pages, len);',
+       '\treturn 0;')],
+     'static:static_fork_freezero_bogus', []),
+    ('nomem_errno', 'obsdmalloc.c',
+     [('\t\tif (p == NULL)\t\t/* OBM FIX (#45): was the system\'s */\n'
+       '\t\t\terrno = ENOMEM;\n', '')],
+     'static:static_nomem_errno', []),
+    ('double_free_as_canary', 'obsdmalloc.c',
+     [('\n\t\tif (!mopts.malloc_freecheck)\t\t/* OTTO FIX (#2) */',
+       '\n\t\t(void)find_chunknum(pool, info, p, mopts.chunk_canaries);\n'
+       '\t\tif (!mopts.malloc_freecheck)\t\t/* OTTO FIX (#2) */')],
+     'runner:double_free_C', []),
     ('shrink_failure_no_canary', 'obsdmalloc.c',
      [('\t\t\t\t\t\tfill_canary(p, newsz, roldsz -\n'
        '\t\t\t\t\t\t    mopts.malloc_guard);\n', '\t\t\t\t\t\t;\n')],
@@ -322,6 +378,11 @@ MUTANTS = [
      [('\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (clear > 0)',
        '\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (0)')],
      'static:static_munmap_fails', []),
+    # the memory of pages that could not be unmapped stays in use (#42)
+    ('munmap_failure_keeps_memory', 'obsdmalloc.c',
+     [('\t(void)madvise(p, sz, MADV_DONTNEED);\n', ''),
+      ('\t(void)madvise(p, sz, MADV_FREE);\n', '')],
+     'static:static_munmap_fails_memory', []),
     # a freed block's canary stays readable (OBM FIX #40)
     ('freed_chunk_shows_canary', 'obsdmalloc.c',
      [('\t\t\thide_canary(p, info->bits[info->offset + chunknum], sz);\n',
@@ -333,8 +394,8 @@ MUTANTS = [
      'runner:free_hides_canary_large', []),
     # freezero() in a fork child, of a busy pool's block (OBM FIX #39)
     ('fork_freezero_skips', 'obsdmalloc.c',
-     [('\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (clear &&',
-       '\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (0 &&')],
+     [('\t\t * clear a block of malloc_conceal() here.\n\t\t */\n\t\tif (clear &&',
+       '\t\t * clear a block of malloc_conceal() here.\n\t\t */\n\t\tif (0 &&')],
      'static:static_fork_freezero', []),
     # built with headers older than the kernel (OBM FIX #37)
     ('seal_old_headers', 'obm_port.h',
@@ -773,6 +834,9 @@ NORMAL = {
     'fork_wait_unbounded': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'conceal_madvise': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
+    'munmap_failure_keeps_memory': ('notest', None,
+        'madvise() gives no memory back here, or the system does not show '
+        'it'),
     'pool_rng_nopid': ('notest', None,
         'the system has no fork call that skips the C library\'s fork '
         'handlers'),

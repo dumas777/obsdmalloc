@@ -91,7 +91,7 @@ If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixin
 
 ## make fuzz
 
-28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
+28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. On FreeBSD its size in memory may grow until little is free: the pages it gives back count as its own until the system needs them (swap stays unused). `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
 
 **Runs killed for lack of memory.** With option `M` (random placement, on by default on most systems) the sanitizer's own memory grows for as long as a run lasts. Machines with 4 GB or less, especially with 64 KiB pages, can run out. obsdmalloc's own memory does not grow this way. To finish on such a machine, use shorter runs, or turn `M` off by adding `m` to each option set:
 

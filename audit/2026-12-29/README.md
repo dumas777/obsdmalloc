@@ -2,7 +2,7 @@
 
 **Audited:** branch `hardening-and-speed` at `369c7e5`. Line numbers are from that commit; `62905ea` and `fc79347` after it change only documentation.
 **By:** Claude (Opus 5.6), at the owner's request.
-**Status:** all five findings are fixed on the branch, as OBM 37 to OBM 41 (findings 1 to 5, in that order) in [SECURITY.md](../../SECURITY.md). The text below describes the code as it was audited.
+**Status:** all five findings are fixed on the branch, as OBM 37 to OBM 41 (findings 1 to 5, in that order) in [SECURITY.md](../../SECURITY.md). Those fixes were reviewed in turn, which found one more flaw and three smaller things: [fixes-review.md](fixes-review.md). The text below describes the code as it was audited.
 
 No memory corruption was found in the allocator. The findings are protections that are silently missing or incomplete, and aborts at a kernel limit. All five are also in the code of `master` (`3b143c3`), by reading; none was introduced by this branch.
 
