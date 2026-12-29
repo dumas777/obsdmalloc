@@ -367,8 +367,9 @@ MUTANTS = [
        '\t\t\t\t\treturn MAP_FAILED;')],
      'static:static_open_fails', []),
     ('freeunmap_big', 'obsdmalloc.c',
-     [('\t\tif (mopts.malloc_freeunmap) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))',
-       '\t\tif (0) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))')],
+     [('\t\tif (mopts.malloc_freeunmap) {\n'
+       '\t\t\t/* OBM FIX (#38): as for the small cache, below */\n',
+       '\t\tif (0) {\n')],
      'runner:uaf_big_read_U', []),
     ('opt_U_ignored', 'obsdmalloc.c',
      [("\tcase 'U':\n\t\tmopts.malloc_freeunmap = 1;",
