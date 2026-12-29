@@ -3703,21 +3703,24 @@ t_static_malloc0_nomem(void)
 /*
  * OBM FIX (#36): the results of mprotect() were ignored.  Freeing the last
  * block of a page of malloc(0) opens the page for the cache; when that
- * failed, writing the junk crashed.
+ * failed, writing the junk crashed.  Enough blocks for some twenty pages of
+ * any size: free() holds a few blocks back, and with only one page in each
+ * of the four lists (5000 blocks, 64K pages) they kept every page in use.
  */
 static void
 t_static_malloc0_reopen_fails(void)
 {
-	static void *p[5000];
-	int i;
+	size_t i, n = 5000 * ((size_t)sysconf(_SC_PAGESIZE) / 4096);
+	void **p = malloc(n * sizeof(*p));
 
-	for (i = 0; i < 5000; i++)
+	CHECK(p != NULL);
+	for (i = 0; i < n; i++)
 		CHECK((p[i] = malloc(0)) != NULL);
 	obm_test_nomem(-1, 1);
-	for (i = 0; i < 5000; i++)
+	for (i = 0; i < n; i++)
 		free(p[i]);
 	obm_test_nomem(-1, 0);
-	for (i = 0; i < 5000; i++)
+	for (i = 0; i < n; i++)
 		CHECK((p[i] = malloc(1 + i % 100)) != NULL);
 }
 
