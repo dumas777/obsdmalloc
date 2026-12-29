@@ -44,12 +44,13 @@ def verdicts(names, mutants=None):
 
 
 @contextlib.contextmanager
-def hidden(*macros):
-    """Compile everything as on a system that lacks these macros."""
+def hidden(*macros, then=''):
+    """Compile everything as on a system that lacks these macros; then is
+    C to add after that."""
     os.makedirs(mutate.OUT, exist_ok=True)
     h = os.path.join(mutate.OUT, 'hide.h')
     with open(h, 'w') as f:
-        f.write(HIDE + ''.join('#undef %s\n' % m for m in macros))
+        f.write(HIDE + ''.join('#undef %s\n' % m for m in macros) + then)
     old = mutate.CC
     mutate.CC = old + ['-include', h]
     try:
@@ -94,7 +95,11 @@ class Verdicts(unittest.TestCase):
                          len(names.split()), out)
 
     def test_no_sealing(self):
-        with hidden('SYS_mseal', 'PROT_MAX'):
+        # Without the headers' number the library uses its own (OBM FIX
+        # #37), so on Linux: a kernel that does not have the call.
+        with hidden('SYS_mseal', 'PROT_MAX',
+                    then='#ifdef __linux__\n#define SYS_mseal (-1)\n'
+                         '#endif\n'):
             self.normal('seal_options_off seal_block_off')
 
     def test_no_wipe_on_fork(self):

@@ -251,13 +251,93 @@ MUTANTS = [
      [('\tif (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {',
        '\tif (0) {')],
      'runner:uaf_large_read_U', []),
-    ('freeunmap_big', 'obsdmalloc.c',
-     [('\t\tif (mopts.malloc_freeunmap) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))',
-       '\t\tif (0) {\n\t\t\tif (mprotect(p, sz, PROT_NONE))')],
-     'runner:uaf_big_read_U', []),
+    # a freed block's guard page is opened, as before 2026-12-28
+    ('guard_open_in_cache', 'obsdmalloc.c',
+     [('\t\t/* the guard page stays closed, see open_size() */\n',
+       '\t\tif (mopts.malloc_guard && !mopts.malloc_freeunmap)\n'
+       '\t\t\tmprotect((char *)p + PAGEROUND(sz) - mopts.malloc_guard,\n'
+       '\t\t\t    mopts.malloc_guard, PROT_READ | PROT_WRITE);\n')],
+     'runner:guard_closed_in_cache', []),
+    # the program's bytes stay in a guard page made by shrinking a block
+    ('guard_shrink_keeps_data', 'obsdmalloc.c',
+     [('\t\t\t\tmemset(guard, 0, mopts.malloc_guard);\n', '')],
+     'runner:guard_shrink_cleared', []),
+    # with U and full junk, the caller of map() must fill a reused block
+    ('reuse_unjunked', 'obsdmalloc.c',
+     [('\t\t\t\telse\n\t\t\t\t\tmemset(p, SOME_JUNK,\n'
+       '\t\t\t\t\t    psz - mopts.malloc_guard);\n', '')],
+     'runner:reuse_all_junk_UJ', []),
+    ('reuse_unjunked_aligned', 'obsdmalloc.c',
+     [('\t\telse\n\t\t\tmemset(p, SOME_JUNK, psz - mopts.malloc_guard);\n',
+       '')],
+     'runner:reuse_all_junk_UJ', []),
+    # full junk is checked only as far as the default one reaches
+    ('junk2_checked_as_1', 'obsdmalloc.c',
+     [('\tif (pool->malloc_junk == 1) {\n\t\tif (sz > MALLOC_PAGESIZE',
+       '\tif (1) {\n\t\tif (sz > MALLOC_PAGESIZE')],
+     'runner:uaf_write_JJ', []),
     # mprotect() can fail (OBM FIX #35, #36): junk written to the closed
     # page of malloc(0); a block that stays open in the cache; one that is
     # returned closed; spare pages that stay open
+    # at the limit on mappings (OBM FIX #38): aborts, a block without its
+    # guard page, a shrunk one that keeps its old size, secrets left behind
+    ('guard_failure_aborts', 'obsdmalloc.c',
+     [('\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n',
+       '\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n'
+       '\t\t\twrterror(pool, "mprotect");\n')],
+     'static:static_guard_fails', []),
+    ('guard_failure_ignored', 'obsdmalloc.c',
+     [('\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n',
+       '\t\t    mopts.malloc_guard, PROT_NONE) > 0) || '
+       'insert(pool, p, sz)) {\n')],
+     'static:static_guard_fails', []),
+    ('guard_failure_ignored_aligned', 'obsdmalloc.c',
+     [('\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n'
+       '\t\tunmap',
+       '\t    mopts.malloc_guard, PROT_NONE) > 0) || insert(pool, p, sz)) {\n'
+       '\t\tunmap')],
+     'static:static_guard_fails', []),
+    ('shrink_failure_forgets_size', 'obsdmalloc.c',
+     [('\t\t\t\t\tr->req = newsz + 1;\n', '')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_shows_canary', 'obsdmalloc.c',
+     [('\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
+       '\t\t\t\t\t    mopts.malloc_guard);\n\t\t\t\t\tr->req',
+       '\t\t\t\t\tr->req')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_no_canary', 'obsdmalloc.c',
+     [('\t\t\t\t\t\tfill_canary(p, newsz, roldsz -\n'
+       '\t\t\t\t\t\t    mopts.malloc_guard);\n', '\t\t\t\t\t\t;\n')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_recalloc', 'obsdmalloc.c',
+     [('\t\tif (r->req != oldsize + 1 &&\n\t\t    sz', '\t\tif (sz')],
+     'static:static_shrink_guard_fails_G', []),
+    ('munmap_failure_aborts', 'obsdmalloc.c',
+     [('\tif (errno != ENOMEM)\n\t\twrterror(d, "munmap %p", p);',
+       '\twrterror(d, "munmap %p", p);')],
+     'static:static_munmap_fails', []),
+    ('munmap_failure_not_cleared', 'obsdmalloc.c',
+     [('\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (clear > 0)',
+       '\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (0)')],
+     'static:static_munmap_fails', []),
+    # a freed block's canary stays readable (OBM FIX #40)
+    ('freed_chunk_shows_canary', 'obsdmalloc.c',
+     [('\t\t\thide_canary(p, info->bits[info->offset + chunknum], sz);\n',
+       '\t\t\t;\n')],
+     'runner:free_hides_canary', []),
+    ('freed_large_shows_canary', 'obsdmalloc.c',
+     [('\t\t\t\thide_canary(p, REQSIZE(r, sz),\n'
+       '\t\t\t\t    PAGEROUND(sz - mopts.malloc_guard));\n', '')],
+     'runner:free_hides_canary_large', []),
+    # freezero() in a fork child, of a busy pool's block (OBM FIX #39)
+    ('fork_freezero_skips', 'obsdmalloc.c',
+     [('\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (clear &&',
+       '\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (0 &&')],
+     'static:static_fork_freezero', []),
+    # built with headers older than the kernel (OBM FIX #37)
+    ('seal_old_headers', 'obm_port.h',
+     [('#define SYS_mseal\t462\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB', '-DOBM_TEST_UNKNOWN_OS']),
     ('malloc0_nomem_junks', 'obsdmalloc.c',
      [('\tif (bucket == 0)\n\t\tunmap_malloc0_page(d, pp);',
        '\tif (0)\n\t\tunmap_malloc0_page(d, pp);')],
@@ -275,17 +355,22 @@ MUTANTS = [
        '\t\t\t\t    mprotect(p, rest, PROT_NONE) > 0) {')],
      'static:static_close_fails_fresh', []),
     ('open_failure_ignored_small', 'obsdmalloc.c',
-     [('\t\t\t    mprotect(p, sz, PROT_READ | PROT_WRITE))\n'
+     [('\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE))\n'
        '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->',
-       '\t\t\t    mprotect(p, sz, PROT_READ | PROT_WRITE) > 0)\n'
+       '\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE) > 0)\n'
        '\t\t\t\treturn MAP_FAILED;\n\t\t\tcache->')],
      'static:static_open_fails', []),
     ('open_failure_ignored_big', 'obsdmalloc.c',
-     [('\t\t\t\t    mprotect(p, sz, PROT_READ | PROT_WRITE))\n'
+     [('\t\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE))\n'
        '\t\t\t\t\treturn MAP_FAILED;',
-       '\t\t\t\t    mprotect(p, sz, PROT_READ | PROT_WRITE) > 0)\n'
+       '\t\t\t\t    mprotect(p, osz, PROT_READ | PROT_WRITE) > 0)\n'
        '\t\t\t\t\treturn MAP_FAILED;')],
      'static:static_open_fails', []),
+    ('freeunmap_big', 'obsdmalloc.c',
+     [('\t\tif (mopts.malloc_freeunmap) {\n'
+       '\t\t\t/* OBM FIX (#38): as for the small cache, below */\n',
+       '\t\tif (0) {\n')],
+     'runner:uaf_big_read_U', []),
     ('opt_U_ignored', 'obsdmalloc.c',
      [("\tcase 'U':\n\t\tmopts.malloc_freeunmap = 1;",
        "\tcase 'U':\n\t\t;")],
@@ -303,6 +388,14 @@ MUTANTS = [
     ('conf_unreadable_silent', 'obsdmalloc.c',
      [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
        '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+    # ... nor one that is not trusted, nor the end of a long line (OBM FIX
+    # #41)
+    ('conf_untrusted_silent', 'obsdmalloc.c',
+     [('\t\tobm_errf("%s: %s is not a regular file',
+       '\t\tif (0) obm_errf("%s: %s is not a regular file')], 'conf', []),
+    ('conf_cut_silent', 'obsdmalloc.c',
+     [('\t\tobm_errf("%s: %s: the line is too long',
+       '\t\tif (0) obm_errf("%s: %s: the line is too long')], 'conf', []),
     # ... but a missing one, also behind a file on its path, says nothing
     ('conf_notdir_warns', 'obsdmalloc.c',
      [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n',
@@ -351,6 +444,31 @@ MUTANTS = [
     ('seal_block_off', 'obsdmalloc.c',
      [('\t\tobm_seal_guarded(p, obm_pool_block_len);\n', '')],
      'static:static_sealed', []),
+    ('seal_reservoir_off', 'obsdmalloc.c',
+     [('\tobm_seal_guarded(p, sz + 2 * MALLOC_PAGESIZE);\t/* OBM FIX (#31) */\n',
+       '')],
+     'static:static_sealed', []),
+    # guard pages are sealed, but not what lies between them
+    ('seal_inside_off', 'obsdmalloc.c',
+     [('\tobm_seal(p + MALLOC_PAGESIZE, len - 2 * MALLOC_PAGESIZE,\n'
+       '\t    PROT_READ | PROT_WRITE);\n', '')],
+     'static:static_sealed', []),
+    ('seal_caches_off', 'obsdmalloc.c',
+     [('\t\t\tobm_seal(p, sz, PROT_READ | PROT_WRITE);\n', '')],
+     'static:static_sealed', []),
+    ('seal_library_off', 'obsdmalloc.c',
+     [('\tif (obm_is_ready())\n\t\tobm_seal_library();\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB']),
+    # the library's data up to the options page stays open
+    ('seal_library_data_gap', 'obsdmalloc.c',
+     [('\t\tif (lo < o)\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB']),
+    # every library and the program itself are sealed, not only this one
+    ('seal_library_all', 'obsdmalloc.c',
+     [('\tif (!mine)\n\t\treturn 0;\t\t\t/* the next object */\n', ''),
+      ('\t\tobm_seal_range(lo, hi, prot);\n\t}\n\treturn 1;',
+       '\t\tobm_seal_range(lo, hi, prot);\n\t}\n\treturn 0;')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB']),
     ('fork_reset_no_wipe', 'obsdmalloc.c',
      [('\t\tmemset(d, 0, sizeof(*d));\n', '')],
      'static:static_fork_busy_pool_free', []),
@@ -361,6 +479,50 @@ MUTANTS = [
     ('fork_child_seals', 'obsdmalloc.c',
      [('\tobm_seal_off = 1;\t\t/* see obm_seal() */\n', '')],
      'static:static_fork_no_seal', []),
+    # which threads share a pool (OBM FIX #32): sequential again; one
+    # order for every process; the parent's order in fork children; a pool
+    # picked by chance alone (unevenly)
+    ('thread_pools_sequential', 'obsdmalloc.c',
+     [('\treturn 1 + order[seq % n];', '\treturn 1 + seq % n;')],
+     'static:static_thread_pools', []),
+    ('thread_pools_fixed_key', 'obsdmalloc.c',
+     [('\tx = obm_mix64(key ^ obm_mix64(', '\tx = obm_mix64(1 ^ obm_mix64(')],
+     'static:static_thread_pools_differ', []),
+    ('fork_keeps_thread_key', 'obsdmalloc.c',
+     [('#define obm_pool_key\t(mopts.reservoir[1].thread_key)',
+       'static _Atomic uint64_t obm_pool_key;')],
+     'static:static_fork_thread_pools', []),
+    ('thread_pools_uneven', 'obsdmalloc.c',
+     [('\treturn 1 + order[seq % n];', '\treturn 1 + (x ^ seq * 5) % n;')],
+     'static:static_thread_pools', []),
+    # which free chunk malloc() returns: always the lowest of its group,
+    # or always from the page's first group with one
+    ('chunk_lowest_first', 'obsdmalloc.c',
+     [('\tbits = *lp & (~0U << j);\n', '\tbits = *lp;\n')],
+     'runner:chunk_choice_random', []),
+    ('chunk_first_group', 'obsdmalloc.c',
+     [('\ti /= MALLOC_BITS;\n\tlp = &bp->bits[i];\n',
+       '\ti = 0;\n\tlp = &bp->bits[i];\n')],
+     'runner:chunk_choice_random', []),
+    # the table of pages and large blocks gets three quarters full
+    ('table_fuller', 'obsdmalloc.c',
+     [('\tif (d->regions_free * 2 < d->regions_total',
+       '\tif (d->regions_free * 4 < d->regions_total')],
+     'static:static_table_half_full', []),
+    # a thread's pool number is used unchecked
+    ('thread_pool_unchecked', 'obsdmalloc.c',
+     [('\tif (n >= mopts.malloc_mutexes)\t\t/* overwritten */',
+       '\tif (0)')],
+     'static:static_thread_pool_range', []),
+    # another thread's block: only the first pool is searched; where the
+    # last one was found is not remembered
+    ('findpool_one_pool', 'obsdmalloc.c',
+     [('\t\tfor (i = 0; i < mopts.malloc_mutexes; i++) {\n\t\t\tu_int j = (start',
+       '\t\tfor (i = 0; i < 2; i++) {\n\t\t\tu_int j = (start')],
+     'static:static_findpool_last', []),
+    ('findpool_forgets', 'obsdmalloc.c',
+     [('\t\t\t\tobm_tset(obm_last_found, j);\n', '')],
+     'static:static_findpool_last', []),
     ('fork_keeps_window', 'obsdmalloc.c',
      [('\tatomic_store_explicit(&obm_rwin, 0, memory_order_relaxed);\n', '')],
      'static:static_fork_new_window', []),
@@ -602,6 +764,20 @@ NORMAL = {
         'handlers'),
     'seal_options_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_block_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_reservoir_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_inside_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_caches_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_library_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_old_headers': ('probe', lambda: no_mseal(),
+        'the kernel has no mseal(2), or a sandbox refuses it, so there is '
+        'no number to know'),
+    'seal_library_all': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_library_data_gap': (
+        'unreached',
+        [('\t\tif (lo < o)\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n',
+          '\t\tif (lo < o) {\n\t\t\tobm_seal((void *)lo, o - lo, prot);\n'
+          '\t\t\tif (!obm_seal_off)\n\t\t\t\tabort();\n\t\t}\n')],
+        SEAL_REASON + ', or the library has no data before its options page'),
     'wipe_on_fork_off': ('unreached',
         [('#if defined(OBM_RANDOM_FALLBACK)\n\t(void)p;',
           '#if defined(MADV_WIPEONFORK) || defined(INHERIT_ZERO) || \\\n'
@@ -699,6 +875,28 @@ def relock_refused(flags=()):
 
 def kernel_scatters():
     return probe('probe_scatter', SCATTER_C) == 0
+
+
+MSEAL_C = '''
+#include <sys/mman.h>
+#include <unistd.h>
+int
+main(void)
+{
+#ifdef __linux__
+	long pg = sysconf(_SC_PAGESIZE);
+	void *p = mmap(0, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	return p != MAP_FAILED && syscall(462, p, pg, 0) == 0;
+#else
+	return 0;
+#endif
+}
+'''
+
+
+def no_mseal():
+    return probe('probe_mseal', MSEAL_C) == 0
 
 
 def early_abort_exits():
@@ -921,7 +1119,15 @@ def check(name, path, edits, how, extra):
         sh(shlex.split(os.environ.get('AR', 'ar')) + ['rcs', a] + objs)
         return run(['sh', 'tests/check_build.sh', shared(name, objs), a, '0']) != 0
     if how == 'exports':
-        return run(['sh', 'tests/check_exports.sh', shared(name, objs)]) != 0
+        # shared() uses no export list, so that visibility is what is
+        # tested.  What the toolchain adds to every library then shows too
+        # (clang on Solaris and illumos: __xpg4, __xpg6, _lib_version).
+        src = os.path.join(OUT, name + '-empty.c')
+        write_file(src, 'typedef int obm_empty;\n')
+        empty = os.path.join(OUT, 'lib%s-empty.so' % name)
+        sh(CC + ['-shared', '-fPIC', '-o', empty, src])
+        return run(['sh', 'tests/check_exports.sh', shared(name, objs),
+                    'check_exports', empty]) != 0
     if how == 'env_failclosed':
         return run(['sh', 'tests/check_env_failclosed.sh',
                     os.path.join(REPO, 'libobsdmalloc.so'),

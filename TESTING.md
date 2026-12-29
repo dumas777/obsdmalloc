@@ -21,6 +21,11 @@ What `make test`, `make mutate` and `make fuzz` print, and which odd-looking res
 - `make mutate` needs Python 3. If it has no plain `python3` name: `make mutate PYTHON=python3.12`.
 - `make test` takes about 5 minutes on a PC, and up to half an hour on small boards and virtual machines.
 - When you change compilers, run `make clean` first. Otherwise the old compiler's programs are tested again.
+- If obsdmalloc is already installed for every program (a line in `/etc/ld.so.preload`), that copy is loaded into the tests too: `env_options_failclosed` then fails, and gcc's AddressSanitizer may not start. On Linux this hides it from one command, without root (you appear to be root there, so `conf_unreadable_warns` is skipped):
+
+  ```sh
+  unshare -r -m sh -c 'mount --bind /dev/null /etc/ld.so.preload && exec make gnu-test'
+  ```
 
 ## make test
 
@@ -32,7 +37,9 @@ No test is expected to fail on any supported system. These are normal:
 - **`skipped (32-bit ls)`** and the like: illumos ships some programs as 32-bit, and a 64-bit library cannot be loaded into them.
 - **`run without it skipped`** (address randomisation): the system cannot turn it off for a single program, or a sandbox forbids it.
 - **`conceal_nodump skipped (core dumps are off ...)`** or **`(the system wrote no core file ...)`**: on DragonFly BSD and Solaris this test has to write a core file and search it. `ulimit -c unlimited` allows it, unless the system's own settings forbid core files or send them elsewhere.
-- **`static_sealed skipped (obsdmalloc cannot seal memory here ...)`:** obsdmalloc locks its settings in memory with Linux 6.10's `mseal` or FreeBSD's `PROT_MAX`. Other systems have neither, and a sandbox or container may refuse the first.
+- **`static_sealed` and `library_sealed skipped (obsdmalloc cannot seal memory here ...)`:** obsdmalloc locks its settings and its own code in memory with Linux 6.10's `mseal` or FreeBSD's `PROT_MAX`. Other systems have neither, and a sandbox or container may refuse the first.
+- **`library_sealed skipped (linked into the program ...)`**: only the shared library seals its own code; this run has it linked into the test program.
+- **`check_branch_protection ok (only within the library ...)`**: the library is built with the processor's branch protection, but the processor uses it only for files marked for it, and the linker marks a file only if the C library's start-up files are marked too. Your distribution's are not (Debian 13's on x86_64, for example), so nothing linked there is. **`skipped (this compiler has no branch protection ...)`**: compilers have it for x86_64 and aarch64 only. **`skipped (this compiler accepts ..., but makes no landing pads)`**: NetBSD 11.1's own gcc takes the option and does nothing with it, in any program. clang does it there.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
@@ -45,6 +52,10 @@ LD_PRELOAD=$PWD/tests/libobm_test.so ./tests/obmtest -t few_pools
 ```
 
 For a `static_*` test: `OBM_TEST_STATIC=1 ./tests/obmtest_static -t <name>`. If it still runs out of time, report it.
+
+With 64 KiB pages, `guard_after_reuse_GUJ` needs 1.2 GB of memory. Several runs at once on a small machine can fail it, with signal 14 or 9.
+
+**`fork_threads` on NetBSD** can fail this way now and then on any machine: NetBSD 11.1's dynamic linker can leave its lock held in the child of a `fork()`, whichever malloc is used ([PR 49816](https://gnats.netbsd.org/49816)). To tell it from a real failure, run the test again with `LD_BIND_NOW=1` in front, which avoids the bug. It must pass then.
 
 ## make mutate
 
@@ -59,15 +70,18 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | System | Not caught, normally |
 |---|---|
 | Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
-| Linux before 6.10, or a sandbox or container that refuses `mseal` | `seal_options_off`, `seal_block_off` |
-| Linux riscv64 (Sv39) | `randmap_above_cap` |
-| FreeBSD, MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
-| NetBSD | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `randmap_stack_in_range` |
-| DragonFly BSD | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_stack_in_range`, `randmap_data_in_range` |
-| Solaris 11.4 | `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `recursion` |
-| illumos | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `recursion` |
-| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, `seal_options_off`, `seal_block_off`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
+| Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants, `seal_old_headers` |
+| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
+| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| NetBSD | `conceal_madvise`, the eight sealing mutants, `seal_old_headers` |
+| DragonFly BSD | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| Solaris 11.4 | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
+| illumos | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `recursion` |
+| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
+| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
+
+The eight sealing mutants are `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 
@@ -95,10 +109,24 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
+| Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
+| FreeBSD arm64 with gcc | Ports gcc has no sanitizers there (`cannot find -lasan`). Use clang. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
 | NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
-| Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. |
-| illumos (OpenIndiana, OmniOS) | The packaged compilers have no sanitizer runtimes. |
+| Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. See below. |
+| illumos (OpenIndiana, OmniOS), DragonFly BSD, GNU/Hurd | The packaged compilers have no sanitizer runtimes. See below. |
+
+**Without any sanitizer runtime.** UndefinedBehaviorSanitizer alone can stop the program at the first error instead of printing a report, and then needs no library. The fuzzer's own checks and the allocator's run as usual; what is missing is AddressSanitizer. Add your system's `CC`, `CXX`, `AR` and `NM`:
+
+```sh
+make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer"
+```
+
+On OpenIndiana, clang links the fuzzer with gcc's `libssp.so.0`, which the dynamic linker does not find by itself. Every run is then killed at once, and the message about a lack of memory is wrong. Name its directory first:
+
+```sh
+LD_LIBRARY_PATH_64=$(dirname "$(gcc -m64 -print-file-name=libssp.so.0)"); export LD_LIBRARY_PATH_64
+```
 
 gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.

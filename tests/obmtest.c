@@ -25,6 +25,11 @@
 #include <time.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
+#if defined(__has_include)
+#if __has_include(<link.h>)
+#include <link.h>		/* dl_iterate_phdr() */
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -93,6 +98,18 @@ unsigned long	obm_test_random_refills(void);
  */
 int		obm_test_pool_layout(int, uintptr_t *);
 #pragma weak obm_test_pool_layout
+/* Also hidden: the pool this thread allocates from (1 and up). */
+int		obm_test_thread_pool(void);
+#pragma weak obm_test_thread_pool
+/* Also hidden: overwrite this thread's pool number, as corruption might. */
+void		obm_test_set_thread_pool(unsigned);
+#pragma weak obm_test_set_thread_pool
+/*
+ * Also hidden: how many pools findpool() has looked into so far for blocks
+ * that were not in the calling thread's own.
+ */
+long		obm_test_pools_searched(void);
+#pragma weak obm_test_pools_searched
 /* Also hidden: overwrite pool i's lock index, as heap corruption might. */
 void		obm_test_set_pool_index(int, int);
 #pragma weak obm_test_set_pool_index
@@ -108,19 +125,29 @@ void		obm_test_lock_pool(void);
 void		obm_test_randmap_fail(int);
 #pragma weak obm_test_randmap_fail
 /*
- * Also hidden: what the library seals, out[0..3]: the options page and
- * its length, the block of pool descriptors (guard pages included) and
- * its length.
- */
-void		obm_test_sealed_areas(uintptr_t *);
-#pragma weak obm_test_sealed_areas
-/*
  * Also hidden: the library's next n mappings succeed and the ones after
- * them fail (n < 0: none does), and its every mprotect() fails (1) or not
- * (0), as when memory or the number of mappings runs out.
+ * them fail (n < 0: none does), and its every mprotect() (1), munmap() (2)
+ * or both (3) fail or not (0), as when memory or mappings run out.
  */
 void		obm_test_nomem(long, int);
 #pragma weak obm_test_nomem
+/*
+ * Also hidden: what the library seals, out[0..5]: the options page and
+ * its length, the block of pool descriptors (guard pages included) and
+ * its length, the pools' random state (the same); and out[6], the size of
+ * one pool's random state.
+ */
+void		obm_test_sealed_areas(uintptr_t *);
+#pragma weak obm_test_sealed_areas
+/* Also hidden: where pool i's cache arrays start, NULL if it has none. */
+void		*obm_test_cache_arrays(unsigned);
+#pragma weak obm_test_cache_arrays
+/*
+ * Also hidden: the slots in this thread's table of pages and large blocks,
+ * out[0], and how many of them are free, out[1].
+ */
+void		obm_test_table(size_t *);
+#pragma weak obm_test_table
 /*
  * Also hidden: page i of this thread's cache of single pages, NULL when it
  * holds no more than i.
@@ -208,6 +235,26 @@ check_fill(const unsigned char *p, size_t n, unsigned seed)
 		if (p[i] != (unsigned char)(seed + i * 31))
 			return 0;
 	return 1;
+}
+
+/* Does an access to p fault?  Tried in a child. */
+static int
+faults(volatile char *p)
+{
+	int status;
+	pid_t pid = fork();
+
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		no_core();
+		signal(SIGSEGV, SIG_DFL);
+		signal(SIGBUS, SIG_DFL);
+		p[0] = p[0];
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV ||
+	    WTERMSIG(status) == SIGBUS);
 }
 
 /*
@@ -354,6 +401,51 @@ t_many_live(void)
 		CHECK(check_fill(v[i], sz, (unsigned)i));
 		free(v[i]);
 	}
+}
+
+/*
+ * Which free chunk of a page malloc() returns is random: nobody can tell
+ * where the next block will be.  The free chunks are found in groups of 16
+ * (MALLOC_BITS): both the first group used on a page, and the first chunk
+ * used of a group, must differ.  By chance, 1 in 16 would be the lowest.
+ */
+static void
+t_chunk_choice_random(void)
+{
+	enum { GROUP = 16, PAGES = 24, CHUNK = 16 };
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), ngroups, i, c;
+	static uintptr_t page[2 * PAGES];
+	unsigned char *seen;
+	int n = 0, k, groups = 0, low_chunk = 0, low_group = 0;
+
+	ngroups = pg / CHUNK / GROUP;
+	seen = calloc(2 * PAGES, ngroups);
+	CHECK(seen != NULL);
+	for (i = 0; i < PAGES * (pg / CHUNK); i++) {
+		uintptr_t p = (uintptr_t)malloc(CHUNK);
+
+		CHECK(p != 0);
+		for (k = 0; k < n; k++)
+			if (page[k] == (p & ~(pg - 1)))
+				break;
+		c = (p & (pg - 1)) / CHUNK;
+		if (k == n) {
+			if (n == 2 * PAGES)
+				break;
+			page[n++] = p & ~(pg - 1);
+			low_group += c / GROUP == 0;
+		}
+		if (!seen[k * ngroups + c / GROUP]) {
+			seen[k * ngroups + c / GROUP] = 1;
+			groups++;
+			low_chunk += c % GROUP == 0;
+		}
+	}
+	if (low_chunk >= groups / 2 || low_group >= n / 2)
+		fprintf(stderr, "the lowest chunk came first in %d of %d "
+		    "groups, the lowest group in %d of %d pages\n", low_chunk,
+		    groups, low_group, n);
+	CHECK(n >= PAGES / 2 && low_chunk < groups / 2 && low_group < n / 2);
 }
 
 static void
@@ -1529,6 +1621,129 @@ t_guard_page(void)
 
 	p[65535] = 1;
 	p[65536] = 1;		/* must fault: guard page */
+}
+
+/*
+ * The guard page of a freed block stays closed while the block is in the
+ * page cache, small or big: until 2026-12-28 it was opened for as long as
+ * the block was there.
+ */
+static void
+t_guard_closed_in_cache(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t n[] = { 1, 3, 40 }, i;
+	char *p;
+
+	for (i = 0; i < 3; i++) {
+		p = malloc(n[i] * pg);
+		CHECK(p != NULL && faults(p + n[i] * pg));
+		memset(p, 1, n[i] * pg);
+		free(p);
+		CHECK(faults(p + n[i] * pg));
+	}
+}
+
+/*
+ * ... and is closed whenever a block is used, wherever it came from: new
+ * memory, the cache, the library's own old tables (which have no guard page
+ * and go to the cache too), or a block cut to an alignment.  All of the
+ * block itself must be usable, and calloc()'s zeroed.
+ */
+static void
+t_guard_after_reuse(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n, i;
+	static void *small[20000];
+	char *p;
+	int round;
+
+	for (i = 0; i < 20000; i++)	/* the tables grow, several times */
+		CHECK((small[i] = malloc(pg)) != NULL);
+	for (i = 0; i < 20000; i++)
+		free(small[i]);
+	for (round = 0; round < 3; round++)
+		for (n = 1; n <= 63; n = 2 * n + 1) {
+			p = round == 0 ? malloc(n * pg) :
+			    round == 1 ? calloc(n, pg) : NULL;
+			if (round == 2)
+				CHECK(posix_memalign((void **)&p, 4 * pg,
+				    n * pg) == 0);
+			CHECK(p != NULL);
+			if (round == 1)
+				for (i = 0; i < n * pg; i++)
+					CHECK(p[i] == 0);
+			memset(p, 1, n * pg);
+			CHECK(faults(p + n * pg));
+			free(p);
+		}
+}
+
+/*
+ * When realloc() shrinks a block in place, the page after the new end
+ * becomes its guard page.  The program's old bytes in it must go: the page
+ * stays closed until the block is unmapped, so nothing overwrites them.
+ */
+static void
+t_guard_shrink_cleared(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i;
+	char *p = malloc(8 * pg), *q;
+
+	CHECK(p != NULL);
+	memset(p, 'S', 8 * pg);
+	q = realloc(p, 5 * pg);
+	CHECK(q != NULL);
+	if (q != p)
+		skip("realloc() does not shrink in place here");
+	CHECK(faults(q + 5 * pg));
+	CHECK(mprotect(q + 5 * pg, pg, PROT_READ | PROT_WRITE) == 0);
+	for (i = 0; i < pg; i++)
+		CHECK(q[5 * pg + i] != 'S');
+	for (i = 0; i < 5 * pg; i++)
+		CHECK(q[i] == 'S');
+}
+
+/*
+ * With option U and full junk (J), a reused block holds only the junk of
+ * new memory (0xdb), all of it: nothing of what was there before.  The page
+ * cache no longer fills such a block itself, since its caller does.
+ */
+static void
+t_reuse_all_junk(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n[] = { 1, 3, 40 }, i, j;
+	unsigned char *p;
+	int round;
+
+	for (round = 0; round < 6; round++)
+		for (i = 0; i < 3; i++) {
+			if (round % 2 == 0)
+				p = malloc(n[i] * pg);
+			else
+				CHECK(posix_memalign((void **)&p, 2 * pg,
+				    n[i] * pg) == 0);
+			CHECK(p != NULL);
+			for (j = 0; j < n[i] * pg; j++)
+				CHECK(p[j] == 0xdb);
+			memset(p, 'S', n[i] * pg);
+			free(p);
+		}
+}
+
+/* With JJ the junk covers a freed block to its last byte, and is checked. */
+static void
+t_uaf_write_JJ(void)
+{
+	size_t sz = 40 * (size_t)sysconf(_SC_PAGESIZE);
+	char *p = malloc(sz);
+	int i;
+
+	CHECK(p != NULL);
+	free(p);
+	p[sz - 1] = 1;
+	for (i = 0; i < 64; i++)
+		(void)malloc(sz);
 }
 
 /* ----------------------------------------------------------- options */
@@ -2753,6 +2968,15 @@ t_static_randmap_range(void)
 }
 
 /*
+ * The test's own number for mseal(2), so that a library built with headers
+ * that lack it fails here instead of being excused (OBM FIX #37).
+ */
+#if defined(__linux__) && !defined(SYS_mseal) && !defined(__alpha__) && \
+    !defined(__mips__) && !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#endif
+
+/*
  * Can this kernel lock a mapping's protection for good?  Asked of a
  * scratch mapping, independently of the library: Linux 6.10+ mseal(2),
  * FreeBSD's PROT_MAX.  0: the library cannot either, nothing to check.
@@ -2793,36 +3017,232 @@ kernel_can_seal(void)
  * or the guard pages accessible.  Here: mseal(2) on Linux 6.10+,
  * PROT_MAX on FreeBSD.  Before, read-only was only PROT_READ, which any
  * code that could call mprotect() could undo.
+ *
+ * The pools' random bytes are in OpenBSD's descriptors, so in immutable
+ * memory; here they have a mapping of their own (OBM FIX #5), whose guard
+ * pages could still be opened until 2026-12-28 (OBM FIX #31).
  */
+/*
+ * Can the protection of the page at p, now has, still be changed?  Linux's
+ * mseal(2) refuses every mprotect(), even one that changes nothing.
+ * FreeBSD's PROT_MAX refuses only a right the page may never get: ask for
+ * the one it lacks, without the other of the two, since a system may forbid
+ * memory that is both writable and executable whether it is sealed or not
+ * (until 2026-12-28 these tests then showed nothing).  Put back at once, so
+ * that a failing test does not crash.
+ */
+static int
+page_opens(uintptr_t p, int has)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *page = (void *)(p & ~((uintptr_t)pg - 1));
+	int ask = has;
+
+#if !defined(SYS_mseal)
+	ask = PROT_READ | ((has & PROT_WRITE) ? PROT_EXEC : PROT_WRITE);
+#endif
+	if (mprotect(page, pg, ask) != 0)
+		return 0;
+	(void)mprotect(page, pg, has);
+	return 1;
+}
+
+static int
+rw_page_opens(uintptr_t p, const char *what)
+{
+	if (!page_opens(p, PROT_READ | PROT_WRITE))
+		return 0;
+	fprintf(stderr, "the %s can still be changed by mprotect()\n", what);
+	return 1;
+}
+
 static void
 check_sealed(void)
 {
-	uintptr_t a[4];
+	uintptr_t a[7];
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int i;
 
 	obm_test_sealed_areas(a);
-	CHECK(a[0] != 0 && a[2] != 0);
+	CHECK(a[0] != 0 && a[2] != 0 && a[4] != 0);
 	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
 		fprintf(stderr, "options page made writable again\n");
 	CHECK(mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) != 0);
 	/*
-	 * the first and last guard pages of the pool block can never be
-	 * made writable (FreeBSD's PROT_MAX cannot say "no access", so
-	 * there they may become readable at most)
+	 * the first and last guard pages of the pool block and of the random
+	 * state can never be made writable (FreeBSD's PROT_MAX cannot say
+	 * "no access", so there they may become readable at most)
 	 */
-	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
-	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
-	    PROT_READ | PROT_WRITE) != 0);
+	for (i = 2; i < 6; i += 2) {
+		int lo, hi;
+
+		lo = mprotect((void *)a[i], pg, PROT_READ | PROT_WRITE);
+		hi = mprotect((void *)(a[i] + a[i + 1] - pg), pg,
+		    PROT_READ | PROT_WRITE);
+		if (lo == 0 || hi == 0)
+			fprintf(stderr, "guard pages of the %s opened\n",
+			    i == 2 ? "pool block" : "random state");
+		CHECK(lo != 0 && hi != 0);
+		/* ... and what they guard, first page and last */
+		lo = rw_page_opens(a[i] + pg,
+		    i == 2 ? "pool block" : "random state");
+		hi = rw_page_opens(a[i] + a[i + 1] - 2 * pg,
+		    i == 2 ? "pool block" : "random state");
+		CHECK(lo == 0 && hi == 0);
+	}
 }
 
 static void
 t_static_sealed(void)
 {
+	long opts[10];
+	int i, n;
+	void *p;
+
 	free(malloc(1));
 	if (!kernel_can_seal())
 		skip("obsdmalloc cannot seal memory here: no mseal, no "
 		    "PROT_MAX, or a sandbox refuses it");
 	check_sealed();
+	/* the arrays of cached pages, of every pool but malloc_conceal()'s */
+	CHECK(obm_test_options(opts));
+	n = obm_test_pool_layout(-1, NULL);
+	CHECK(n > 1);
+	for (i = 1; i < n; i++) {
+		p = obm_test_cache_arrays(i);
+		CHECK((p != NULL) == (opts[7] != 0));	/* < and S: no cache */
+		CHECK(p == NULL || !rw_page_opens((uintptr_t)p,
+		    "arrays of cached pages"));
+	}
+}
+
+/*
+ * OpenBSD's ld.so and kernel also make the program's and the libraries' own
+ * segments immutable, libc's malloc among them: code, constants, the
+ * relocated pointers (RELRO), data.  The shared library seals its own
+ * (OBM FIX #33): none may be made writable or executable that is not
+ * already.  Asked of the segments the loader reports for the object that
+ * holds malloc().
+ */
+#if !defined(OBM_EXT_LINKED) && (defined(SYS_mseal) || defined(PROT_MAX))
+#define HAVE_LIB_SEGMENTS
+static int
+segment_opens(uintptr_t lo, uintptr_t hi, int has, const char *what)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int n = 0;
+
+	/* every page: the options page is sealed apart from the data */
+	for (lo &= ~((uintptr_t)pg - 1); lo < hi; lo += pg)
+		n += page_opens(lo, has);
+	if (n != 0)
+		fprintf(stderr, "the library's %s can be opened up again "
+		    "(%d pages)\n", what, n);
+	return n != 0;
+}
+
+/* arg: malloc's address in; out, bit 0: code checked, bit 1: data checked */
+static int
+check_segments(struct dl_phdr_info *info, size_t size, void *arg)
+{
+	uintptr_t *a = arg, base = info->dlpi_addr, lo, hi;
+	int i, mine = 0, bad = 0;
+
+	(void)size;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		lo = base + info->dlpi_phdr[i].p_vaddr;
+		hi = lo + info->dlpi_phdr[i].p_memsz;
+		if (info->dlpi_phdr[i].p_type == PT_LOAD && a[0] >= lo &&
+		    a[0] < hi)
+			mine = 1;
+	}
+	if (!mine)
+		return 0;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		int f = info->dlpi_phdr[i].p_flags;
+
+		lo = base + info->dlpi_phdr[i].p_vaddr;
+		hi = lo + info->dlpi_phdr[i].p_memsz;
+		if (hi == lo)
+			continue;
+		if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO)
+			/* its last page may be shared with the data */
+			bad |= segment_opens(lo, lo + 1, PROT_READ,
+			    "relocated pointers");
+		else if (info->dlpi_phdr[i].p_type != PT_LOAD)
+			continue;
+		else if (f & PF_W) {
+			bad |= segment_opens(lo, hi, PROT_READ | PROT_WRITE,
+			    "data");
+			a[1] |= 2;
+		} else if (f & PF_X) {
+			bad |= segment_opens(lo, hi, PROT_READ | PROT_EXEC,
+			    "code");
+			a[1] |= 1;
+		} else
+			bad |= segment_opens(lo, hi, PROT_READ, "constants");
+	}
+	CHECK(!bad);
+	return 1;
+}
+#endif
+
+/*
+ * Is the program's own data sealed?  The library must leave it alone, like
+ * every other library: a program may change its own memory, and unload a
+ * library.  (Where new memory cannot be changed like that either, there is
+ * no telling: then 0.)
+ */
+static int
+own_data_sealed(void)
+{
+	static char data[2 * 65536];		/* holds a whole page */
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	int sealed;
+
+	sealed = q != MAP_FAILED &&
+	    page_opens((uintptr_t)q, PROT_READ | PROT_WRITE) &&
+	    !page_opens((uintptr_t)data + pg - 1, PROT_READ | PROT_WRITE);
+	if (q != MAP_FAILED)
+		munmap(q, pg);
+	return sealed;
+}
+
+static void
+t_library_sealed(void)
+{
+#ifdef OBM_EXT_LINKED
+	skip("linked into the program, whose segments are its own business");
+#else
+	if (!kernel_can_seal())
+		skip("obsdmalloc cannot seal memory here: no mseal, no "
+		    "PROT_MAX, or a sandbox refuses it");
+#ifdef HAVE_LIB_SEGMENTS
+	{
+		uintptr_t a[2] = { (uintptr_t)dlsym(RTLD_DEFAULT, "malloc"),
+		    0 };
+
+		CHECK(a[0] != 0);
+		CHECK(dl_iterate_phdr(check_segments, a) == 1);
+		/* constants and RELRO only where the linker made them */
+		CHECK(a[1] == 3);
+		free(malloc(100));	/* and it still works */
+	}
+	if (own_data_sealed()) {
+		char out[64];
+
+		/* by the system itself?  Ask without the library. */
+		CHECK(unsetenv("LD_PRELOAD") == 0);
+		run_self("OBM_TEST_PRINT_OWN", "1", RUN_OUT, out, sizeof(out));
+		if (strncmp(out, "sealed", 6) != 0)
+			fprintf(stderr, "the library sealed the program's own "
+			    "data\n");
+		CHECK(strncmp(out, "sealed", 6) == 0);
+	}
+#endif
+#endif
 }
 
 /*
@@ -2989,6 +3409,222 @@ t_static_fork_no_seal(void)
 }
 
 /*
+ * Which threads share a pool.  OpenBSD takes the kernel's thread id modulo
+ * the number of pools, and its kernel picks thread ids at random, so an
+ * attacker who can make a program start threads cannot tell which of them
+ * will allocate next to each other.  With sequential numbers, as until
+ * 2026-12-28 (OBM FIX #32), the first and the eighth always shared a pool.
+ * Even so, threads must be spread over the pools evenly: each round of as
+ * many threads as there are pools for them uses every pool once.
+ */
+#define POOL_ROUNDS	8
+#define MAX_POOLS	32
+
+static void *
+note_pool(void *arg)
+{
+	free(malloc(1));
+	*(int *)arg = obm_test_thread_pool();
+	return NULL;
+}
+
+/* the pools of n new threads, started one after the other */
+static void
+note_pools(int *out, int n)
+{
+	pthread_t t;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		CHECK(pthread_create(&t, NULL, note_pool, &out[i]) == 0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+static void
+t_static_thread_pools(void)
+{
+	int a[POOL_ROUNDS * MAX_POOLS], i, j, n, k, periodic = 1;
+
+	note_pool(&a[0]);			/* this thread is the first */
+	n = obm_test_pool_layout(-1, NULL) - 1;	/* pool 0: malloc_conceal */
+	CHECK(n > 1 && n < MAX_POOLS);
+	note_pools(a + 1, POOL_ROUNDS * n - 1);
+	for (i = 0; i < POOL_ROUNDS * n; i += n)
+		for (j = i; j < i + n; j++) {
+			CHECK(a[j] >= 1 && a[j] <= n);
+			for (k = i; k < j; k++)
+				CHECK(a[j] != a[k]);	/* evenly spread */
+		}
+	for (i = 0; i < (POOL_ROUNDS - 1) * n; i++)
+		if (a[i] != a[i + n])
+			periodic = 0;
+	if (periodic)
+		fprintf(stderr, "threads i and i + %d always share a pool\n",
+		    n);
+	CHECK(!periodic);			/* by chance: 7!^-7 */
+}
+
+/*
+ * A block of another thread's pool: findpool() starts where it found the
+ * last one, since a thread that frees what another one allocates usually
+ * frees many.  So after the first free of an owner's blocks, each looks
+ * into one other pool.  Two owners: their pools differ, so in a fixed order
+ * at most one of them can be the first.  Taking turns, every block must
+ * still be found, in any pool.
+ */
+#define FOREIGN	64
+static void *foreign[2][FOREIGN];
+
+static void *
+alloc_foreign(void *arg)
+{
+	int i;
+
+	for (i = 0; i < FOREIGN; i++)
+		CHECK((((void **)arg)[i] = malloc(100 + i * 100)) != NULL);
+	return NULL;
+}
+
+static void
+t_static_findpool_last(void)
+{
+	pthread_t t;
+	long before, tries;
+	int i, j, n;
+
+	free(malloc(1));
+	n = obm_test_pool_layout(-1, NULL);
+	if (n < 4)
+		skip("too few pools for three threads with one each");
+	for (i = 0; i < 2; i++) {
+		CHECK(pthread_create(&t, NULL, alloc_foreign, foreign[i]) == 0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+	for (j = 0; j < 2; j++) {
+		free(foreign[j][0]);
+		before = obm_test_pools_searched();
+		for (i = 1; i < FOREIGN / 2; i++)
+			free(foreign[j][i]);
+		tries = obm_test_pools_searched() - before;
+		if (tries != FOREIGN / 2 - 1)
+			fprintf(stderr, "%d blocks of one owner: %ld pools "
+			    "searched\n", FOREIGN / 2 - 1, tries);
+		CHECK(tries == FOREIGN / 2 - 1);
+	}
+	for (i = FOREIGN / 2; i < FOREIGN; i++)
+		for (j = 0; j < 2; j++) {
+			before = obm_test_pools_searched();
+			free(foreign[j][i]);
+			tries = obm_test_pools_searched() - before;
+			CHECK(tries >= 1 && tries < n);
+		}
+}
+
+/*
+ * A thread keeps its pool's number in memory a program may overwrite: one
+ * out of range must stop the program, not index past the pool table.
+ */
+static void
+t_static_thread_pool_range(void)
+{
+	free(malloc(1));
+	obm_test_set_thread_pool(obm_test_pool_layout(-1, NULL));
+	free(malloc(1));
+}
+
+/*
+ * The table of pages and large blocks is at most half full: fuller, the
+ * linear probing in it walks long runs.
+ */
+static void
+t_static_table_half_full(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), t[2];
+	int i;
+
+	for (i = 0; i < 3000; i++) {
+		CHECK(malloc(pg) != NULL);
+		obm_test_table(t);
+		if (t[1] + 1 < t[0] / 2)
+			fprintf(stderr, "%zu of %zu slots free\n", t[1], t[0]);
+		CHECK(t[1] + 1 >= t[0] / 2);
+	}
+}
+
+/*
+ * The pools' random state takes the room of the pools in use, not of the
+ * most there can be: every fork child clears it.
+ */
+static void
+t_static_random_state_size(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n;
+	uintptr_t a[7];
+
+	free(malloc(1));
+	n = (size_t)obm_test_pool_layout(-1, NULL);
+	obm_test_sealed_areas(a);
+	CHECK(a[5] == ((n * a[6] + pg - 1) & ~(pg - 1)) + 2 * pg);
+}
+
+/* ... nor may the order be the same in every process. */
+static void
+t_static_thread_pools_differ(void)
+{
+	char first[64], out[64];
+	int i, st, differ = 0;
+
+	for (i = 0; i < 16; i++) {
+		st = run_self("OBM_TEST_PRINT_POOL", "1", RUN_OUT,
+		    i == 0 ? first : out, sizeof(out));
+		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		CHECK(strncmp(i == 0 ? first : out, "pool ", 5) == 0);
+		if (i > 0 && strcmp(first, out) != 0)
+			differ = 1;
+	}
+	if (!differ)
+		fprintf(stderr, "the first thread's pool is always %s", first);
+	CHECK(differ);				/* by chance: 7^-15 */
+}
+
+/*
+ * ... nor in two children of one process: an attacker who took over one
+ * child of a forking server would know its siblings' order.
+ */
+static void
+t_static_fork_thread_pools(void)
+{
+	int a[2][3 * MAX_POOLS], i, n, fds[2], status;
+	size_t len;
+	pid_t pid;
+
+	free(malloc(1));
+	n = obm_test_pool_layout(-1, NULL) - 1;
+	CHECK(n > 1 && n < MAX_POOLS);
+	len = 3 * n * sizeof(a[0][0]);
+	for (i = 0; i < 2; i++) {
+		CHECK(pipe(fds) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			note_pools(a[i], 3 * n);
+			CHECK(write(fds[1], a[i], len) == (ssize_t)len);
+			_exit(failures != 0);
+		}
+		CHECK(read(fds[0], a[i], len) == (ssize_t)len);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		close(fds[0]);
+		close(fds[1]);
+	}
+	if (memcmp(a[0], a[1], len) == 0)
+		fprintf(stderr, "two fork children spread their threads over "
+		    "the pools in the same order\n");
+	CHECK(memcmp(a[0], a[1], len) != 0);	/* by chance: 7!^-2 at most */
+}
+
+/*
  * A fork child starts a new placement window for option M: with the
  * parent's, an attacker who learned the parent's layout (a forking
  * server) would know where the child's next mappings go.
@@ -3030,6 +3666,401 @@ t_static_randmap_fallback(void)
 	obm_test_randmap_fail(0);
 	for (i = 0; i < 8; i++)
 		free(p[i]);
+}
+
+/*
+ * OBM FIX (#35): malloc(0) crashed when memory ran out.  Its page is made
+ * inaccessible before the page's record is made; when that failed, the page
+ * went to the cache, which writes junk to it.  One child for each number of
+ * mappings that may still succeed, so that each step fails in one of them.
+ * The allocator is set up first: without memory for that it aborts, as it
+ * should.  In gcc's fully static program on DragonFly, which cannot register
+ * the fork handlers early, nothing else has called malloc by now.
+ */
+static void
+t_static_malloc0_nomem(void)
+{
+	int bad = 0, status;
+	long n, i;
+	pid_t pid;
+
+	free(malloc(1));
+	for (n = 0; n < 24; n++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			obm_test_nomem(n, 0);
+			for (i = 0; malloc(0) != NULL; i++)
+				CHECK(i < 10000000);
+			CHECK(errno == ENOMEM);
+			/* and it recovers */
+			obm_test_nomem(-1, 0);
+			for (i = 0; i < 1000; i++)
+				CHECK(malloc(0) != NULL && malloc(100) != NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status))
+			fprintf(stderr, "%ld mappings, then none: malloc(0) "
+			    "died of signal %d\n", n, WTERMSIG(status));
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			bad++;
+	}
+	CHECK(bad == 0);
+}
+
+/*
+ * OBM FIX (#36): the results of mprotect() were ignored.  Freeing the last
+ * block of a page of malloc(0) opens the page for the cache; when that
+ * failed, writing the junk crashed.  Enough blocks for some twenty pages of
+ * any size: free() holds a few blocks back, and with only one page in each
+ * of the four lists (5000 blocks, 64K pages) they kept every page in use.
+ */
+static void
+t_static_malloc0_reopen_fails(void)
+{
+	size_t i, n = 5000 * ((size_t)sysconf(_SC_PAGESIZE) / 4096);
+	void **p = malloc(n * sizeof(*p));
+
+	CHECK(p != NULL);
+	for (i = 0; i < n; i++)
+		CHECK((p[i] = malloc(0)) != NULL);
+	obm_test_nomem(-1, 1);
+	for (i = 0; i < n; i++)
+		free(p[i]);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < n; i++)
+		CHECK((p[i] = malloc(1 + i % 100)) != NULL);
+}
+
+/*
+ * ... and with option U, a block that could not be made inaccessible
+ * stayed in the cache, open: a use after free went unnoticed.
+ */
+static void
+t_static_close_fails(void)
+{
+	size_t sz = 3 * (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = malloc(sz);
+
+	CHECK(p != NULL);
+	memset((char *)p, 1, sz);
+	obm_test_nomem(-1, 1);
+	free((char *)p);
+	obm_test_nomem(-1, 0);
+	fprintf(stderr, "read after free: %d\n", p[0]);
+}
+
+/*
+ * ... and so did the spare pages mapped along with a new one.  A thread that
+ * starts gets a pool nobody has used, so its first block brings such pages.
+ * Look at what the cache holds, not at the addresses near the block: pages
+ * given back may be in use again at once, for something else.
+ */
+static void *
+close_fails_fresh(void *arg)
+{
+	int i, noprot = *(int *)arg;
+	void *q;
+
+	obm_test_nomem(-1, noprot);
+	CHECK(malloc(100) != NULL);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < 8 && (q = obm_test_cached_page(i)) != NULL; i++)
+		CHECK(faults(q));
+	if (!noprot)
+		CHECK(i == 8);		/* there are such pages */
+	return arg;
+}
+
+static void
+t_static_close_fails_fresh(void)
+{
+	long opts[10];
+	pthread_t t;
+	int noprot;
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	if (opts[7] == 0 || opts[8] < 4)
+		skip("no page cache, or no pool for each of three threads");
+	for (noprot = 0; noprot < 2; noprot++) {
+		CHECK(pthread_create(&t, NULL, close_fails_fresh, &noprot) ==
+		    0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+/*
+ * ... and a cached block that could not be opened again was returned
+ * closed.  It must be NULL, and the block must still be good afterwards.
+ */
+static void
+t_static_open_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	char *p, *q;
+	long opts[10];
+	int i;
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	if (opts[7] == 0)
+		skip("the page cache is off: every block is new memory");
+	/* a page of chunks, the small cache, the big one */
+	for (i = 0; i < 3; i++) {
+		sz = i == 0 ? 100 : i == 1 ? 3 * pg : 40 * pg;
+		p = malloc(3 * pg);
+		q = malloc(40 * pg);
+		CHECK(p != NULL && q != NULL);
+		free(p);
+		free(q);
+		obm_test_nomem(-1, 1);
+		errno = 0;
+		while ((p = malloc(sz)) != NULL && sz < pg)
+			memset(p, 1, sz);	/* from pages open already */
+		CHECK(p == NULL && errno == ENOMEM);
+		obm_test_nomem(-1, 0);
+		p = malloc(sz);
+		CHECK(p != NULL);
+		memset(p, 1, sz);
+		free(p);
+	}
+}
+
+/*
+ * OBM FIX (#38): at Linux's limit on mappings, mprotect() and munmap() of a
+ * part of a mapping fail, and that aborted the program.  Here every
+ * mprotect() fails: no guard page means no memory, never a block without
+ * one, and all is well afterwards.
+ */
+static void
+t_static_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	volatile char *p;
+	char *old;
+	void *q;
+	int i;
+
+	old = malloc(3 * pg);
+	CHECK(old != NULL);
+	memset(old, 7, 3 * pg);
+	/* a small block of pages, one for the big cache, one for neither */
+	for (i = 0; i < 3; i++) {
+		sz = (i == 0 ? 3 : i == 1 ? 40 : 600) * pg;
+		obm_test_nomem(-1, 1);
+		errno = 0;
+		CHECK(malloc(sz) == NULL && errno == ENOMEM);
+		q = NULL;
+		CHECK(posix_memalign(&q, 4 * pg, sz) == ENOMEM);
+		CHECK(realloc(old, sz + pg) == NULL);
+		obm_test_nomem(-1, 0);
+		p = malloc(sz);
+		CHECK(p != NULL);
+		memset((char *)p, 1, sz);
+		CHECK(faults(p + sz));
+		free((char *)p);
+		CHECK(posix_memalign(&q, 4 * pg, sz) == 0);
+		memset(q, 1, sz);
+		CHECK(faults((char *)q + sz));
+		free(q);
+	}
+	CHECK(old[0] == 7 && old[3 * pg - 1] == 7);
+	free(old);
+}
+
+/*
+ * ... and a block that shrinks keeps its pages, but is otherwise as if it
+ * had shrunk: the size, the canary, and no old canary left to read.
+ */
+static void
+t_static_shrink_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = 8 * pg - 100;
+	size_t small = 2 * pg + 100, i, same = 0;
+	unsigned char *p, *q, canary[32];
+	long opts[10];
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	p = malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sz; i++)
+		p[i] = (unsigned char)i;
+	memcpy(canary, p + sz, sizeof(canary));
+	obm_test_nomem(-1, 1);
+	q = realloc(p, small);
+	obm_test_nomem(-1, 0);
+	if (opts[5] != 0)
+		skip("option R is on: realloc() always moves the block");
+	CHECK(q == p);
+	for (i = 0; i < small; i++)
+		CHECK(q[i] == (unsigned char)i);
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (opts[0] != 0)		/* option C: there is a canary */
+		CHECK(same < sizeof(canary) / 2);
+	CHECK(malloc_usable_size(q) == small);
+	/* its size is the new one for everyone */
+	q = recallocarray(q, small, small + 1, 1);
+	CHECK(q != NULL && q[small - 1] == (unsigned char)(small - 1) &&
+	    q[small] == 0);
+	freezero(q, small + 1);
+}
+
+static void
+t_static_shrink_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = malloc(8 * pg);
+
+	CHECK(p != NULL);
+	obm_test_nomem(-1, 1);
+	p = realloc((char *)p, 2 * pg + 100);
+	obm_test_nomem(-1, 0);
+	if (p == NULL) {		/* R: it had to move, and could not */
+		p = malloc(2 * pg + 100);
+		CHECK(p != NULL);
+	}
+	p[2 * pg + 100] ^= 0x5a;
+	free((char *)p);
+}
+
+/*
+ * ... and here every munmap() fails: free() and realloc() lose the pages,
+ * aligned allocation fails, and what must be cleared is.
+ */
+static void
+t_static_munmap_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, n = 3000;
+	unsigned char *p, *big[70];
+	static void *small[3000];
+	void *q = NULL;
+	int r;
+
+	for (i = 0; i < n; i++)
+		CHECK((small[i] = malloc(2000)) != NULL);
+	/* more than the big cache holds, and one that no cache takes */
+	for (i = 0; i < 70; i++)
+		CHECK((big[i] = malloc((40 + i) * pg)) != NULL);
+	p = malloc(600 * pg);
+	CHECK(p != NULL);
+	obm_test_nomem(-1, 2);
+	for (i = 0; i < n; i++)
+		free(small[i]);
+	for (i = 0; i < 70; i++)
+		free(big[i]);
+	free(p);
+	p = malloc(20 * pg);
+	CHECK(p != NULL);
+	memset(p, 3, 20 * pg);
+	p = realloc(p, 5 * pg);
+	CHECK(p != NULL && p[0] == 3 && p[5 * pg - 1] == 3);
+	free(p);
+	r = posix_memalign(&q, 4 * pg, 3 * pg);
+	CHECK(r == ENOMEM);
+	/*
+	 * no cache takes these.  Locked, as secrets often are: the kernel
+	 * then does not drop the contents by itself (if it may be locked).
+	 */
+	p = malloc_conceal(3 * pg);
+	CHECK(p != NULL);
+	(void)mlock(p, 1);
+	memset(p, 0x5a, 3 * pg);
+	freezero(p, 3 * pg);
+	for (i = 0; i < 3 * pg; i++)
+		CHECK(((volatile unsigned char *)p)[i] == 0);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < n; i++) {
+		CHECK((small[i] = malloc(2000)) != NULL);
+		memset(small[i], 1, 2000);
+	}
+	for (i = 0; i < n; i++)
+		free(small[i]);
+}
+
+/*
+ * OBM FIX (#39): in a fork child, freezero() of a block from a pool that
+ * was busy at the fork left the contents in memory.
+ */
+static void
+t_static_fork_freezero(void)
+{
+	size_t sizes[3] = { 100, 3000, 100000 }, i;
+	volatile unsigned char *p[3];
+	int j, status;
+	pid_t pid;
+
+	for (j = 0; j < 3; j++) {
+		p[j] = malloc(sizes[j]);
+		CHECK(p[j] != NULL);
+		memset((void *)p[j], 0x5a, sizes[j]);
+	}
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		for (j = 0; j < 3; j++) {
+			freezero((void *)p[j], sizes[j]);
+			for (i = 0; i < sizes[j]; i++)
+				if (p[j][i] != 0)
+					break;
+			if (i < sizes[j])
+				fprintf(stderr, "freezero() of %zu bytes left "
+				    "them readable\n", sizes[j]);
+			CHECK(i == sizes[j]);
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * OBM FIX (#40): the canary of a freed block stayed in memory, for the next
+ * owner to read and to use for an overflow of a later block there.  By
+ * chance a byte of junk equals the canary's: count.
+ */
+static void
+canary_gone(size_t sz)
+{
+	unsigned char canary[15];	/* the slot's: 208 bytes or more */
+	void *keep[64];
+	volatile unsigned char *p;
+	size_t i, same = 0;
+
+	for (i = 0; i < 64; i++)	/* keep its page in use */
+		CHECK((keep[i] = malloc(sz)) != NULL);
+	p = malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sizeof(canary); i++)
+		canary[i] = p[sz + i];
+	free((void *)p);
+	if (faults((volatile char *)p))
+		skip("freed memory is out of reach here");
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (same >= sizeof(canary) / 2)
+		fprintf(stderr, "%zu of %zu canary bytes readable after free() "
+		    "of %zu bytes\n", same, sizeof(canary), sz);
+	CHECK(same < sizeof(canary) / 2);
+	for (i = 0; i < 64; i++)
+		free(keep[i]);
+}
+
+static void
+t_free_hides_canary(void)
+{
+	canary_gone(193);
+}
+
+static void
+t_free_hides_canary_large(void)
+{
+	canary_gone((size_t)sysconf(_SC_PAGESIZE) + 900);
 }
 
 /*
@@ -3863,179 +4894,6 @@ struct test {
 	const char	*assumes_off;
 };
 
-/* Does an access to p fault?  Tried in a child. */
-static int
-faults(volatile char *p)
-{
-	int status;
-	pid_t pid = fork();
-
-	CHECK(pid >= 0);
-	if (pid == 0) {
-		no_core();
-		signal(SIGSEGV, SIG_DFL);
-		signal(SIGBUS, SIG_DFL);
-		p[0] = p[0];
-		_exit(0);
-	}
-	CHECK(waitpid(pid, &status, 0) == pid);
-	return WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV ||
-	    WTERMSIG(status) == SIGBUS);
-}
-
-/*
- * OBM FIX (#35): malloc(0) crashed when memory ran out.  Its page is made
- * inaccessible before the page's record is made; when that failed, the page
- * went to the cache, which writes junk to it.  One child for each number of
- * mappings that may still succeed, so that each step fails in one of them.
- */
-static void
-t_static_malloc0_nomem(void)
-{
-	int bad = 0, status;
-	long n, i;
-	pid_t pid;
-
-	for (n = 0; n < 24; n++) {
-		pid = fork();
-		CHECK(pid >= 0);
-		if (pid == 0) {
-			obm_test_nomem(n, 0);
-			for (i = 0; malloc(0) != NULL; i++)
-				CHECK(i < 10000000);
-			CHECK(errno == ENOMEM);
-			/* and it recovers */
-			obm_test_nomem(-1, 0);
-			for (i = 0; i < 1000; i++)
-				CHECK(malloc(0) != NULL && malloc(100) != NULL);
-			_exit(0);
-		}
-		CHECK(waitpid(pid, &status, 0) == pid);
-		if (WIFSIGNALED(status))
-			fprintf(stderr, "%ld mappings, then none: malloc(0) "
-			    "died of signal %d\n", n, WTERMSIG(status));
-		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-			bad++;
-	}
-	CHECK(bad == 0);
-}
-
-/*
- * OBM FIX (#36): the results of mprotect() were ignored.  Freeing the last
- * block of a page of malloc(0) opens the page for the cache; when that
- * failed, writing the junk crashed.
- */
-static void
-t_static_malloc0_reopen_fails(void)
-{
-	static void *p[5000];
-	int i;
-
-	for (i = 0; i < 5000; i++)
-		CHECK((p[i] = malloc(0)) != NULL);
-	obm_test_nomem(-1, 1);
-	for (i = 0; i < 5000; i++)
-		free(p[i]);
-	obm_test_nomem(-1, 0);
-	for (i = 0; i < 5000; i++)
-		CHECK((p[i] = malloc(1 + i % 100)) != NULL);
-}
-
-/*
- * ... and with option U, a block that could not be made inaccessible
- * stayed in the cache, open: a use after free went unnoticed.
- */
-static void
-t_static_close_fails(void)
-{
-	size_t sz = 3 * (size_t)sysconf(_SC_PAGESIZE);
-	volatile char *p = malloc(sz);
-
-	CHECK(p != NULL);
-	memset((char *)p, 1, sz);
-	obm_test_nomem(-1, 1);
-	free((char *)p);
-	obm_test_nomem(-1, 0);
-	fprintf(stderr, "read after free: %d\n", p[0]);
-}
-
-/*
- * ... and so did the spare pages mapped along with a new one.  A thread that
- * starts gets a pool nobody has used, so its first block brings such pages.
- * Look at what the cache holds, not at the addresses near the block: pages
- * given back may be in use again at once, for something else.
- */
-static void *
-close_fails_fresh(void *arg)
-{
-	int i, noprot = *(int *)arg;
-	void *q;
-
-	obm_test_nomem(-1, noprot);
-	CHECK(malloc(100) != NULL);
-	obm_test_nomem(-1, 0);
-	for (i = 0; i < 8 && (q = obm_test_cached_page(i)) != NULL; i++)
-		CHECK(faults(q));
-	if (!noprot)
-		CHECK(i == 8);		/* there are such pages */
-	return arg;
-}
-
-static void
-t_static_close_fails_fresh(void)
-{
-	long opts[10];
-	pthread_t t;
-	int noprot;
-
-	free(malloc(1));
-	CHECK(obm_test_options(opts));
-	if (opts[7] == 0 || opts[8] < 4)
-		skip("no page cache, or no pool for each of three threads");
-	for (noprot = 0; noprot < 2; noprot++) {
-		CHECK(pthread_create(&t, NULL, close_fails_fresh, &noprot) ==
-		    0);
-		CHECK(pthread_join(t, NULL) == 0);
-	}
-}
-
-/*
- * ... and a cached block that could not be opened again was returned
- * closed.  It must be NULL, and the block must still be good afterwards.
- */
-static void
-t_static_open_fails(void)
-{
-	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
-	char *p, *q;
-	long opts[10];
-	int i;
-
-	free(malloc(1));
-	CHECK(obm_test_options(opts));
-	if (opts[7] == 0)
-		skip("the page cache is off: every block is new memory");
-	/* a page of chunks, the small cache, the big one */
-	for (i = 0; i < 3; i++) {
-		sz = i == 0 ? 100 : i == 1 ? 3 * pg : 40 * pg;
-		p = malloc(3 * pg);
-		q = malloc(40 * pg);
-		CHECK(p != NULL && q != NULL);
-		free(p);
-		free(q);
-		obm_test_nomem(-1, 1);
-		errno = 0;
-		while ((p = malloc(sz)) != NULL && sz < pg)
-			memset(p, 1, sz);	/* from pages open already */
-		CHECK(p == NULL && errno == ENOMEM);
-		obm_test_nomem(-1, 0);
-		p = malloc(sz);
-		CHECK(p != NULL);
-		memset(p, 1, sz);
-		free(p);
-	}
-}
-
 #define OPT(o)	"OBSDMALLOC_OPTIONS=" o
 
 /*
@@ -4064,6 +4922,7 @@ static const struct test tests[] = {
 	{ "large_sizes_GJ",	t_large_sizes,		OPT("GJ"), E_OK, NULL },
 	{ "many_live",		t_many_live,		NULL,	E_OK, NULL },
 	{ "many_live_C",	t_many_live,		OPT("C"), E_OK, NULL },
+	{ "chunk_choice_random", t_chunk_choice_random,	NULL,	E_OK, NULL },
 	{ "malloc0_unique",	t_malloc0_unique,	NULL,	E_OK, NULL },
 	{ "malloc0_faults",	t_malloc0_faults,	NULL,	E_SEGV, NULL },
 	{ "malloc_huge_enomem",	t_malloc_huge_enomem,	NULL,	E_OK, NULL },
@@ -4178,6 +5037,21 @@ static const struct test tests[] = {
 	{ "mmap_scattered",	t_mmap_scattered,	OPT("M"), E_OK, NULL },
 	{ "uaf_big_read_U",	t_uaf_big_read_U,	OPT("U"), E_SEGV, NULL },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
+	{ "guard_closed_in_cache", t_guard_closed_in_cache, OPT("G"), E_OK,
+	    NULL },
+	{ "guard_after_reuse",	t_guard_after_reuse,	OPT("G"), E_OK, NULL },
+	{ "guard_after_reuse_GU", t_guard_after_reuse,	OPT("GU"), E_OK, NULL },
+	{ "guard_after_reuse_GUJ", t_guard_after_reuse,	OPT("GUJ"), E_OK,
+	    NULL },
+	{ "guard_shrink_cleared", t_guard_shrink_cleared, OPT("G"), E_OK,
+	    NULL },
+	{ "reuse_all_junk_UJ",	t_reuse_all_junk,	OPT("UJ"), E_OK, NULL,
+	    "C" },
+	{ "reuse_all_junk_GUJ",	t_reuse_all_junk,	OPT("GUJ"), E_OK, NULL,
+	    "C" },
+	/* SU: freed pages are closed or gone, so the write itself faults */
+	{ "uaf_write_JJ",	t_uaf_write_JJ,		OPT("JJ"), E_ABORT,
+	    "write to free mem", "SUF" },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
 	    "out of memory" },
 	{ "legacy_env_ignored",	t_legacy_env_ignored,	"MALLOC_OPTIONS=X",
@@ -4289,9 +5163,6 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_randmap_range", t_static_randmap_range, OPT("M"), E_OK,
 	    NULL },
-	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
-	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
-	    E_OK, NULL },
 	{ "static_malloc0_nomem", t_static_malloc0_nomem, NULL, E_OK, NULL },
 	{ "static_malloc0_reopen_fails", t_static_malloc0_reopen_fails, NULL,
 	    E_OK, NULL },
@@ -4299,10 +5170,44 @@ static const struct test tests[] = {
 	{ "static_close_fails_fresh", t_static_close_fails_fresh, OPT("U"),
 	    E_OK, NULL },
 	{ "static_open_fails",	t_static_open_fails,	OPT("U"), E_OK, NULL },
+	{ "static_guard_fails",	t_static_guard_fails,	OPT("G"), E_OK, NULL },
+	{ "static_guard_fails_all", t_static_guard_fails, OPT("CFGJJU"), E_OK,
+	    NULL },
+	{ "static_shrink_guard_fails", t_static_shrink_guard_fails, OPT("CG"),
+	    E_OK, NULL },
+	{ "static_shrink_guard_fails_G", t_static_shrink_guard_fails,
+	    OPT("G"), E_OK, NULL },
+	{ "static_shrink_canary", t_static_shrink_canary, OPT("CG"), E_ABORT,
+	    "canary corrupted" },
+	{ "static_munmap_fails", t_static_munmap_fails, NULL, E_OK, NULL },
+	{ "static_munmap_fails_CGU", t_static_munmap_fails, OPT("CGU"), E_OK,
+	    NULL },
+	{ "static_fork_freezero", t_static_fork_freezero, NULL, E_OK, NULL },
+	{ "free_hides_canary",	t_free_hides_canary,	OPT("C"), E_OK, NULL },
+	{ "free_hides_canary_large", t_free_hides_canary_large, OPT("C"),
+	    E_OK, NULL },
+	{ "static_findpool_last", t_static_findpool_last, NULL, E_OK, NULL },
+	{ "static_table_half_full", t_static_table_half_full, NULL, E_OK,
+	    NULL },
+	{ "static_random_state_size", t_static_random_state_size, NULL, E_OK,
+	    NULL },
+	{ "static_random_state_size_32", t_static_random_state_size,
+	    OPT("++"), E_OK, NULL },
+	{ "static_thread_pool_range", t_static_thread_pool_range, NULL,
+	    E_ABORT, "bad pool index" },
+	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
+	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
+	    E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
+	{ "library_sealed",	t_library_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
 	{ "static_fork_new_window", t_static_fork_new_window, OPT("M"), E_OK,
+	    NULL },
+	{ "static_thread_pools", t_static_thread_pools, NULL, E_OK, NULL },
+	{ "static_thread_pools_differ", t_static_thread_pools_differ, NULL,
+	    E_OK, NULL },
+	{ "static_fork_thread_pools", t_static_fork_thread_pools, NULL, E_OK,
 	    NULL },
 	{ "static_fork_sealed",	t_static_fork_sealed,	NULL,	E_OK, NULL },
 	{ "static_fork_chain",	t_static_fork_chain,	NULL,	E_OK, NULL },
@@ -4524,9 +5429,17 @@ main(int argc, char *argv[])
 	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
 		long o[10];
 
+		if (getenv("OBM_TEST_PRINT_OWN") != NULL) {
+			puts(own_data_sealed() ? "sealed" : "open");
+			return 0;
+		}
 		free(malloc(1));	/* set up, if no constructor did */
 		if (obm_test_options == NULL || !obm_test_options(o))
 			return 2;
+		if (getenv("OBM_TEST_PRINT_POOL") != NULL) {
+			printf("pool %d\n", obm_test_thread_pool());
+			return 0;
+		}
 		printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", o[0],
 		    o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9]);
 		return 0;

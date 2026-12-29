@@ -91,6 +91,9 @@
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
 #endif
+#ifndef OBM_HAVE_DL_ITERATE_PHDR
+#define OBM_HAVE_DL_ITERATE_PHDR 0	/* dl_iterate_phdr(3) */
+#endif
 #ifndef OBM_HAVE_HURD_IO
 #define OBM_HAVE_HURD_IO	0	/* GNU/Hurd's file_name_lookup, io_read */
 #endif
@@ -105,6 +108,26 @@
 #if defined(__has_include)
 #if __has_include(<sys/syscall.h>)
 #include <sys/syscall.h>		/* SYS_mseal (Linux 6.10+) */
+#endif
+#ifdef OBM_TEST_UNKNOWN_OS		/* as with older headers */
+#undef SYS_mseal
+#undef __NR_mseal
+#endif
+/*
+ * OBM FIX (#37): the headers' age decided whether a build could seal, not
+ * the kernel it runs on.  A kernel without the call answers ENOSYS, which
+ * obm_seal() accepts.  The number is the same on every architecture but
+ * Alpha, MIPS and x32: there sealing still needs headers that have it.
+ */
+#if defined(__linux__) && !defined(SYS_mseal)
+#if defined(__NR_mseal)
+#define SYS_mseal	__NR_mseal
+#elif !defined(__alpha__) && !defined(__mips__) && \
+    !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#else
+#pragma message("obsdmalloc: no SYS_mseal in the kernel headers: this build cannot seal its memory")
+#endif
 #endif
 #if __has_include(<sys/random.h>)
 #include <sys/random.h>		/* getentropy: here, not unistd.h (Darwin) */
@@ -134,6 +157,9 @@
 #include <signal.h>
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
+#endif
+#if OBM_HAVE_DL_ITERATE_PHDR || defined(OBM_PROBE_DL_ITERATE_PHDR)
+#include <link.h>
 #endif
 #if OBM_HAVE_HURD_IO || defined(OBM_PROBE_HURD_IO)
 #include <hurd.h>
@@ -177,6 +203,16 @@ int main(void)
 }
 #elif defined(OBM_PROBE_SBRK)
 int main(void) { return sbrk(0) == (void *)-1; }
+#elif defined(OBM_PROBE_DL_ITERATE_PHDR)
+static int
+obm_probe_phdr(struct dl_phdr_info *i, size_t n, void *a)
+{
+	(void)n;
+	(void)a;
+	return i->dlpi_phdr[0].p_type == PT_LOAD && i->dlpi_addr == 0 &&
+	    i->dlpi_phdr[0].p_type == PT_GNU_RELRO;
+}
+int main(void) { return dl_iterate_phdr(obm_probe_phdr, NULL); }
 #elif defined(OBM_PROBE_HURD_IO)
 int main(void)
 {

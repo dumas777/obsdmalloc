@@ -145,26 +145,6 @@ obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
 #define obm_tset(name, v)	((void)((name) = (v)))
 #endif
 
-/*
- * OpenBSD spreads threads over the pools by kernel thread id.  Any small
- * per-thread number does that job: hand out sequential ones.
- */
-OBM_THREAD_VAR(unsigned int, obm_tid);
-
-static inline unsigned int
-obm_thread_id(void)
-{
-	static atomic_uint next_tid;
-	unsigned int tid = obm_tget(obm_tid);
-
-	if (tid == 0) {
-		tid = atomic_fetch_add_explicit(&next_tid, 1,
-		    memory_order_relaxed) + 1;
-		obm_tset(obm_tid, tid);
-	}
-	return tid;
-}
-
 /* The program's name, for diagnostics: whatever the C library offers. */
 #if !OBM_HAVE_GETPROGNAME && !OBM_HAVE_INVOCATION_NAME && OBM_HAVE_PROGNAME
 extern const char *__progname;
@@ -415,6 +395,7 @@ obm_errf(const char *fmt, ...)
 #ifndef OBM_MALLOC_CONF
 #define OBM_MALLOC_CONF		"/etc/obsdmalloc.conf"
 #endif
+#define OBM_CONF_LETTERS	64	/* the most options it can hold */
 
 static void
 obm_conf_unreadable(int err)
@@ -423,6 +404,12 @@ obm_conf_unreadable(int err)
 	    "effect\n", obm_progname(), OBM_MALLOC_CONF, err);
 }
 
+/*
+ * The first line of the options file, into buf (OBM_CONF_LETTERS + 2
+ * bytes: one more letter than may be used shows that the line is longer).
+ * OBM FIX (#41): a file that is not trusted, and what is left of a line
+ * that is too long, were dropped without a word.
+ */
 static int
 obm_read_conf(char *buf, size_t *lenp)
 {
@@ -443,11 +430,17 @@ obm_read_conf(char *buf, size_t *lenp)
 	 * Only a regular file (OTTO FIX #4), owned by root or by this
 	 * program's effective user, and not writable by group or others:
 	 * otherwise any local user could weaken every program, setuid ones
-	 * included.
+	 * included.  In a user namespace that does not map root, root's files
+	 * belong to the "nobody" ID, like those of every other unmapped user:
+	 * not to be trusted either.
 	 */
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
 	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+		obm_errf("%s: %s is not a regular file that belongs to root "
+		    "or this user and that only its owner can write to; its "
+		    "options are not in effect\n", obm_progname(),
+		    OBM_MALLOC_CONF);
 		obm_close(fd);
 		return -1;
 	}
@@ -461,6 +454,12 @@ obm_read_conf(char *buf, size_t *lenp)
 		return -1;
 	buf[n] = '\0';
 	buf[strcspn(buf, "\r\n")] = '\0';
+	if (strlen(buf) > OBM_CONF_LETTERS) {
+		buf[OBM_CONF_LETTERS] = '\0';
+		obm_errf("%s: %s: the line is too long; only its first %d "
+		    "options are in effect\n", obm_progname(),
+		    OBM_MALLOC_CONF, OBM_CONF_LETTERS);
+	}
 	*lenp = strlen(buf) + 1;
 	return 0;
 }
@@ -481,8 +480,9 @@ static void *obm_randmap(size_t, int, int, int, off_t);
 #ifdef OBM_TEST_HOOKS
 /*
  * Test hook (hidden): the next n mappings succeed and the ones after them
- * fail (n < 0: none does), and every mprotect() fails (noprot = 1) or not
- * (0), with ENOMEM, as when memory or the number of mappings runs out.
+ * fail (n < 0: none does), and every mprotect() (noprot & 1) and every
+ * munmap() (noprot & 2) fails or not, with ENOMEM, as when memory or the
+ * number of mappings runs out.
  */
 OBM_HIDDEN void	obm_test_nomem(long, int);
 
@@ -499,13 +499,24 @@ obm_test_nomem(long n, int noprot)
 static int
 obm_test_mprotect(void *p, size_t len, int prot)
 {
-	if (obm_noprot) {
+	if (obm_noprot & 1) {
 		errno = ENOMEM;
 		return -1;
 	}
 	return mprotect(p, len, prot);
 }
 #define mprotect(p, len, prot)	obm_test_mprotect((p), (len), (prot))
+
+static int
+obm_test_munmap(void *p, size_t len)
+{
+	if (obm_noprot & 2) {
+		errno = ENOMEM;
+		return -1;
+	}
+	return munmap(p, len);
+}
+#define munmap(p, len)	obm_test_munmap((p), (len))
 #endif /* OBM_TEST_HOOKS */
 
 static void *
@@ -710,7 +721,6 @@ struct dir_info {
 	int malloc_junk;		/* junk fill? */
 	int mmap_flag;			/* extra flag for mmap */
 	int mutex;
-	int malloc_mt;			/* multi-threaded mode? */
 					/* lists of free chunk info structs */
 	struct chunk_head chunk_info_list[BUCKETS + 1];
 					/* lists of chunks with free slots */
@@ -803,9 +813,10 @@ static OBM_NORETURN void wrterror(struct dir_info *d, const char *msg, ...)
  * sealed where the kernel can: Linux 6.10+ mseal(2) (no mprotect,
  * munmap or mmap over it any more), FreeBSD's PROT_MAX (its protection
  * can never be raised: the options page stays read-only, and the guard
- * pages can at most be made readable, since PROT_MAX cannot say "none").  Elsewhere (NetBSD, whose PROT_MPROTECT works only in
- * mmap; Solaris, DragonFly) read-only remains plain PROT_READ, which any
- * code that can call mprotect() can undo.
+ * pages can at most be made readable, since PROT_MAX cannot say "none").
+ * Elsewhere (NetBSD, whose PROT_MPROTECT works only in mmap; Solaris,
+ * DragonFly) read-only remains plain PROT_READ, which any code that can
+ * call mprotect() can undo.
  *
  * Refused is not an error: a kernel without mseal (ENOSYS), or a sandbox
  * that filters system calls (seccomp in containers and systemd services
@@ -886,8 +897,9 @@ obm_seal_guarded(char *p, size_t len)
  *
  * mmap() is asked for exactly that address and never to replace what is
  * there (mopts.map_noreplace); with no such flags it is only a hint.  A
- * few tries, then the kernel's choice: a crowded address space, or
- * Linux's limit on the number of mappings, never fails an allocation.
+ * few tries, then the kernel's choice: a crowded address space never fails
+ * an allocation.  Linux's limit on the number of mappings can (it is then
+ * reached sooner than without M, whose mappings the kernel can merge).
  */
 #define OBM_RWIN_SHIFT		26		/* 64 MiB windows */
 #define OBM_RWIN_USES		256		/* mappings per window */
@@ -1335,7 +1347,9 @@ obm_unlock(int n)
  * handlers (a raw clone) is caught by the owner's pid.
  *
  * The mapping has a guard page on each side, is kept out of core dumps,
- * and its address lives in the read-only options page.
+ * and its address lives in the read-only options page.  It is sealed like
+ * the pool descriptors, where OpenBSD keeps these bytes (OBM FIX #31);
+ * sealed memory is still wiped in fork children.
  */
 struct obm_reservoir {
 	pid_t		pid;		/* owner, if the kernel can't wipe */
@@ -1347,11 +1361,12 @@ struct obm_reservoir {
 	 */
 	u_char		left;		/* unused bytes at the end of rbytes */
 	u_char		rbytes[32];	/* the batch getrbyte() hands out */
+	_Atomic uint64_t thread_key;	/* pool 1's only: obm_pool_key */
 	struct obm_rng	rng;
 } __attribute__((__aligned__(OBM_CACHELINE)));
 
 #define OBM_RESERVOIRS_SIZE \
-	PAGEROUND(OBM_MAX_POOLS * sizeof(struct obm_reservoir))
+	PAGEROUND(mopts.malloc_mutexes * sizeof(struct obm_reservoir))
 
 static atomic_ulong obm_random_refills;	/* for the tests */
 
@@ -1369,6 +1384,7 @@ obm_reservoir_setup(void)
 		wrterror(NULL, "reservoir mprotect failed");
 	mopts.reservoir = (struct obm_reservoir *)(p + MALLOC_PAGESIZE);
 	mopts.reservoir_wiped = obm_wipe_on_fork(mopts.reservoir, sz) == 0;
+	obm_seal_guarded(p, sz + 2 * MALLOC_PAGESIZE);	/* OBM FIX (#31) */
 }
 
 /*
@@ -1381,7 +1397,8 @@ obm_pool_reservoir(int i)
 {
 	struct obm_reservoir *r;
 
-	obm_check_index(i);		/* OBM FIX (#3) */
+	if ((u_int)i >= mopts.malloc_mutexes)	/* OBM FIX (#3) */
+		wrterror(NULL, "bad pool index %d", i);
 	r = &mopts.reservoir[i];
 	if (!mopts.reservoir_wiped) {
 		pid_t pid = getpid();
@@ -1412,6 +1429,94 @@ obm_reservoirs_forked(void)
 }
 
 /*
+ * Which pool a thread allocates from.  OpenBSD takes the kernel's thread
+ * id modulo the number of pools, and its kernel picks thread ids at
+ * random, so nobody can tell which threads will share a pool.  OBM FIX
+ * (#32): sequential numbers, as used here before, told: the first and the
+ * eighth thread always did.
+ *
+ * Threads now go to the pools in rounds.  A round is as many threads as
+ * there are pools for them, and uses each pool once, in a random order of
+ * its own.  So they stay evenly spread, which chance alone (OpenBSD's way)
+ * does not do.  The order comes from obm_pool_key, a secret of this
+ * process, and not straight from the pool's generator: choosing a pool
+ * comes before any lock is taken, so a signal handler that allocates may
+ * interrupt it.  Only the first thread here draws random bytes, for the
+ * key, with pool 1 locked as malloc() would (a handler that interrupts
+ * that gets malloc's "recursive call").  0: no key yet.  The key is kept
+ * with pool 1's random state, so a fork child, whose siblings must not
+ * share it, finds it wiped and draws its own.
+ */
+#define obm_pool_key	(mopts.reservoir[1].thread_key)
+/* 0: no pool yet; else the number of this thread's pool, 1 and up */
+OBM_THREAD_VAR(unsigned int, obm_my_pool);
+
+/* the splitmix64 finaliser */
+static inline uint64_t
+obm_mix64(uint64_t x)
+{
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static __attribute__((__noinline__)) unsigned int
+obm_new_thread_pool(void)
+{
+	static atomic_uint threads;
+	unsigned int n = mopts.malloc_mutexes - 1, seq, i, j;
+	u_char order[OBM_MAX_POOLS], t;
+	uint64_t key, x;
+
+	key = atomic_load_explicit(&obm_pool_key, memory_order_relaxed);
+	if (key == 0) {
+		obm_lock(1);
+		key = atomic_load_explicit(&obm_pool_key,
+		    memory_order_relaxed);
+		while (key == 0)
+			obm_pool_fill(obm_pool_reservoir(1), &key,
+			    sizeof(key));
+		atomic_store_explicit(&obm_pool_key, key,
+		    memory_order_relaxed);
+		obm_unlock(1);
+	}
+	seq = atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed);
+
+	/* this round's order (Fisher and Yates' shuffle) */
+	x = obm_mix64(key ^ obm_mix64((uint64_t)(seq / n) + 1));
+	for (i = 0; i < n; i++)
+		order[i] = i;
+	for (i = n - 1; i > 0; i--) {
+		x += 0x9e3779b97f4a7c15ULL;
+		j = obm_mix64(x) % (i + 1);
+		t = order[i];
+		order[i] = order[j];
+		order[j] = t;
+	}
+	return 1 + order[seq % n];		/* pool 0: malloc_conceal() */
+}
+
+/*
+ * The calling thread's pool; 0 until obm_init() has run.  A thread that has
+ * one saw obm_ready set when it got it, so it need not look again.
+ */
+static inline unsigned int
+obm_thread_pool(void)
+{
+	unsigned int n = obm_tget(obm_my_pool);
+
+	if (n == 0) {
+		if (!obm_is_ready())
+			return 0;
+		n = obm_new_thread_pool();
+		obm_tset(obm_my_pool, n);
+	}
+	if (n >= mopts.malloc_mutexes)		/* overwritten */
+		wrterror(NULL, "bad pool index %u", n);
+	return n;
+}
+
+/*
  * Test hooks: only in the test builds (-DOBM_TEST_HOOKS), never in the
  * library as installed.  They read and change internals.
  */
@@ -1438,6 +1543,35 @@ obm_test_pool_layout(int i, uintptr_t *out)
 	return (int)mopts.malloc_mutexes;
 }
 
+/* Test hook (hidden): the pool this thread allocates from (1 and up). */
+OBM_HIDDEN int	obm_test_thread_pool(void);
+
+int
+obm_test_thread_pool(void)
+{
+	return obm_thread_pool();
+}
+
+/* Test hook (hidden): overwrite this thread's pool number, the same. */
+OBM_HIDDEN void	obm_test_set_thread_pool(unsigned);
+
+void
+obm_test_set_thread_pool(unsigned n)
+{
+	obm_tset(obm_my_pool, n);
+}
+
+/* Test hook (hidden): the pools findpool() has looked into so far. */
+OBM_HIDDEN long	obm_test_pools_searched(void);
+
+static atomic_long obm_pools_searched;
+
+long
+obm_test_pools_searched(void)
+{
+	return atomic_load_explicit(&obm_pools_searched, memory_order_relaxed);
+}
+
 /* Test hook (hidden): overwrite pool i's lock index, as corruption might. */
 OBM_HIDDEN void	obm_test_set_pool_index(int, int);
 
@@ -1462,7 +1596,7 @@ obm_test_mark_busy(int on)
 
 	if (!obm_is_ready())
 		return;
-	d = mopts.malloc_pool[1 + obm_thread_id() % (mopts.malloc_mutexes - 1)];
+	d = mopts.malloc_pool[obm_thread_pool()];
 	/* as a thread inside: busy, and the pool's re-entry count raised */
 	if (on)
 		d->active++;
@@ -1481,8 +1615,7 @@ OBM_HIDDEN void	obm_test_lock_pool(void);
 void
 obm_test_lock_pool(void)
 {
-	obm_lock_pool(mopts.malloc_pool[1 + obm_thread_id() %
-	    (mopts.malloc_mutexes - 1)]);
+	obm_lock_pool(mopts.malloc_pool[obm_thread_pool()]);
 }
 
 /*
@@ -1565,9 +1698,10 @@ obm_test_slow_yield(unsigned ms)
 }
 
 /*
- * Test hook (hidden): what is sealed, out[0..3]: the options page and its
+ * Test hook (hidden): what is sealed, out[0..5]: the options page and its
  * length, the block of pool descriptors (guard pages included) and its
- * length.
+ * length, the pools' random state (the same); and out[6], the size of one
+ * pool's random state.
  */
 OBM_HIDDEN void	obm_test_sealed_areas(uintptr_t *);
 
@@ -1578,19 +1712,45 @@ obm_test_sealed_areas(uintptr_t *out)
 	out[1] = sizeof(malloc_readonly);
 	out[2] = (uintptr_t)obm_pool_block;
 	out[3] = obm_pool_block_len;
+	out[4] = (uintptr_t)mopts.reservoir - MALLOC_PAGESIZE;
+	out[5] = OBM_RESERVOIRS_SIZE + 2 * MALLOC_PAGESIZE;
+	out[6] = sizeof(struct obm_reservoir);
+}
+
+/* Test hook (hidden): where pool i's cache arrays start, NULL if none. */
+OBM_HIDDEN void	*obm_test_cache_arrays(unsigned);
+
+void *
+obm_test_cache_arrays(unsigned i)
+{
+	return mopts.malloc_pool[i]->smallcache[0].pages;
 }
 
 /*
- * Test hook (hidden): page i of this thread's cache of single pages, NULL
- * past the last one.
+ * Test hook (hidden): the slots in this thread's table of pages and large
+ * blocks, out[0], and how many of them are free, out[1].
+ */
+OBM_HIDDEN void	obm_test_table(size_t *);
+
+void
+obm_test_table(size_t *out)
+{
+	struct dir_info *d = mopts.malloc_pool[obm_thread_pool()];
+
+	out[0] = d->regions_total;
+	out[1] = d->regions_free;
+}
+
+/*
+ * Test hook (hidden): page i of this thread's cache of single pages, NULL past
+ * the last one.
  */
 OBM_HIDDEN void	*obm_test_cached_page(int);
 
 void *
 obm_test_cached_page(int i)
 {
-	struct smallcache *c = &mopts.malloc_pool[1 +
-	    obm_thread_id() % (mopts.malloc_mutexes - 1)]->smallcache[0];
+	struct smallcache *c = &mopts.malloc_pool[obm_thread_pool()]->smallcache[0];
 
 	return i < c->length ? MASK_POINTER(c->pages[i]) : NULL;
 }
@@ -1713,12 +1873,13 @@ hash(void *p)
 static inline struct dir_info *
 getpool(void)
 {
-	if (!obm_is_ready())
+	unsigned int n = obm_thread_pool();
+
+	if (n == 0)
 		return NULL;
 	if (atomic_load_explicit(&obm_atfork_pending, memory_order_relaxed))
 		obm_register_atfork_late();	/* OBM FIX (#10) */
-	return mopts.malloc_pool[1 + obm_thread_id() %
-	    (mopts.malloc_mutexes - 1)];
+	return mopts.malloc_pool[n];
 }
 
 static inline struct dir_info *
@@ -1897,7 +2058,7 @@ static void
 omalloc_init(void)
 {
 	const char *p, *q;
-	char b[16];
+	char b[OBM_CONF_LETTERS + 2];
 	int i, j;
 	size_t sb;
 
@@ -1992,6 +2153,39 @@ omalloc_poolinit(struct dir_info *d, int mmap_flag)
 	d->canary2 = ~d->canary1;
 }
 
+/*
+ * OBM FIX (#38): munmap() of a part of a mapping can fail with ENOMEM: it
+ * leaves two mappings, and Linux limits their number (vm.max_map_count).
+ * That is no corruption, but it aborted the program, in free() too.
+ * Returns 1 then, and nothing is unmapped.
+ */
+static int
+unmap_refused(struct dir_info *d, void *p, size_t sz)
+{
+	if (munmap(p, sz) == 0)
+		return 0;
+	if (errno != ENOMEM)
+		wrterror(d, "munmap %p", p);
+	return 1;
+}
+
+/*
+ * Unmap, or lose the pages: they are never used again.  The first clear
+ * bytes, which must be accessible, are cleared if so.  Linux also takes the
+ * memory back at once, unless it is locked.
+ */
+static void
+release(struct dir_info *d, void *p, size_t sz, size_t clear)
+{
+	if (!unmap_refused(d, p, sz))
+		return;
+	if (clear > 0)
+		obm_explicit_bzero(p, clear);
+#ifdef MADV_DONTNEED
+	(void)madvise(p, sz, MADV_DONTNEED);
+#endif
+}
+
 static int
 omalloc_grow(struct dir_info *d)
 {
@@ -2048,7 +2242,11 @@ insert(struct dir_info *d, void *p, size_t sz)
 	size_t mask;
 	void *q;
 
-	if (d->regions_free * 4 < d->regions_total || d->regions_total == 0) {
+	/*
+	 * At most half full (OpenBSD: three quarters): the runs that find()
+	 * and delete() walk stay short, for about 1% more memory.
+	 */
+	if (d->regions_free * 2 < d->regions_total || d->regions_total == 0) {
 		if (omalloc_grow(d))
 			return 1;
 	}
@@ -2125,19 +2323,21 @@ delete(struct dir_info *d, struct region_info *ri)
 static inline void
 junk_free(int junk, void *p, size_t sz)
 {
-	size_t i, step = 1;
+	size_t i, step;
 	uint64_t *lp = p;
 
 	if (junk == 0 || sz == 0)
 		return;
-	sz /= sizeof(uint64_t);
-	if (junk == 1) {
-		if (sz > MALLOC_PAGESIZE / sizeof(uint64_t))
-			sz = MALLOC_PAGESIZE / sizeof(uint64_t);
-		step = sz / 4;
-		if (step == 0)
-			step = 1;
+	if (junk == 2) {
+		memset(p, SOME_FREEJUNK, sz);
+		return;
 	}
+	sz /= sizeof(uint64_t);
+	if (sz > MALLOC_PAGESIZE / sizeof(uint64_t))
+		sz = MALLOC_PAGESIZE / sizeof(uint64_t);
+	step = sz / 4;
+	if (step == 0)
+		step = 1;
 	/* Do not always put the free junk bytes in the same spot.
 	   There is modulo bias here, but we ignore that. */
 	for (i = mopts.junk_loc % step; i < sz; i += step)
@@ -2171,6 +2371,17 @@ validate_junk(struct dir_info *pool, void *p, size_t argsz)
 	}
 }
 
+
+/*
+ * How much of a region of sz bytes is open while it is in the cache.  With
+ * guard pages, the last page of two or more is one and stays closed; a
+ * single page (of chunks) has none.
+ */
+static inline size_t
+open_size(size_t sz)
+{
+	return sz > MALLOC_PAGESIZE ? sz - mopts.malloc_guard : sz;
+}
 
 /*
  * Cache maintenance.
@@ -2220,35 +2431,36 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			d->bigcache_used -= d->bigcache[i].psize;
 			tmp = d->bigcache[i].psize << MALLOC_PAGESHIFT;
 			if (!mopts.malloc_freeunmap)
-				validate_junk(d, r, tmp);
-			if (munmap(r, tmp))
-				 wrterror(d, "munmap %p", r);
+				validate_junk(d, r, open_size(tmp));
+			release(d, r, tmp, 0);
+			d->bigcache[i].page = NULL;
+			d->bigcache[i].psize = 0;
 		}
 		
 		if (clear > 0)
 			obm_explicit_bzero(p, clear);
 		if (mopts.malloc_freeunmap) {
-			if (mprotect(p, sz, PROT_NONE))
-				/* OTTO FIX (#7): was r, possibly unset */
-				wrterror(d, "mprotect %p", p);
+			/* OBM FIX (#38): as for the small cache, below */
+			if (mprotect(p, sz, PROT_NONE)) {
+				release(d, p, sz, 0);
+				return;
+			}
 		} else
-			junk_free(d->malloc_junk, p, sz);
+			junk_free(d->malloc_junk, p, open_size(sz));
 		d->bigcache[i].page = p;
 		d->bigcache[i].psize = psz;
 		d->bigcache_used += psz;
 		return;
 	}
 	if (psz > MAX_SMALLCACHEABLE_SIZE || d->smallcache[psz - 1].max == 0) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
+		release(d, p, sz, clear);
 		return;
 	}
 	if (clear > 0)
 		obm_explicit_bzero(p, clear);
 	/* OBM FIX (#36): if it can't be closed, it must not stay in the cache */
 	if (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
+		release(d, p, sz, 0);
 		return;
 	}
 	cache = &d->smallcache[psz - 1];
@@ -2260,16 +2472,15 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		fresh = (uintptr_t)r & 1;
 		*(uintptr_t*)&r &= ~1UL;
 		if (!fresh && !mopts.malloc_freeunmap)
-			validate_junk(d, r, sz);
-		if (munmap(r, sz))
-			wrterror(d, "munmap %p", r);
+			validate_junk(d, r, open_size(sz));
+		release(d, r, sz, 0);
 		cache->length--;
 	} else
 		i = cache->length;
 
 	/* fill slot */
 	if (!mopts.malloc_freeunmap)
-		junk_free(d->malloc_junk, p, sz);
+		junk_free(d->malloc_junk, p, open_size(sz));
 	cache->pages[i] = p;
 	cache->length++;
 }
@@ -2292,11 +2503,15 @@ unmap_malloc0_page(struct dir_info *d, void *p)
 /*
  * OBM FIX (#36): with option U, a cached block that can't be opened stays
  * in the cache, and there is no memory (it was returned closed).
+ *
+ * With option U the junk of a cached block is not checked, but written once
+ * the block is open again; not at junk level 2, where every caller fills
+ * the whole block itself.
  */
 static void *
 map(struct dir_info *d, size_t sz, int zero_fill)
 {
-	size_t psz = sz >> MALLOC_PAGESHIFT;
+	size_t psz = sz >> MALLOC_PAGESHIFT, osz = open_size(sz);
 	u_short i;
 	void *p;
 	struct smallcache *cache;
@@ -2319,18 +2534,19 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			if (d->bigcache[i].psize == psz) {
 				p = d->bigcache[i].page;
 				if (mopts.malloc_freeunmap &&
-				    mprotect(p, sz, PROT_READ | PROT_WRITE))
+				    mprotect(p, osz, PROT_READ | PROT_WRITE))
 					return MAP_FAILED;
 				d->bigcache_used -= psz;
 				d->bigcache[i].page = NULL;
 				d->bigcache[i].psize = 0;
 
 				if (!mopts.malloc_freeunmap)
-					validate_junk(d, p, sz);
+					validate_junk(d, p, osz);
 				if (zero_fill)
-					memset(p, 0, sz);
-				else if (mopts.malloc_freeunmap)
-					junk_free(d->malloc_junk, p, sz);
+					memset(p, 0, osz);
+				else if (mopts.malloc_freeunmap &&
+				    d->malloc_junk < 2)
+					junk_free(d->malloc_junk, p, osz);
 				return p;
 			}
 			cached -= d->bigcache[i].psize;
@@ -2348,15 +2564,15 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			fresh = (uintptr_t)p & 1UL;
 			*(uintptr_t*)&p &= ~1UL;
 			if (mopts.malloc_freeunmap &&
-			    mprotect(p, sz, PROT_READ | PROT_WRITE))
+			    mprotect(p, osz, PROT_READ | PROT_WRITE))
 				return MAP_FAILED;
 			cache->pages[i] = cache->pages[--cache->length];
 			if (!fresh && !mopts.malloc_freeunmap)
-				validate_junk(d, p, sz);
+				validate_junk(d, p, osz);
 			if (zero_fill)
-				memset(p, 0, sz);
-			else if (mopts.malloc_freeunmap)
-				junk_free(d->malloc_junk, p, sz);
+				memset(p, 0, osz);
+			else if (mopts.malloc_freeunmap && d->malloc_junk < 2)
+				junk_free(d->malloc_junk, p, osz);
 			return p;
 		}
 		if (psz <= 1) {
@@ -2551,9 +2767,7 @@ canary_byte(const void *at)
 	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;
 	u_char b;
 
-	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-	b = (u_char)(x >> 56);
+	b = (u_char)(obm_mix64(x) >> 56);
 	if (b == 0 || b == SOME_JUNK || b == SOME_FREEJUNK)
 		b ^= 0xa5;
 	return b;
@@ -2577,7 +2791,7 @@ fill_canary(char *ptr, size_t sz, size_t allocated)
 static void *
 malloc_bytes(struct dir_info *d, size_t size)
 {
-	u_int i, j, k, r, bucket, listnum;
+	u_int i, j, k, r, bits, bucket, listnum;
 	u_short	*lp;
 	struct chunk_info *bp;
 	void *p;
@@ -2611,22 +2825,18 @@ malloc_bytes(struct dir_info *d, size_t size)
 	j = i % MALLOC_BITS;
 	i /= MALLOC_BITS;
 	lp = &bp->bits[i];
-	/* potentially start somewhere in a short */
-	if (j > 0 && *lp >> j)
-		k = ffs(*lp >> j) + j;
-	else {
-		/* no bit halfway, go to next full short */
-		for (;;) {
-			if (*lp) {
-				k = ffs(*lp);
-				break;
-			}
-			if (++i >= bp->offset)
-				i = 0;
-			lp = &bp->bits[i];
-		}
+	/* the free chunks of this short from j on, or else all of them */
+	bits = *lp & (~0U << j);
+	if (bits == 0)
+		bits = *lp;
+	while (bits == 0) {	/* none: on to the next short */
+		if (++i >= bp->offset)
+			i = 0;
+		lp = &bp->bits[i];
+		bits = *lp;
 	}
-	*lp ^= 1 << --k;
+	k = __builtin_ffs(bits) - 1;
+	*lp ^= 1 << k;
 
 	/* If there are no more free, remove from free-list */
 	if (--bp->free == 0)
@@ -2752,15 +2962,17 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 			errno = ENOMEM;
 			return NULL;
 		}
-		if (insert(pool, p, sz)) {
+		/*
+		 * OBM FIX (#38): no guard page (at Linux's limit on mappings),
+		 * no memory; this aborted.  Whoever takes the block from the
+		 * cache closes its guard page, or fails like this.
+		 */
+		if ((mopts.malloc_guard &&
+		    mprotect((char *)p + psz - mopts.malloc_guard,
+		    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {
 			unmap(pool, p, psz, 0);
 			errno = ENOMEM;
 			return NULL;
-		}
-		if (mopts.malloc_guard) {
-			if (mprotect((char *)p + psz - mopts.malloc_guard,
-			    mopts.malloc_guard, PROT_NONE))
-				wrterror(pool, "mprotect");
 		}
 
 		if (MALLOC_MOVE_COND(sz)) {
@@ -2912,7 +3124,6 @@ _malloc_init(int from_rthreads)
 	nmutexes = from_rthreads ? mopts.malloc_mutexes : 2;
 	for (i = 0; i < nmutexes; i++) {
 		d = mopts.malloc_pool[i];
-		d->malloc_mt = from_rthreads;
 		if (d->canary1 == ~d->canary2)
 			continue;
 		omalloc_poolsetup(d, i);
@@ -2968,6 +3179,13 @@ OBM_NAME(malloc_conceal)(size_t size)
 	return r;
 }
 
+/*
+ * Where findpool() last found a block of another pool for this thread, and
+ * so where it looks first next time: a thread that frees what another one
+ * allocates usually frees many.
+ */
+OBM_THREAD_VAR(unsigned int, obm_last_found);
+
 static struct region_info *
 findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
     const char ** saved_function, int lost_ok)
@@ -2982,20 +3200,25 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 	const char *func = argpool->func;
 
 	if (r == NULL) {
-		u_int i, nmutexes;
+		u_int i, own = argpool->mutex, start = obm_tget(obm_last_found);
 
-		nmutexes = mopts.malloc_pool[1]->malloc_mt ?
-		    mopts.malloc_mutexes : 2;
-		for (i = 1; i < nmutexes; i++) {
-			u_int j = (argpool->mutex + i) & (nmutexes - 1);
+		for (i = 0; i < mopts.malloc_mutexes; i++) {
+			u_int j = (start + i) & (mopts.malloc_mutexes - 1);
 
+			if (j == own)
+				continue;
 			pool->active--;
 			obm_unlock_pool(pool);
 			pool = mopts.malloc_pool[j];
 			obm_lock_pool(pool);
 			pool->active++;
+#ifdef OBM_TEST_HOOKS
+			atomic_fetch_add_explicit(&obm_pools_searched, 1,
+			    memory_order_relaxed);
+#endif
 			r = find(pool, p);
 			if (r != NULL) {
+				obm_tset(obm_last_found, j);
 				*saved_function = pool->func;
 				pool->func = func;
 				break;
@@ -3043,6 +3266,28 @@ check_delayed(struct dir_info *pool, void *p, const char *what)
 			wrterror(pool, "%s %p", what, p);
 }
 
+/*
+ * OBM FIX (#9): a block that grows or moves in place would make its old
+ * canary readable as data, and a canary that can be read can be forged
+ * (it depends only on its address and the key).  Overwrite it with junk
+ * first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
+ * OBM FIX (#40): the same when a block is freed.  The next owner of the
+ * memory could read the old canary, and it is good again for a later block
+ * of the same size there.
+ */
+static inline void
+hide_canary(void *p, size_t from, size_t end)
+{
+	size_t n;
+
+	if (!mopts.chunk_canaries || from >= end)
+		return;
+	n = end - from;
+	if (n > CHUNK_CHECK_LENGTH)
+		n = CHUNK_CHECK_LENGTH;
+	memset((char *)p + from, SOME_JUNK, n);
+}
+
 static void
 ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 {
@@ -3053,6 +3298,14 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 
 	r = findpool(p, *argpool, &pool, &saved_function, 1);
 	if (r == NULL) {		/* OBM FIX (#4): leaked, see findpool */
+		/*
+		 * OBM FIX (#39): freezero() must clear it all the same.  The
+		 * size can only be the caller's: the lost pool's records may
+		 * be half-updated.  For the same reason, free() cannot clear
+		 * a block of malloc_conceal() here.
+		 */
+		if (clear && argsz > 0)
+			obm_explicit_bzero(p, argsz);
 		if (*argpool != pool) {
 			pool->func = saved_function;
 			*argpool = pool;
@@ -3096,9 +3349,13 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			if (mopts.chunk_canaries)	/* OBM FIX (#7) */
+			if (mopts.chunk_canaries) {	/* OBM FIX (#7) */
 				validate_canary(pool, p, REQSIZE(r, sz),
 				    PAGEROUND(sz - mopts.malloc_guard));
+				/* OBM FIX (#40) */
+				hide_canary(p, REQSIZE(r, sz),
+				    PAGEROUND(sz - mopts.malloc_guard));
+			}
 		} else {
 			/* shifted towards the end */
 			if (p != MALLOC_MOVE(r->p, sz))
@@ -3109,27 +3366,20 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			}
 			p = r->p;
 		}
-		if (mopts.malloc_guard) {
-			if (sz < mopts.malloc_guard)
-				wrterror(pool, "guard size");
-			if (!mopts.malloc_freeunmap) {
-				if (mprotect((char *)p + PAGEROUND(sz) -
-				    mopts.malloc_guard, mopts.malloc_guard,
-				    PROT_READ | PROT_WRITE))
-					wrterror(pool, "mprotect");
-			}
-		}
+		if (sz < mopts.malloc_guard)
+			wrterror(pool, "guard size");
+		/* the guard page stays closed, see open_size() */
 		unmap(pool, p, PAGEROUND(sz), clear ? argsz : 0);
 		delete(pool, r);
 	} else {
 		void *tmp;
-		u_int i;
+		u_int i, chunknum;
 
 		/* Validate and optionally canary check */
 		struct chunk_info *info = (struct chunk_info *)r->size;
 		if (B2SIZE(info->bucket) != sz)
 			wrterror(pool, "internal struct corrupt");
-		find_chunknum(pool, info, p, mopts.chunk_canaries);
+		chunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);
 
 		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
 			check_delayed(pool, p, "double free");
@@ -3155,6 +3405,8 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 
 		if (clear && argsz > 0)
 			obm_explicit_bzero(p, argsz);
+		if (mopts.chunk_canaries && sz > 0)	/* OBM FIX (#40) */
+			hide_canary(p, info->bits[info->offset + chunknum], sz);
 		junk_free(pool->malloc_junk, p, sz);
 
 		i = getrbyte(pool) & MALLOC_DELAYED_CHUNK_MASK;
@@ -3250,25 +3502,6 @@ OBM_NAME(freezero)(void *ptr, size_t sz)
 	d->active--;
 	obm_unlock_pool(d);
 	errno = saved_errno;
-}
-
-/*
- * OBM FIX (#9): a block that grows or moves in place would make its old
- * canary readable as data, and a canary that can be read can be forged
- * (it depends only on its address and the key).  Overwrite it with junk
- * first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
- */
-static inline void
-hide_canary(void *p, size_t from, size_t end)
-{
-	size_t n;
-
-	if (!mopts.chunk_canaries || from >= end)
-		return;
-	n = end - from;
-	if (n > CHUNK_CHECK_LENGTH)
-		n = CHUNK_CHECK_LENGTH;
-	memset((char *)p + from, SOME_JUNK, n);
 }
 
 static void *
@@ -3383,14 +3616,29 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		} else if (rnewsz < roldsz) {
 			/* shrink number of pages */
 			if (mopts.malloc_guard) {
-				if (mprotect((char *)r->p + rnewsz -
-				    mopts.malloc_guard, mopts.malloc_guard,
-				    PROT_NONE))
-					wrterror(pool, "mprotect");
+				char *guard = (char *)r->p + rnewsz -
+				    mopts.malloc_guard;
+
+				/* data until now; nothing opens it again */
+				memset(guard, 0, mopts.malloc_guard);
+				if (mprotect(guard, mopts.malloc_guard,
+				    PROT_NONE)) {
+					/*
+					 * OBM FIX (#38): the block keeps its
+					 * pages; record what was asked for.
+					 */
+					hide_canary(p, datasz, roldsz -
+					    mopts.malloc_guard);
+					r->req = newsz + 1;
+					if (mopts.chunk_canaries)
+						fill_canary(p, newsz, roldsz -
+						    mopts.malloc_guard);
+					ret = p;
+					goto done;
+				}
 			}
-			if (munmap((char *)r->p + rnewsz, roldsz - rnewsz))
-				wrterror(pool, "munmap %p", (char *)r->p +
-				    rnewsz);
+			release(pool, (char *)r->p + rnewsz, roldsz - rnewsz,
+			    0);
 			r->size = gnewsz;
 			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz)) {
@@ -3596,8 +3844,11 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 		 * the new size, so upstream's stricter test holds.  Counting
 		 * the guard as data let a block of two pages pass with any
 		 * old size.
+		 * OBM FIX (#38): a shrunk block may have kept its pages; the
+		 * size it was shrunk to is then recorded.
 		 */
-		if (sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
+		if (r->req != oldsize + 1 &&
+		    sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
 		    (mopts.malloc_guard ?
 		    oldsize < (sz - mopts.malloc_guard) / 2 :
 		    PAGEROUND(oldsize) <= PAGEROUND(sz) / 2))
@@ -3705,12 +3956,15 @@ mapalign(struct dir_info *d, size_t alignment, size_t sz, int zero_fill)
 	if (p == MAP_FAILED)
 		return MAP_FAILED;
 	q = (char *)(((uintptr_t)p + alignment - 1) & ~(alignment - 1));
-	if (q != p) {
-		if (munmap(p, q - p))
-			wrterror(d, "munmap %p", p);
+	/* OBM FIX (#38): fail, rather than lose the rest at every call */
+	if (q != p && unmap_refused(d, p, q - p)) {
+		release(d, p, sz + alignment, 0);
+		return MAP_FAILED;
 	}
-	if (munmap(q + sz, alignment - (q - p)))
-		wrterror(d, "munmap %p", q + sz);
+	if (unmap_refused(d, q + sz, alignment - (q - p))) {
+		release(d, q, sz + alignment - (q - p), 0);
+		return MAP_FAILED;
+	}
 
 	return q;
 }
@@ -3789,16 +4043,12 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		return NULL;
 	}
 
-	if (insert(pool, p, sz)) {
+	if ((mopts.malloc_guard &&	/* OBM FIX (#38), see omalloc() */
+	    mprotect((char *)p + psz - mopts.malloc_guard,
+	    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {
 		unmap(pool, p, psz, 0);
 		errno = ENOMEM;
 		return NULL;
-	}
-
-	if (mopts.malloc_guard) {
-		if (mprotect((char *)p + psz - mopts.malloc_guard,
-		    mopts.malloc_guard, PROT_NONE))
-			wrterror(pool, "mprotect");
 	}
 
 	if (pool->malloc_junk == 2) {
@@ -3991,7 +4241,6 @@ obm_reset_pools(uint32_t lost)
 			continue;
 		d = mopts.malloc_pool[i];
 		memset(d, 0, sizeof(*d));
-		d->malloc_mt = 1;
 		omalloc_poolsetup(d, i);
 	}
 }
@@ -4095,6 +4344,91 @@ obm_register_atfork_late(void)
 }
 
 /*
+ * OBM FIX (#33): seal the library's own segments.  On OpenBSD, malloc is in
+ * libc, whose segments ld.so makes immutable like every library's loaded
+ * at startup.  Elsewhere nobody does, so code that could call mprotect()
+ * could rewrite the allocator itself, or its relocated pointers, whatever
+ * the options page's seal.  Only in the shared library (the Makefile
+ * defines OBM_SHARED_LIB): linked into a program, these are the program's
+ * segments, which it may have reason to change.  It is never unloaded
+ * (dlopen() is unsupported), so nothing needs to unmap them.
+ *
+ * From the constructor, not from obm_init(): by then the loader is done
+ * with them (it makes RELRO read-only after relocating), and the options
+ * page, inside the data segment, is already read-only.
+ */
+#if defined(OBM_SHARED_LIB) && OBM_HAVE_DL_ITERATE_PHDR && \
+    (defined(SYS_mseal) || defined(PROT_MAX))
+/* seal [lo, hi) as prot, but for the options page: obm_init() did that */
+static void
+obm_seal_range(uintptr_t lo, uintptr_t hi, int prot)
+{
+	uintptr_t o = (uintptr_t)&malloc_readonly;
+	uintptr_t oe = o + sizeof(malloc_readonly);
+
+	if (lo < oe && hi > o) {
+		if (lo < o)
+			obm_seal((void *)lo, o - lo, prot);
+		lo = oe;
+	}
+	if (lo < hi)
+		obm_seal((void *)lo, hi - lo, prot);
+}
+
+static int
+obm_seal_segments(struct dl_phdr_info *info, size_t size, void *arg)
+{
+	const __typeof__(info->dlpi_phdr[0]) *ph = info->dlpi_phdr;
+	uintptr_t here = (uintptr_t)&malloc_readonly, base = info->dlpi_addr;
+	uintptr_t lo, hi, ro = 0, roe = 0;
+	int i, prot, mine = 0;
+
+	(void)size;
+	(void)arg;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		lo = base + ph[i].p_vaddr;
+		hi = lo + ph[i].p_memsz;
+		if (ph[i].p_type == PT_LOAD && here >= lo && here < hi)
+			mine = 1;
+		/* read-only, as loaders round it: whole pages only */
+		if (ph[i].p_type == PT_GNU_RELRO) {
+			ro = lo & ~(uintptr_t)MALLOC_PAGEMASK;
+			roe = hi & ~(uintptr_t)MALLOC_PAGEMASK;
+		}
+	}
+	if (!mine)
+		return 0;			/* the next object */
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0)
+			continue;
+		lo = base + ph[i].p_vaddr;
+		hi = PAGEROUND(lo + ph[i].p_memsz);
+		lo &= ~(uintptr_t)MALLOC_PAGEMASK;
+		prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+		    ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+		    ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+		if (ro < roe && lo < roe && hi > ro) {
+			if (lo < ro)
+				obm_seal_range(lo, ro, prot);
+			obm_seal_range(ro > lo ? ro : lo,
+			    roe < hi ? roe : hi, PROT_READ);
+			lo = roe;
+		}
+		obm_seal_range(lo, hi, prot);
+	}
+	return 1;
+}
+
+static void
+obm_seal_library(void)
+{
+	(void)dl_iterate_phdr(obm_seal_segments, NULL);
+}
+#else
+#define obm_seal_library()	((void)0)
+#endif
+
+/*
  * Before the threads library is ready (obm_threads_ready()), leave the
  * setup to the first allocation.  OBM FIX (#18): in a static program on
  * DragonFly 6.4 a constructor that calls open() -- here, for the options
@@ -4107,6 +4441,8 @@ obm_constructor(void)
 {
 	if (!obm_is_ready() && obm_threads_ready())
 		obm_init();
+	if (obm_is_ready())
+		obm_seal_library();
 }
 
 /* ------------------------------------------------------------------ */

@@ -54,3 +54,4 @@ __pycache__/
 /obm_ldprobe.sym
 # debug info clang writes beside Mach-O programs (Darwin)
 *.dSYM/
+/tests/entry_marks
