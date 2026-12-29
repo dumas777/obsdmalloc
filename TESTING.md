@@ -79,7 +79,7 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | Solaris 11.4 | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
 | illumos | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `recursion` |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
+| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
 
 The eight sealing mutants are `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
@@ -91,7 +91,7 @@ If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixin
 
 ## make fuzz
 
-28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. On FreeBSD its size in memory may grow until little is free: the pages it gives back count as its own until the system needs them (swap stays unused). `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
+28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. On FreeBSD its size in memory may grow until little is free: the pages it gives back count as its own until the system needs them (swap stays unused). Do not run it where `make test` says that `static_munmap_fails_memory` was skipped because `madvise()` gives no memory back (GNU/Hurd): it could fill the machine. `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
 
 **Runs killed for lack of memory.** With option `M` (random placement, on by default on most systems) the sanitizer's own memory grows for as long as a run lasts. Machines with 4 GB or less, especially with 64 KiB pages, can run out. obsdmalloc's own memory does not grow this way. To finish on such a machine, use shorter runs, or turn `M` off by adding `m` to each option set:
 
