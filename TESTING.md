@@ -53,6 +53,8 @@ LD_PRELOAD=$PWD/tests/libobm_test.so ./tests/obmtest -t few_pools
 
 For a `static_*` test: `OBM_TEST_STATIC=1 ./tests/obmtest_static -t <name>`. If it still runs out of time, report it.
 
+With 64 KiB pages, `guard_after_reuse_GUJ` needs 1.2 GB of memory. Several runs at once on a small machine can fail it, with signal 14 or 9.
+
 **`fork_threads` on NetBSD** can fail this way now and then on any machine: NetBSD 11.1's dynamic linker can leave its lock held in the child of a `fork()`, whichever malloc is used ([PR 49816](https://gnats.netbsd.org/49816)). To tell it from a real failure, run the test again with `LD_BIND_NOW=1` in front, which avoids the bug. It must pass then.
 
 ## make mutate
@@ -69,7 +71,7 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 |---|---|
 | Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
 | Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants |
-| Linux riscv64 (Sv39) | `randmap_above_cap` |
+| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
 | FreeBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
 | MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
 | NetBSD | `conceal_madvise`, the eight sealing mutants |
@@ -107,7 +109,9 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
+| Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
+| FreeBSD arm64 with gcc | Ports gcc has no sanitizers there (`cannot find -lasan`). Use clang. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
 | NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
 | Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. See below. |
