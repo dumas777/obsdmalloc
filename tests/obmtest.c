@@ -4085,24 +4085,46 @@ pages_for_swap(void)
 }
 
 /*
+ * Does mincore() say of a page just written that it is modified?  FreeBSD's
+ * says 0 for every page on powerpc64 (e5500), which means nothing.
+ */
+static int
+mincore_tells(const unsigned char *p, size_t pg)
+{
+#if defined(MINCORE_MODIFIED) && defined(MINCORE_MODIFIED_OTHER)
+	char v = 0;
+
+	return mincore((void *)(uintptr_t)p, pg, &v) == 0 &&
+	    (v & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER)) != 0;
+#else
+	(void)p;
+	(void)pg;
+	return 0;
+#endif
+}
+
+/*
  * How many of these n pages still hold data, as far as the kernel is
  * concerned.  All were filled with bytes other than 0.  A page given back
  * reads as 0 at once on some systems.  Others take it when they need memory,
  * and until then only no longer count it as modified.  FreeBSD's mincore()
  * says so after MADV_DONTNEED too, but then the page waits to be written to
  * swap: before is what pages_for_swap() said before the pages were advised.
+ * ask: what mincore_tells() said; if not, only the contents count.
  */
 static size_t
-pages_held(const unsigned char *p, size_t n, size_t pg, long before)
+pages_held(const unsigned char *p, size_t n, size_t pg, long before, int ask)
 {
 	long now = pages_for_swap();
 	size_t i, held = 0;
 
+	(void)ask;
 	for (i = 0; i < n; i++) {
 #if defined(MINCORE_MODIFIED) && defined(MINCORE_MODIFIED_OTHER)
 		char v = 0;
 
-		if (mincore((void *)(uintptr_t)(p + i * pg), pg, &v) == 0 &&
+		if (ask && mincore((void *)(uintptr_t)(p + i * pg), pg, &v) ==
+		    0 &&
 		    !(v & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER)))
 			continue;
 #endif
@@ -4124,6 +4146,7 @@ t_static_munmap_fails_memory(void)
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 600, held;
 	unsigned char *p, *q;
 	long before;
+	int ask;
 
 	/* more than any cache takes, and enough to stand out in a count */
 	if (n * pg < 16 * 1024 * 1024)
@@ -4131,12 +4154,13 @@ t_static_munmap_fails_memory(void)
 	p = malloc(n * pg);
 	CHECK(p != NULL);
 	memset(p, 0x5a, n * pg);
-	CHECK(pages_held(p, n, pg, -1) == n);
+	ask = mincore_tells(p, pg);
+	CHECK(pages_held(p, n, pg, -1, ask) == n);
 	before = pages_for_swap();
 	obm_test_nomem(-1, 2);
 	free(p);
 	obm_test_nomem(-1, 0);
-	held = pages_held(p, n, pg, before);
+	held = pages_held(p, n, pg, before, ask);
 	if (held == 0)
 		return;
 	/* does this system take memory back at all, and show it? */
@@ -4151,7 +4175,7 @@ t_static_munmap_fails_memory(void)
 #ifdef MADV_FREE
 	(void)madvise((void *)q, n * pg, MADV_FREE);
 #endif
-	if (pages_held(q, n, pg, before) != 0)
+	if (pages_held(q, n, pg, before, ask) != 0)
 		skip("madvise() gives no memory back here, or does not show it");
 	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held, n);
 	CHECK(held == 0);
