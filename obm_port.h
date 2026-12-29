@@ -109,6 +109,26 @@
 #if __has_include(<sys/syscall.h>)
 #include <sys/syscall.h>		/* SYS_mseal (Linux 6.10+) */
 #endif
+#ifdef OBM_TEST_UNKNOWN_OS		/* as with older headers */
+#undef SYS_mseal
+#undef __NR_mseal
+#endif
+/*
+ * OBM FIX (#37): the headers' age decided whether a build could seal, not
+ * the kernel it runs on.  A kernel without the call answers ENOSYS, which
+ * obm_seal() accepts.  The number is the same on every architecture but
+ * Alpha, MIPS and x32: there sealing still needs headers that have it.
+ */
+#if defined(__linux__) && !defined(SYS_mseal)
+#if defined(__NR_mseal)
+#define SYS_mseal	__NR_mseal
+#elif !defined(__alpha__) && !defined(__mips__) && \
+    !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#else
+#pragma message("obsdmalloc: no SYS_mseal in the kernel headers: this build cannot seal its memory")
+#endif
+#endif
 #if __has_include(<sys/random.h>)
 #include <sys/random.h>		/* getentropy: here, not unistd.h (Darwin) */
 #endif

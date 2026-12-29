@@ -126,8 +126,8 @@ void		obm_test_randmap_fail(int);
 #pragma weak obm_test_randmap_fail
 /*
  * Also hidden: the library's next n mappings succeed and the ones after
- * them fail (n < 0: none does), and its every mprotect() fails (1) or not
- * (0), as when memory or the number of mappings runs out.
+ * them fail (n < 0: none does), and its every mprotect() (1), munmap() (2)
+ * or both (3) fail or not (0), as when memory or mappings run out.
  */
 void		obm_test_nomem(long, int);
 #pragma weak obm_test_nomem
@@ -2968,6 +2968,15 @@ t_static_randmap_range(void)
 }
 
 /*
+ * The test's own number for mseal(2), so that a library built with headers
+ * that lack it fails here instead of being excused (OBM FIX #37).
+ */
+#if defined(__linux__) && !defined(SYS_mseal) && !defined(__alpha__) && \
+    !defined(__mips__) && !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#endif
+
+/*
  * Can this kernel lock a mapping's protection for good?  Asked of a
  * scratch mapping, independently of the library: Linux 6.10+ mseal(2),
  * FreeBSD's PROT_MAX.  0: the library cannot either, nothing to check.
@@ -3817,6 +3826,241 @@ t_static_open_fails(void)
 		memset(p, 1, sz);
 		free(p);
 	}
+}
+
+/*
+ * OBM FIX (#38): at Linux's limit on mappings, mprotect() and munmap() of a
+ * part of a mapping fail, and that aborted the program.  Here every
+ * mprotect() fails: no guard page means no memory, never a block without
+ * one, and all is well afterwards.
+ */
+static void
+t_static_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	volatile char *p;
+	char *old;
+	void *q;
+	int i;
+
+	old = malloc(3 * pg);
+	CHECK(old != NULL);
+	memset(old, 7, 3 * pg);
+	/* a small block of pages, one for the big cache, one for neither */
+	for (i = 0; i < 3; i++) {
+		sz = (i == 0 ? 3 : i == 1 ? 40 : 600) * pg;
+		obm_test_nomem(-1, 1);
+		errno = 0;
+		CHECK(malloc(sz) == NULL && errno == ENOMEM);
+		q = NULL;
+		CHECK(posix_memalign(&q, 4 * pg, sz) == ENOMEM);
+		CHECK(realloc(old, sz + pg) == NULL);
+		obm_test_nomem(-1, 0);
+		p = malloc(sz);
+		CHECK(p != NULL);
+		memset((char *)p, 1, sz);
+		CHECK(faults(p + sz));
+		free((char *)p);
+		CHECK(posix_memalign(&q, 4 * pg, sz) == 0);
+		memset(q, 1, sz);
+		CHECK(faults((char *)q + sz));
+		free(q);
+	}
+	CHECK(old[0] == 7 && old[3 * pg - 1] == 7);
+	free(old);
+}
+
+/*
+ * ... and a block that shrinks keeps its pages, but is otherwise as if it
+ * had shrunk: the size, the canary, and no old canary left to read.
+ */
+static void
+t_static_shrink_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = 8 * pg - 100;
+	size_t small = 2 * pg + 100, i, same = 0;
+	unsigned char *p, *q, canary[32];
+	long opts[10];
+
+	free(malloc(1));
+	CHECK(obm_test_options(opts));
+	p = malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sz; i++)
+		p[i] = (unsigned char)i;
+	memcpy(canary, p + sz, sizeof(canary));
+	obm_test_nomem(-1, 1);
+	q = realloc(p, small);
+	obm_test_nomem(-1, 0);
+	if (opts[5] != 0)
+		skip("option R is on: realloc() always moves the block");
+	CHECK(q == p);
+	for (i = 0; i < small; i++)
+		CHECK(q[i] == (unsigned char)i);
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (opts[0] != 0)		/* option C: there is a canary */
+		CHECK(same < sizeof(canary) / 2);
+	CHECK(malloc_usable_size(q) == small);
+	/* its size is the new one for everyone */
+	q = recallocarray(q, small, small + 1, 1);
+	CHECK(q != NULL && q[small - 1] == (unsigned char)(small - 1) &&
+	    q[small] == 0);
+	freezero(q, small + 1);
+}
+
+static void
+t_static_shrink_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = malloc(8 * pg);
+
+	CHECK(p != NULL);
+	obm_test_nomem(-1, 1);
+	p = realloc((char *)p, 2 * pg + 100);
+	obm_test_nomem(-1, 0);
+	if (p == NULL) {		/* R: it had to move, and could not */
+		p = malloc(2 * pg + 100);
+		CHECK(p != NULL);
+	}
+	p[2 * pg + 100] ^= 0x5a;
+	free((char *)p);
+}
+
+/*
+ * ... and here every munmap() fails: free() and realloc() lose the pages,
+ * aligned allocation fails, and what must be cleared is.
+ */
+static void
+t_static_munmap_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, n = 3000;
+	unsigned char *p, *big[70];
+	static void *small[3000];
+	void *q = NULL;
+	int r;
+
+	for (i = 0; i < n; i++)
+		CHECK((small[i] = malloc(2000)) != NULL);
+	/* more than the big cache holds, and one that no cache takes */
+	for (i = 0; i < 70; i++)
+		CHECK((big[i] = malloc((40 + i) * pg)) != NULL);
+	p = malloc(600 * pg);
+	CHECK(p != NULL);
+	obm_test_nomem(-1, 2);
+	for (i = 0; i < n; i++)
+		free(small[i]);
+	for (i = 0; i < 70; i++)
+		free(big[i]);
+	free(p);
+	p = malloc(20 * pg);
+	CHECK(p != NULL);
+	memset(p, 3, 20 * pg);
+	p = realloc(p, 5 * pg);
+	CHECK(p != NULL && p[0] == 3 && p[5 * pg - 1] == 3);
+	free(p);
+	r = posix_memalign(&q, 4 * pg, 3 * pg);
+	CHECK(r == ENOMEM);
+	/*
+	 * no cache takes these.  Locked, as secrets often are: the kernel
+	 * then does not drop the contents by itself (if it may be locked).
+	 */
+	p = malloc_conceal(3 * pg);
+	CHECK(p != NULL);
+	(void)mlock(p, 1);
+	memset(p, 0x5a, 3 * pg);
+	freezero(p, 3 * pg);
+	for (i = 0; i < 3 * pg; i++)
+		CHECK(((volatile unsigned char *)p)[i] == 0);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < n; i++) {
+		CHECK((small[i] = malloc(2000)) != NULL);
+		memset(small[i], 1, 2000);
+	}
+	for (i = 0; i < n; i++)
+		free(small[i]);
+}
+
+/*
+ * OBM FIX (#39): in a fork child, freezero() of a block from a pool that
+ * was busy at the fork left the contents in memory.
+ */
+static void
+t_static_fork_freezero(void)
+{
+	size_t sizes[3] = { 100, 3000, 100000 }, i;
+	volatile unsigned char *p[3];
+	int j, status;
+	pid_t pid;
+
+	for (j = 0; j < 3; j++) {
+		p[j] = malloc(sizes[j]);
+		CHECK(p[j] != NULL);
+		memset((void *)p[j], 0x5a, sizes[j]);
+	}
+	obm_test_mark_busy(1);
+	pid = fork();
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		for (j = 0; j < 3; j++) {
+			freezero((void *)p[j], sizes[j]);
+			for (i = 0; i < sizes[j]; i++)
+				if (p[j][i] != 0)
+					break;
+			if (i < sizes[j])
+				fprintf(stderr, "freezero() of %zu bytes left "
+				    "them readable\n", sizes[j]);
+			CHECK(i == sizes[j]);
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * OBM FIX (#40): the canary of a freed block stayed in memory, for the next
+ * owner to read and to use for an overflow of a later block there.  By
+ * chance a byte of junk equals the canary's: count.
+ */
+static void
+canary_gone(size_t sz)
+{
+	unsigned char canary[15];	/* the slot's: 208 bytes or more */
+	void *keep[64];
+	volatile unsigned char *p;
+	size_t i, same = 0;
+
+	for (i = 0; i < 64; i++)	/* keep its page in use */
+		CHECK((keep[i] = malloc(sz)) != NULL);
+	p = malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sizeof(canary); i++)
+		canary[i] = p[sz + i];
+	free((void *)p);
+	if (faults((volatile char *)p))
+		skip("freed memory is out of reach here");
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (same >= sizeof(canary) / 2)
+		fprintf(stderr, "%zu of %zu canary bytes readable after free() "
+		    "of %zu bytes\n", same, sizeof(canary), sz);
+	CHECK(same < sizeof(canary) / 2);
+	for (i = 0; i < 64; i++)
+		free(keep[i]);
+}
+
+static void
+t_free_hides_canary(void)
+{
+	canary_gone(193);
+}
+
+static void
+t_free_hides_canary_large(void)
+{
+	canary_gone((size_t)sysconf(_SC_PAGESIZE) + 900);
 }
 
 /*
@@ -4926,6 +5170,22 @@ static const struct test tests[] = {
 	{ "static_close_fails_fresh", t_static_close_fails_fresh, OPT("U"),
 	    E_OK, NULL },
 	{ "static_open_fails",	t_static_open_fails,	OPT("U"), E_OK, NULL },
+	{ "static_guard_fails",	t_static_guard_fails,	OPT("G"), E_OK, NULL },
+	{ "static_guard_fails_all", t_static_guard_fails, OPT("CFGJJU"), E_OK,
+	    NULL },
+	{ "static_shrink_guard_fails", t_static_shrink_guard_fails, OPT("CG"),
+	    E_OK, NULL },
+	{ "static_shrink_guard_fails_G", t_static_shrink_guard_fails,
+	    OPT("G"), E_OK, NULL },
+	{ "static_shrink_canary", t_static_shrink_canary, OPT("CG"), E_ABORT,
+	    "canary corrupted" },
+	{ "static_munmap_fails", t_static_munmap_fails, NULL, E_OK, NULL },
+	{ "static_munmap_fails_CGU", t_static_munmap_fails, OPT("CGU"), E_OK,
+	    NULL },
+	{ "static_fork_freezero", t_static_fork_freezero, NULL, E_OK, NULL },
+	{ "free_hides_canary",	t_free_hides_canary,	OPT("C"), E_OK, NULL },
+	{ "free_hides_canary_large", t_free_hides_canary_large, OPT("C"),
+	    E_OK, NULL },
 	{ "static_findpool_last", t_static_findpool_last, NULL, E_OK, NULL },
 	{ "static_table_half_full", t_static_table_half_full, NULL, E_OK,
 	    NULL },

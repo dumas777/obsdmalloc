@@ -395,6 +395,7 @@ obm_errf(const char *fmt, ...)
 #ifndef OBM_MALLOC_CONF
 #define OBM_MALLOC_CONF		"/etc/obsdmalloc.conf"
 #endif
+#define OBM_CONF_LETTERS	64	/* the most options it can hold */
 
 static void
 obm_conf_unreadable(int err)
@@ -403,6 +404,12 @@ obm_conf_unreadable(int err)
 	    "effect\n", obm_progname(), OBM_MALLOC_CONF, err);
 }
 
+/*
+ * The first line of the options file, into buf (OBM_CONF_LETTERS + 2
+ * bytes: one more letter than may be used shows that the line is longer).
+ * OBM FIX (#41): a file that is not trusted, and what is left of a line
+ * that is too long, were dropped without a word.
+ */
 static int
 obm_read_conf(char *buf, size_t *lenp)
 {
@@ -423,11 +430,17 @@ obm_read_conf(char *buf, size_t *lenp)
 	 * Only a regular file (OTTO FIX #4), owned by root or by this
 	 * program's effective user, and not writable by group or others:
 	 * otherwise any local user could weaken every program, setuid ones
-	 * included.
+	 * included.  In a user namespace that does not map root, root's files
+	 * belong to the "nobody" ID, like those of every other unmapped user:
+	 * not to be trusted either.
 	 */
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
 	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+		obm_errf("%s: %s is not a regular file that belongs to root "
+		    "or this user and that only its owner can write to; its "
+		    "options are not in effect\n", obm_progname(),
+		    OBM_MALLOC_CONF);
 		obm_close(fd);
 		return -1;
 	}
@@ -441,6 +454,12 @@ obm_read_conf(char *buf, size_t *lenp)
 		return -1;
 	buf[n] = '\0';
 	buf[strcspn(buf, "\r\n")] = '\0';
+	if (strlen(buf) > OBM_CONF_LETTERS) {
+		buf[OBM_CONF_LETTERS] = '\0';
+		obm_errf("%s: %s: the line is too long; only its first %d "
+		    "options are in effect\n", obm_progname(),
+		    OBM_MALLOC_CONF, OBM_CONF_LETTERS);
+	}
 	*lenp = strlen(buf) + 1;
 	return 0;
 }
@@ -461,8 +480,9 @@ static void *obm_randmap(size_t, int, int, int, off_t);
 #ifdef OBM_TEST_HOOKS
 /*
  * Test hook (hidden): the next n mappings succeed and the ones after them
- * fail (n < 0: none does), and every mprotect() fails (noprot = 1) or not
- * (0), with ENOMEM, as when memory or the number of mappings runs out.
+ * fail (n < 0: none does), and every mprotect() (noprot & 1) and every
+ * munmap() (noprot & 2) fails or not, with ENOMEM, as when memory or the
+ * number of mappings runs out.
  */
 OBM_HIDDEN void	obm_test_nomem(long, int);
 
@@ -479,13 +499,24 @@ obm_test_nomem(long n, int noprot)
 static int
 obm_test_mprotect(void *p, size_t len, int prot)
 {
-	if (obm_noprot) {
+	if (obm_noprot & 1) {
 		errno = ENOMEM;
 		return -1;
 	}
 	return mprotect(p, len, prot);
 }
 #define mprotect(p, len, prot)	obm_test_mprotect((p), (len), (prot))
+
+static int
+obm_test_munmap(void *p, size_t len)
+{
+	if (obm_noprot & 2) {
+		errno = ENOMEM;
+		return -1;
+	}
+	return munmap(p, len);
+}
+#define munmap(p, len)	obm_test_munmap((p), (len))
 #endif /* OBM_TEST_HOOKS */
 
 static void *
@@ -866,8 +897,9 @@ obm_seal_guarded(char *p, size_t len)
  *
  * mmap() is asked for exactly that address and never to replace what is
  * there (mopts.map_noreplace); with no such flags it is only a hint.  A
- * few tries, then the kernel's choice: a crowded address space, or
- * Linux's limit on the number of mappings, never fails an allocation.
+ * few tries, then the kernel's choice: a crowded address space never fails
+ * an allocation.  Linux's limit on the number of mappings can (it is then
+ * reached sooner than without M, whose mappings the kernel can merge).
  */
 #define OBM_RWIN_SHIFT		26		/* 64 MiB windows */
 #define OBM_RWIN_USES		256		/* mappings per window */
@@ -2026,7 +2058,7 @@ static void
 omalloc_init(void)
 {
 	const char *p, *q;
-	char b[16];
+	char b[OBM_CONF_LETTERS + 2];
 	int i, j;
 	size_t sb;
 
@@ -2119,6 +2151,39 @@ omalloc_poolinit(struct dir_info *d, int mmap_flag)
 	d->malloc_junk = mopts.def_malloc_junk;
 	d->canary1 = mopts.malloc_canary ^ (uint32_t)(uintptr_t)d;
 	d->canary2 = ~d->canary1;
+}
+
+/*
+ * OBM FIX (#38): munmap() of a part of a mapping can fail with ENOMEM: it
+ * leaves two mappings, and Linux limits their number (vm.max_map_count).
+ * That is no corruption, but it aborted the program, in free() too.
+ * Returns 1 then, and nothing is unmapped.
+ */
+static int
+unmap_refused(struct dir_info *d, void *p, size_t sz)
+{
+	if (munmap(p, sz) == 0)
+		return 0;
+	if (errno != ENOMEM)
+		wrterror(d, "munmap %p", p);
+	return 1;
+}
+
+/*
+ * Unmap, or lose the pages: they are never used again.  The first clear
+ * bytes, which must be accessible, are cleared if so.  Linux also takes the
+ * memory back at once, unless it is locked.
+ */
+static void
+release(struct dir_info *d, void *p, size_t sz, size_t clear)
+{
+	if (!unmap_refused(d, p, sz))
+		return;
+	if (clear > 0)
+		obm_explicit_bzero(p, clear);
+#ifdef MADV_DONTNEED
+	(void)madvise(p, sz, MADV_DONTNEED);
+#endif
 }
 
 static int
@@ -2367,16 +2432,19 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			tmp = d->bigcache[i].psize << MALLOC_PAGESHIFT;
 			if (!mopts.malloc_freeunmap)
 				validate_junk(d, r, open_size(tmp));
-			if (munmap(r, tmp))
-				 wrterror(d, "munmap %p", r);
+			release(d, r, tmp, 0);
+			d->bigcache[i].page = NULL;
+			d->bigcache[i].psize = 0;
 		}
 		
 		if (clear > 0)
 			obm_explicit_bzero(p, clear);
 		if (mopts.malloc_freeunmap) {
-			if (mprotect(p, sz, PROT_NONE))
-				/* OTTO FIX (#7): was r, possibly unset */
-				wrterror(d, "mprotect %p", p);
+			/* OBM FIX (#38): as for the small cache, below */
+			if (mprotect(p, sz, PROT_NONE)) {
+				release(d, p, sz, 0);
+				return;
+			}
 		} else
 			junk_free(d->malloc_junk, p, open_size(sz));
 		d->bigcache[i].page = p;
@@ -2385,16 +2453,14 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		return;
 	}
 	if (psz > MAX_SMALLCACHEABLE_SIZE || d->smallcache[psz - 1].max == 0) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
+		release(d, p, sz, clear);
 		return;
 	}
 	if (clear > 0)
 		obm_explicit_bzero(p, clear);
 	/* OBM FIX (#36): if it can't be closed, it must not stay in the cache */
 	if (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
+		release(d, p, sz, 0);
 		return;
 	}
 	cache = &d->smallcache[psz - 1];
@@ -2407,8 +2473,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		*(uintptr_t*)&r &= ~1UL;
 		if (!fresh && !mopts.malloc_freeunmap)
 			validate_junk(d, r, open_size(sz));
-		if (munmap(r, sz))
-			wrterror(d, "munmap %p", r);
+		release(d, r, sz, 0);
 		cache->length--;
 	} else
 		i = cache->length;
@@ -2897,15 +2962,17 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 			errno = ENOMEM;
 			return NULL;
 		}
-		if (insert(pool, p, sz)) {
+		/*
+		 * OBM FIX (#38): no guard page (at Linux's limit on mappings),
+		 * no memory; this aborted.  Whoever takes the block from the
+		 * cache closes its guard page, or fails like this.
+		 */
+		if ((mopts.malloc_guard &&
+		    mprotect((char *)p + psz - mopts.malloc_guard,
+		    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {
 			unmap(pool, p, psz, 0);
 			errno = ENOMEM;
 			return NULL;
-		}
-		if (mopts.malloc_guard) {
-			if (mprotect((char *)p + psz - mopts.malloc_guard,
-			    mopts.malloc_guard, PROT_NONE))
-				wrterror(pool, "mprotect");
 		}
 
 		if (MALLOC_MOVE_COND(sz)) {
@@ -3199,6 +3266,28 @@ check_delayed(struct dir_info *pool, void *p, const char *what)
 			wrterror(pool, "%s %p", what, p);
 }
 
+/*
+ * OBM FIX (#9): a block that grows or moves in place would make its old
+ * canary readable as data, and a canary that can be read can be forged
+ * (it depends only on its address and the key).  Overwrite it with junk
+ * first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
+ * OBM FIX (#40): the same when a block is freed.  The next owner of the
+ * memory could read the old canary, and it is good again for a later block
+ * of the same size there.
+ */
+static inline void
+hide_canary(void *p, size_t from, size_t end)
+{
+	size_t n;
+
+	if (!mopts.chunk_canaries || from >= end)
+		return;
+	n = end - from;
+	if (n > CHUNK_CHECK_LENGTH)
+		n = CHUNK_CHECK_LENGTH;
+	memset((char *)p + from, SOME_JUNK, n);
+}
+
 static void
 ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 {
@@ -3209,6 +3298,14 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 
 	r = findpool(p, *argpool, &pool, &saved_function, 1);
 	if (r == NULL) {		/* OBM FIX (#4): leaked, see findpool */
+		/*
+		 * OBM FIX (#39): freezero() must clear it all the same.  The
+		 * size can only be the caller's: the lost pool's records may
+		 * be half-updated.  For the same reason, free() cannot clear
+		 * a block of malloc_conceal() here.
+		 */
+		if (clear && argsz > 0)
+			obm_explicit_bzero(p, argsz);
 		if (*argpool != pool) {
 			pool->func = saved_function;
 			*argpool = pool;
@@ -3252,9 +3349,13 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			if (mopts.chunk_canaries)	/* OBM FIX (#7) */
+			if (mopts.chunk_canaries) {	/* OBM FIX (#7) */
 				validate_canary(pool, p, REQSIZE(r, sz),
 				    PAGEROUND(sz - mopts.malloc_guard));
+				/* OBM FIX (#40) */
+				hide_canary(p, REQSIZE(r, sz),
+				    PAGEROUND(sz - mopts.malloc_guard));
+			}
 		} else {
 			/* shifted towards the end */
 			if (p != MALLOC_MOVE(r->p, sz))
@@ -3272,13 +3373,13 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		delete(pool, r);
 	} else {
 		void *tmp;
-		u_int i;
+		u_int i, chunknum;
 
 		/* Validate and optionally canary check */
 		struct chunk_info *info = (struct chunk_info *)r->size;
 		if (B2SIZE(info->bucket) != sz)
 			wrterror(pool, "internal struct corrupt");
-		find_chunknum(pool, info, p, mopts.chunk_canaries);
+		chunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);
 
 		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
 			check_delayed(pool, p, "double free");
@@ -3304,6 +3405,8 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 
 		if (clear && argsz > 0)
 			obm_explicit_bzero(p, argsz);
+		if (mopts.chunk_canaries && sz > 0)	/* OBM FIX (#40) */
+			hide_canary(p, info->bits[info->offset + chunknum], sz);
 		junk_free(pool->malloc_junk, p, sz);
 
 		i = getrbyte(pool) & MALLOC_DELAYED_CHUNK_MASK;
@@ -3399,25 +3502,6 @@ OBM_NAME(freezero)(void *ptr, size_t sz)
 	d->active--;
 	obm_unlock_pool(d);
 	errno = saved_errno;
-}
-
-/*
- * OBM FIX (#9): a block that grows or moves in place would make its old
- * canary readable as data, and a canary that can be read can be forged
- * (it depends only on its address and the key).  Overwrite it with junk
- * first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
- */
-static inline void
-hide_canary(void *p, size_t from, size_t end)
-{
-	size_t n;
-
-	if (!mopts.chunk_canaries || from >= end)
-		return;
-	n = end - from;
-	if (n > CHUNK_CHECK_LENGTH)
-		n = CHUNK_CHECK_LENGTH;
-	memset((char *)p + from, SOME_JUNK, n);
 }
 
 static void *
@@ -3538,12 +3622,23 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				/* data until now; nothing opens it again */
 				memset(guard, 0, mopts.malloc_guard);
 				if (mprotect(guard, mopts.malloc_guard,
-				    PROT_NONE))
-					wrterror(pool, "mprotect");
+				    PROT_NONE)) {
+					/*
+					 * OBM FIX (#38): the block keeps its
+					 * pages; record what was asked for.
+					 */
+					hide_canary(p, datasz, roldsz -
+					    mopts.malloc_guard);
+					r->req = newsz + 1;
+					if (mopts.chunk_canaries)
+						fill_canary(p, newsz, roldsz -
+						    mopts.malloc_guard);
+					ret = p;
+					goto done;
+				}
 			}
-			if (munmap((char *)r->p + rnewsz, roldsz - rnewsz))
-				wrterror(pool, "munmap %p", (char *)r->p +
-				    rnewsz);
+			release(pool, (char *)r->p + rnewsz, roldsz - rnewsz,
+			    0);
 			r->size = gnewsz;
 			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz)) {
@@ -3749,8 +3844,11 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 		 * the new size, so upstream's stricter test holds.  Counting
 		 * the guard as data let a block of two pages pass with any
 		 * old size.
+		 * OBM FIX (#38): a shrunk block may have kept its pages; the
+		 * size it was shrunk to is then recorded.
 		 */
-		if (sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
+		if (r->req != oldsize + 1 &&
+		    sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
 		    (mopts.malloc_guard ?
 		    oldsize < (sz - mopts.malloc_guard) / 2 :
 		    PAGEROUND(oldsize) <= PAGEROUND(sz) / 2))
@@ -3858,12 +3956,15 @@ mapalign(struct dir_info *d, size_t alignment, size_t sz, int zero_fill)
 	if (p == MAP_FAILED)
 		return MAP_FAILED;
 	q = (char *)(((uintptr_t)p + alignment - 1) & ~(alignment - 1));
-	if (q != p) {
-		if (munmap(p, q - p))
-			wrterror(d, "munmap %p", p);
+	/* OBM FIX (#38): fail, rather than lose the rest at every call */
+	if (q != p && unmap_refused(d, p, q - p)) {
+		release(d, p, sz + alignment, 0);
+		return MAP_FAILED;
 	}
-	if (munmap(q + sz, alignment - (q - p)))
-		wrterror(d, "munmap %p", q + sz);
+	if (unmap_refused(d, q + sz, alignment - (q - p))) {
+		release(d, q, sz + alignment - (q - p), 0);
+		return MAP_FAILED;
+	}
 
 	return q;
 }
@@ -3942,16 +4043,12 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		return NULL;
 	}
 
-	if (insert(pool, p, sz)) {
+	if ((mopts.malloc_guard &&	/* OBM FIX (#38), see omalloc() */
+	    mprotect((char *)p + psz - mopts.malloc_guard,
+	    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {
 		unmap(pool, p, psz, 0);
 		errno = ENOMEM;
 		return NULL;
-	}
-
-	if (mopts.malloc_guard) {
-		if (mprotect((char *)p + psz - mopts.malloc_guard,
-		    mopts.malloc_guard, PROT_NONE))
-			wrterror(pool, "mprotect");
 	}
 
 	if (pool->malloc_junk == 2) {

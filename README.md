@@ -104,8 +104,10 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 
 `S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
 
+Linux limits the number of mappings of a process (`vm.max_map_count`, 65530 by default on many systems). At the limit, allocations return NULL. With `G`, and so with `S` or `CFGJU`, each block of more than half a page needs two mappings, so the usual limit is reached at about 32,700 such blocks, whatever their size (78 MiB in blocks of 2500 bytes); `m` does not help there. With the default options it is about 66,000 blocks of more than a page, and with `m` more. For a program that keeps that many, raise the limit (`sysctl vm.max_map_count=1048576`, which some distributions already set).
+
 One letter is obsdmalloc's own, not OpenBSD's:
-- `M`/`m`: random placement of the allocator's mappings, on by default (except on GNU/Hurd, whose kernel keeps a process's page tables until it exits: there `M` could fill the kernel's own memory map and hang the system; and on NetBSD, whose amd64 kernel panicked freeing the page tables of a process that had used it; `M` still turns it on, at that risk). OpenBSD's kernel puts every `mmap()` at a random address; Linux and the other BSDs randomise only where the mapping area starts and then pack mappings next to each other, so an overflow off the end of one large block runs into the next, and one leaked address gives away the others. With `M`, obsdmalloc picks random addresses itself, wherever the kernel can map at an exact address without replacing anything (Linux 4.17+, FreeBSD, DragonFly) or honours a hint (NetBSD), and never in the space kept for the stack or the data segment. It costs no measurable speed; page tables grow (about 3% of the memory in use, for a heap of many large blocks), and each large block becomes a mapping of its own. `m` turns it off, for a program that runs into a limit on mappings (Linux: `vm.max_map_count`); when no random address can be had, the kernel places the mapping, so allocations never fail for want of one.
+- `M`/`m`: random placement of the allocator's mappings, on by default (except on GNU/Hurd, whose kernel keeps a process's page tables until it exits: there `M` could fill the kernel's own memory map and hang the system; and on NetBSD, whose amd64 kernel panicked freeing the page tables of a process that had used it; `M` still turns it on, at that risk). OpenBSD's kernel puts every `mmap()` at a random address; Linux and the other BSDs randomise only where the mapping area starts and then pack mappings next to each other, so an overflow off the end of one large block runs into the next, and one leaked address gives away the others. With `M`, obsdmalloc picks random addresses itself, wherever the kernel can map at an exact address without replacing anything (Linux 4.17+, FreeBSD, DragonFly) or honours a hint (NetBSD), and never in the space kept for the stack or the data segment. It costs no measurable speed; page tables grow (about 3% of the memory in use, for a heap of many large blocks), and each large block becomes a mapping of its own. `m` turns it off, for a program that runs into a limit on mappings (Linux: `vm.max_map_count`); when no random address can be had, the kernel places the mapping.
 
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
@@ -114,7 +116,7 @@ They are read in this order, later ones adding to earlier ones:
 
 ### The options file
 
-`/etc/obsdmalloc.conf` sets options for every program that uses obsdmalloc. It takes the place of OpenBSD's `vm.malloc_conf` sysctl, but its format is simpler: the first line is just the option letters, exactly as you would write them in `OBSDMALLOC_OPTIONS`. There is no `vm.malloc_conf=` prefix and no `KEY=value` syntax, and any lines after the first are ignored.
+`/etc/obsdmalloc.conf` sets options for every program that uses obsdmalloc. It takes the place of OpenBSD's `vm.malloc_conf` sysctl, but its format is simpler: the first line is just the option letters, exactly as you would write them in `OBSDMALLOC_OPTIONS`. There is no `vm.malloc_conf=` prefix and no `KEY=value` syntax, and any lines after the first are ignored. At most 64 letters are used; a longer line prints a warning.
 
 For example, to turn on canaries, guard pages and more junk filling for everything (as root):
 
@@ -134,14 +136,14 @@ Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take e
 
 Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/obsdmalloc.conf (error N); its options are not in effect` and runs without them. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/obsdmalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
 
-The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is silently ignored, because anyone who could write it could weaken every program, set-user-ID ones included.
+The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is ignored, with a warning that says so, because anyone who could write it could weaken every program, set-user-ID ones included. This also happens to root's own file in a user namespace that does not map root, such as some rootless containers and sandboxes: there it seems to belong to "nobody", like every other unmapped user's files. Set `OBSDMALLOC_OPTIONS` inside instead.
 
 ## Tests
 
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 191 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 201 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -160,7 +162,7 @@ Each command that passes says so in its last line. Some results that look odd ar
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 114 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 129 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

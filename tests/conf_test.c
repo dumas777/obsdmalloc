@@ -31,13 +31,15 @@ static const char *self;
  * by address: a compiler may give an identical string literal the same
  * address, as clang did.)
  */
-enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP };
+enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP, TOO_LONG };
 
 /*
- * What the library says when the file is there but cannot be read: only
- * then (a missing file is the normal case, and says nothing).
+ * What the library says when the file is there but cannot be read or is
+ * not to be trusted, and when its line is too long: only then (a missing
+ * file is the normal case, and says nothing).
  */
 #define WARNING	"its options are not in effect"
+#define CUT	"only its first 64 options are in effect"
 
 /*
  * A child still running after this long is stuck at startup.  The parent
@@ -130,13 +132,14 @@ check_kind(const char *name, enum kind kind, const char *conf,
 	err[len] = '\0';
 	waitpid(pid, &status, 0);
 	aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-	/* warned exactly when the file is there but cannot be read */
-	warned = strstr(err, WARNING) != NULL;
+	/* warned exactly when options are left out */
+	warned = strstr(err, kind == TOO_LONG ? CUT : WARNING) != NULL ||
+	    (kind != TOO_LONG && strstr(err, CUT) != NULL);
 	if (stuck) {
 		printf("%-24s FAIL\n    stuck at startup: killed after %d s\n",
 		    name, STUCK_SECS);
 		failures++;
-	} else if (warned != (kind == UNREADABLE || kind == LOOP)) {
+	} else if (warned != (kind != NO_FILE && kind != REGULAR)) {
 		printf("%-24s FAIL\n    %s warning; stderr: %s\n", name,
 		    warned ? "unexpected" : "no", err);
 		failures++;
@@ -171,8 +174,14 @@ main(int argc, char *argv[])
 	check("conf_only_first_line", "J\nX\n", 0);
 	/* the README's example form: several letters, no prefix */
 	check("conf_several_options", "CGJX\n", 1);
-	/* longer than the internal buffer: truncated, never overflowed */
-	check("conf_long_line", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+	/* more than OpenBSD's 15: those at the end were lost (OBM FIX #41) */
+	check("conf_20_letters", ">>>>>>>>+++++++CFGJX\n", 1);
+	check("conf_64_letters", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	    "xxxxxxxxxxxxxxxxxxxxxxxX\n# a comment\n", 1);
+	/* longer than that: truncated, with a warning, never overflowed */
+	check_kind("conf_65_letters", TOO_LONG, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxX\n", 0);
+	check_kind("conf_long_line", TOO_LONG, "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 	    "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n", 1);
 	check("conf_empty", "", 0);
 	/* OTTO FIX (#4): a FIFO must not hang every program at startup */
@@ -180,7 +189,7 @@ main(int argc, char *argv[])
 	/*
 	 * A file that others can write to must be ignored: any local user
 	 * could otherwise weaken every program, setuid ones included.
-	 * Found by review.
+	 * Found by review.  Not silently (OBM FIX #41).
 	 */
 	check_kind("conf_writable_ignored", WRITABLE, "X\n", 0);
 	/*

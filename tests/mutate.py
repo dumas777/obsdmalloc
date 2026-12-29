@@ -279,6 +279,65 @@ MUTANTS = [
     # mprotect() can fail (OBM FIX #35, #36): junk written to the closed
     # page of malloc(0); a block that stays open in the cache; one that is
     # returned closed; spare pages that stay open
+    # at the limit on mappings (OBM FIX #38): aborts, a block without its
+    # guard page, a shrunk one that keeps its old size, secrets left behind
+    ('guard_failure_aborts', 'obsdmalloc.c',
+     [('\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n',
+       '\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n'
+       '\t\t\twrterror(pool, "mprotect");\n')],
+     'static:static_guard_fails', []),
+    ('guard_failure_ignored', 'obsdmalloc.c',
+     [('\t\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n',
+       '\t\t    mopts.malloc_guard, PROT_NONE) > 0) || '
+       'insert(pool, p, sz)) {\n')],
+     'static:static_guard_fails', []),
+    ('guard_failure_ignored_aligned', 'obsdmalloc.c',
+     [('\t    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz)) {\n'
+       '\t\tunmap',
+       '\t    mopts.malloc_guard, PROT_NONE) > 0) || insert(pool, p, sz)) {\n'
+       '\t\tunmap')],
+     'static:static_guard_fails', []),
+    ('shrink_failure_forgets_size', 'obsdmalloc.c',
+     [('\t\t\t\t\tr->req = newsz + 1;\n', '')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_shows_canary', 'obsdmalloc.c',
+     [('\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
+       '\t\t\t\t\t    mopts.malloc_guard);\n\t\t\t\t\tr->req',
+       '\t\t\t\t\tr->req')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_no_canary', 'obsdmalloc.c',
+     [('\t\t\t\t\t\tfill_canary(p, newsz, roldsz -\n'
+       '\t\t\t\t\t\t    mopts.malloc_guard);\n', '\t\t\t\t\t\t;\n')],
+     'static:static_shrink_guard_fails', []),
+    ('shrink_failure_recalloc', 'obsdmalloc.c',
+     [('\t\tif (r->req != oldsize + 1 &&\n\t\t    sz', '\t\tif (sz')],
+     'static:static_shrink_guard_fails_G', []),
+    ('munmap_failure_aborts', 'obsdmalloc.c',
+     [('\tif (errno != ENOMEM)\n\t\twrterror(d, "munmap %p", p);',
+       '\twrterror(d, "munmap %p", p);')],
+     'static:static_munmap_fails', []),
+    ('munmap_failure_not_cleared', 'obsdmalloc.c',
+     [('\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (clear > 0)',
+       '\tif (!unmap_refused(d, p, sz))\n\t\treturn;\n\tif (0)')],
+     'static:static_munmap_fails', []),
+    # a freed block's canary stays readable (OBM FIX #40)
+    ('freed_chunk_shows_canary', 'obsdmalloc.c',
+     [('\t\t\thide_canary(p, info->bits[info->offset + chunknum], sz);\n',
+       '\t\t\t;\n')],
+     'runner:free_hides_canary', []),
+    ('freed_large_shows_canary', 'obsdmalloc.c',
+     [('\t\t\t\thide_canary(p, REQSIZE(r, sz),\n'
+       '\t\t\t\t    PAGEROUND(sz - mopts.malloc_guard));\n', '')],
+     'runner:free_hides_canary_large', []),
+    # freezero() in a fork child, of a busy pool's block (OBM FIX #39)
+    ('fork_freezero_skips', 'obsdmalloc.c',
+     [('\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (clear &&',
+       '\t\t * a block of malloc_conceal() here.\n\t\t */\n\t\tif (0 &&')],
+     'static:static_fork_freezero', []),
+    # built with headers older than the kernel (OBM FIX #37)
+    ('seal_old_headers', 'obm_port.h',
+     [('#define SYS_mseal\t462\n', '')],
+     'runner:library_sealed', ['-DOBM_SHARED_LIB', '-DOBM_TEST_UNKNOWN_OS']),
     ('malloc0_nomem_junks', 'obsdmalloc.c',
      [('\tif (bucket == 0)\n\t\tunmap_malloc0_page(d, pp);',
        '\tif (0)\n\t\tunmap_malloc0_page(d, pp);')],
@@ -328,6 +387,14 @@ MUTANTS = [
     ('conf_unreadable_silent', 'obsdmalloc.c',
      [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
        '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+    # ... nor one that is not trusted, nor the end of a long line (OBM FIX
+    # #41)
+    ('conf_untrusted_silent', 'obsdmalloc.c',
+     [('\t\tobm_errf("%s: %s is not a regular file',
+       '\t\tif (0) obm_errf("%s: %s is not a regular file')], 'conf', []),
+    ('conf_cut_silent', 'obsdmalloc.c',
+     [('\t\tobm_errf("%s: %s: the line is too long',
+       '\t\tif (0) obm_errf("%s: %s: the line is too long')], 'conf', []),
     # ... but a missing one, also behind a file on its path, says nothing
     ('conf_notdir_warns', 'obsdmalloc.c',
      [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n',
@@ -700,6 +767,9 @@ NORMAL = {
     'seal_inside_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_caches_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_library_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'seal_old_headers': ('probe', lambda: no_mseal(),
+        'the kernel has no mseal(2), or a sandbox refuses it, so there is '
+        'no number to know'),
     'seal_library_all': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_library_data_gap': (
         'unreached',
@@ -804,6 +874,28 @@ def relock_refused(flags=()):
 
 def kernel_scatters():
     return probe('probe_scatter', SCATTER_C) == 0
+
+
+MSEAL_C = '''
+#include <sys/mman.h>
+#include <unistd.h>
+int
+main(void)
+{
+#ifdef __linux__
+	long pg = sysconf(_SC_PAGESIZE);
+	void *p = mmap(0, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	return p != MAP_FAILED && syscall(462, p, pg, 0) == 0;
+#else
+	return 0;
+#endif
+}
+'''
+
+
+def no_mseal():
+    return probe('probe_mseal', MSEAL_C) == 0
 
 
 def early_abort_exits():

@@ -70,16 +70,16 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | System | Not caught, normally |
 |---|---|
 | Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
-| Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants |
+| Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants, `seal_old_headers` |
 | Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
-| FreeBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| MidnightBSD | `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| NetBSD | `conceal_madvise`, the eight sealing mutants |
-| DragonFly BSD | the eight sealing mutants, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| Solaris 11.4 | the eight sealing mutants, `wipe_on_fork_off`, `recursion` |
-| illumos | `conceal_madvise`, the eight sealing mutants, `recursion` |
-| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
+| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| NetBSD | `conceal_madvise`, the eight sealing mutants, `seal_old_headers` |
+| DragonFly BSD | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| Solaris 11.4 | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
+| illumos | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `recursion` |
+| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
+| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth` |
 
 The eight sealing mutants are `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
