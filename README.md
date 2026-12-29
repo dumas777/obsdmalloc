@@ -30,7 +30,9 @@ make test            # the test suite
 make install PREFIX=/usr/local      # library and header; DESTDIR works
 ```
 
-GCC and Clang are supported equally, and so are the GNU and LLVM binutils. `CC`, `CXX`, `AR`, `NM` and `LDFLAGS` can be overridden. Two targets build and test with one toolchain only:
+GCC and Clang are supported equally, and so are the GNU and LLVM binutils. `CC`, `CXX`, `AR`, `NM` and `LDFLAGS` can be overridden. `make install` puts a new library in place of the old one, so you can update it while programs use it: they keep the old one until they are restarted.
+
+Two targets build and test with one toolchain only:
 
 ```sh
 make gnu-test        # gcc, g++, ld.bfd, ar, nm

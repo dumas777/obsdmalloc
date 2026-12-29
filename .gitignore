@@ -29,6 +29,7 @@ core
 /tests/suid_check
 /tests/obmtest.conf
 /tests/preload-tmp/
+/tests/install-tmp/
 /tests/san-tmp/
 /tests/san_control.out
 /tests/corpus/

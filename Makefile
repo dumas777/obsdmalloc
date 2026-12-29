@@ -691,6 +691,7 @@ test: all $(TESTS) $(TEST_SOS)
 	done; \
 	sh tests/replay.sh tests/fuzz_ops $$lib || rc=1; \
 	sh tests/preload_programs.sh libobsdmalloc.so || rc=1; \
+	sh tests/check_install.sh "$(MAKE)" libobsdmalloc.so.$(SOVERSION) || rc=1; \
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
 	    ./tests/spawn_control tests/spawnlib.so || rc=1; \
 	sh tests/check_san_run.sh tests/san-tmp || rc=1; \
@@ -861,14 +862,20 @@ bench: tests/bench tests/libobm_test.so
 # --- install -------------------------------------------------------------
 
 # POSIX tools only: install(1) takes different options on different
-# systems (Solaris).
+# systems (Solaris).  The library is renamed into place, never written over
+# the old one: programs that use it have that file mapped and would crash,
+# cp too where every program is preloaded (tests/check_install.sh).
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
 	cp obsdmalloc.h $(DESTDIR)$(PREFIX)/include/
 	chmod 644 $(DESTDIR)$(PREFIX)/include/obsdmalloc.h
-	cp libobsdmalloc.a libobsdmalloc.so.$(SOVERSION) $(DESTDIR)$(PREFIX)/lib/
+	cp libobsdmalloc.a $(DESTDIR)$(PREFIX)/lib/
 	chmod 644 $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.a
-	chmod 755 $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so.$(SOVERSION)
+	cp libobsdmalloc.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so.$(SOVERSION).new
+	chmod 755 $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so.$(SOVERSION).new
+	mv -f $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so.$(SOVERSION).new \
+	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so.$(SOVERSION)
 	ln -sf libobsdmalloc.so.$(SOVERSION) \
 	    $(DESTDIR)$(PREFIX)/lib/libobsdmalloc.so
 
@@ -886,6 +893,12 @@ clean:
 	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
+	rm -f tests/install-tmp/in-use tests/install-tmp/log \
+	    tests/install-tmp/p/lib/libobsdmalloc.* \
+	    tests/install-tmp/p/include/obsdmalloc.h
+	for d in tests/install-tmp/p/include tests/install-tmp/p/lib \
+	    tests/install-tmp/p tests/install-tmp; do \
+	    if [ -d $$d ]; then rmdir $$d; fi; done
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
