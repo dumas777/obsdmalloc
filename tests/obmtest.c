@@ -3664,6 +3664,9 @@ t_static_randmap_fallback(void)
  * inaccessible before the page's record is made; when that failed, the page
  * went to the cache, which writes junk to it.  One child for each number of
  * mappings that may still succeed, so that each step fails in one of them.
+ * The allocator is set up first: without memory for that it aborts, as it
+ * should.  In gcc's fully static program on DragonFly, which cannot register
+ * the fork handlers early, nothing else has called malloc by now.
  */
 static void
 t_static_malloc0_nomem(void)
@@ -3672,6 +3675,7 @@ t_static_malloc0_nomem(void)
 	long n, i;
 	pid_t pid;
 
+	free(malloc(1));
 	for (n = 0; n < 24; n++) {
 		pid = fork();
 		CHECK(pid >= 0);
