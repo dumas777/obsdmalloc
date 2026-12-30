@@ -79,3 +79,11 @@ At `0ed99ad` the two early-thread tests still had two spare stacks, and both wer
 **23:20** Fixed, test only (the commit before this one): `static_raw_fork_again` failed with musl, 10 of 10. In a child made past libc's `fork()`, musl's `raise()` sends to the thread number it remembers, which is the parent's thread. So the parent got `SIGUSR2`. The test now uses `kill(getpid(), ...)`. `static_raw_fork_random`, `_locked` and `_forks` pass with musl as they are.
 
 The same must hold for musl's `abort()`, by reading its source: it calls `raise(SIGABRT)` first. So when the library finds an error in such a child, musl ends the **parent** too. Any `abort()` in such a child does that, so I would not work around it in the library. Maybe one line in the known limits; your choice.
+
+**00:08** At `9abcb03`, static and preloaded suite and the 15 new or changed mutants:
+
+- aarch64 Linux, musl clang: all pass, 15 of 15 caught.
+- aarch64 Linux, glibc gcc: 15 of 15 caught; one test failed, `static_fork_wait_no_sleep`. The test, not the library: it wants more than 100 yields within half a second, and on a busy core each `sched_yield()` costs a time slice. Fixed in the commit before this one: the first thread waits up to 7 s more for them. Failed 60 of 74 times at `nice 19` beside other work, now 0 of 25 with glibc and musl each.
+- FreeBSD aarch64, gcc and clang: the suites pass, the mutants are running.
+
+The complete runs of Debian (16K pages), Ubuntu (64K), PureDarwin, NetBSD (second run) and ppc64 Linux will be on the new code. The ppc64 FreeBSD guest is in its complete run at `70221ad` and gets the short check above afterwards. No failures there so far.
