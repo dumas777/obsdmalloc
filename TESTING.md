@@ -156,3 +156,39 @@ LD_LIBRARY_PATH_64=$(dirname "$(gcc -m64 -print-file-name=libssp.so.0)"); export
 ```
 
 gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.
+
+## Where it has been tested
+
+The newest complete run on each system, with gcc and clang each; "everything" is the full suites, mutation testing and all the fuzzers. Older runs, with times and counts, are in [CLAUDE.md](CLAUDE.md), under "Testing".
+
+| System | As of | Compilers | What ran |
+|---|---|---|---|
+| Linux x86_64, Debian 13 based, glibc 2.41, bare metal (Intel i5-12400) | 2026-12-28 | gcc 14, clang 19 | everything |
+| Linux x86_64, Alpine 3.25, musl 1.2.6, the same machine | 2026-12-28 | gcc 15, clang 23 | everything, but gcc's ThreadSanitizer, which does not work there |
+| Linux x86_64, Fedora 45, glibc, SELinux enforcing | 2026-12-28 | gcc 16, clang 23 | everything, ThreadSanitizer with clang only |
+| Linux aarch64, Debian sid (glibc 2.44) and Alpine 3.25 (musl), 4 KiB pages | 2026-12-28 | gcc 16 and 15, clang 23 | everything; with musl, only clang has sanitizers |
+| Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 4 KiB pages, 39-bit addresses, no LSE atomics | 2026-12-28 | gcc 14, clang 19 | suites, mutation testing, the fuzzer under UBSan and TSan; ASan does not start there |
+| Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | 2026-12-28 | gcc 14 and 15, clang 19 and 23 | everything; ThreadSanitizer with glibc only, since there it needs clang 24 |
+| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 2026-12-28 | gcc 15, clang 21 and 23 | everything; a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory |
+| Linux riscv64, Debian 13 (glibc) and Alpine 3.25 (musl), SpacemiT X60 board, Sv39 addresses | 2026-12-29 | gcc 14 and 15, clang 19 and 23 | everything; with musl, only clang has sanitizers |
+| Linux ppc64le, Debian 13 (glibc) and Alpine 3.25 (musl), POWER9 virtual machine, 4 KiB pages | 2026-12-18 | gcc 14 and 15, clang 19 and 23 | suites, mutation testing, the fuzzer under ASan, UBSan and TSan; neither distribution packages libFuzzer |
+| The same with 64 KiB pages | 2026-12-22 | the same | the same; with random placement on, the sanitizers outgrew the machine's 4 GB of memory unless each run was kept to a few seconds |
+| Linux ppc64 (big-endian), Debian sid (glibc 2.44) and Gentoo (musl 1.2.6), NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec | 2026-12-28 | gcc 16, clang 23 | everything; with musl, only clang has sanitizers |
+| FreeBSD 15.1 and 15.2 amd64 | 2026-12-28 | gcc 14, clang 21 | everything; gcc with UBSan only |
+| FreeBSD 15.2 arm64 | 2026-12-28 | gcc 14, clang 21 | everything; gcc has no sanitizers there |
+| FreeBSD 15.2 powerpc64 (big-endian), a slow virtual machine on the T1040 board, with a patched kernel and `libgcc_s` | 2026-12-28 | gcc 14, clang 21 and 23 | everything, with the tests' time limits raised, and without leak checking |
+| NetBSD 11.1 amd64 | 2026-12-28 | gcc 12, clang 21 | everything, ThreadSanitizer and libFuzzer with clang only |
+| NetBSD 11.1 aarch64 (big-endian) | 2026-12-28 | gcc 12, clang 21 | suites, mutation testing, the fuzzer under gcc's ASan and UBSan |
+| MidnightBSD 4.0.9 amd64 | 2026-12-28 | gcc 14, clang 19 | everything; gcc with UBSan only |
+| DragonFly BSD 6.4 | 2026-12-28 | gcc 12, clang 19 | suites, mutation testing, the fuzzer under UBSan alone |
+| Solaris 11.4 x86 | 2026-12-28 | gcc 15, clang 21 | suites, mutation testing, the fuzzer under gcc's UBSan alone |
+| illumos: OpenIndiana Hipster 2026.10 | 2026-12-28 | gcc 15, clang 23 | suites, mutation testing, the fuzzer under UBSan alone, the only sanitizer that works there |
+| illumos: OmniOS r151054 | 2026-12-28 | gcc 14, clang 20 | the same |
+| Debian GNU/Hurd x86_64 | 2026-12-28 | gcc 16, clang 23 | suites, mutation testing, the fuzzer under UBSan alone |
+| Darwin: PureDarwin 26.5 arm64, 16 KiB pages, a virtual machine | 2026-12-28 | clang (cross-built) | see below |
+
+**PureDarwin.** That system (built optimised, not for debugging) has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine. Its compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)):
+
+- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
+- **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
+- **2026-12-28:** again every part of `make test` that can run there passes; 107 of 124 mutants caught, 8 of them Darwin's own, the others normal there.

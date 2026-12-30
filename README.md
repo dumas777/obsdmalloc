@@ -177,13 +177,23 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 
 ## Status
 
-- Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.25), with gcc 14 and 15, clang 19 and 23. On bare metal too (Intel i5-12400, as of 2026-12-28; Linux Mint Debian Edition 7 with glibc 2.41, gcc 14 and clang 19, and an Alpine 3.25 chroot with musl 1.2.6, gcc 15 and clang 23): the full suites, mutation testing (every mutant caught) and all the fuzzers, except gcc's ThreadSanitizer on Alpine, which does not work there. Fedora 45 (glibc, SELinux enforcing, gcc 16 and clang 23; a virtual machine, as of 2026-12-28): the same, ThreadSanitizer with clang only.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 and 15.2 amd64, NetBSD 11.1 amd64, MidnightBSD 4.0.9 amd64, DragonFly BSD 6.4, Solaris 11.4 x86, Debian GNU/Hurd x86_64, illumos (OpenIndiana Hipster 2026.10 x86_64, with gcc 15 and clang 23, and OmniOS r151054 x86_64, with gcc 14 and clang 20; as of 2026-12-28: the full suites, mutation testing, and the fuzzer under UBSan alone, the only sanitizer that works there), aarch64 Linux (Debian sid, as of 2026-12-19, with glibc 2.44 and 4 KiB pages: the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; Alpine 3.24 with musl and 4 KiB pages: the full suites and mutation testing; Debian 13 with glibc and Alpine 3.25 with musl, both with 16 KiB pages, as of 2026-12-27: the full suites, mutation testing and the fuzzers, ThreadSanitizer with glibc only, since there it needs clang 24; Ubuntu 26.04 with glibc and Alpine 3.25 with musl, both with 64 KiB pages: the same and the fuzzers, where a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory), riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing, as of 2026-12-29: the full suites, mutation testing and all the fuzzers; with musl, only clang has sanitizers), ppc64le Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a POWER9 virtual machine with 4 KiB pages and, as of 2026-12-22, with 64 KiB pages: the full suites, mutation testing, and the fuzzer under ASan, UBSan and TSan, where with 64 KiB pages the sanitizers outgrew the machine's 4 GB of memory with random placement on unless each run was kept to a few seconds; not libFuzzer, which neither distribution packages for ppc64le), big-endian ppc64 Linux (Debian sid with glibc 2.44 and a Gentoo chroot with musl 1.2.6, as of 2026-12-22, on an NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec; the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; with musl, only clang has sanitizers), and big-endian FreeBSD 15.2 powerpc64 (as of 2026-12-25, in a slow virtual machine on that board, with a patched kernel and `libgcc_s`: the full suites and mutation testing, with the tests' time limits raised, and all the fuzzers, without leak checking), with gcc and clang. Darwin: see [Darwin](#darwin).
+The full test suites, mutation testing and the fuzzers that work there have run, with gcc and clang, on:
 
+| System | CPU |
+|---|---|
+| Linux, with glibc and with musl | x86_64; aarch64 with 4, 16 and 64 KiB pages; riscv64; ppc64le with 4 and 64 KiB pages; big-endian ppc64 |
+| FreeBSD 15 | amd64, arm64, big-endian powerpc64 |
+| NetBSD 11 | amd64, big-endian aarch64 |
+| MidnightBSD 4, DragonFly BSD 6.4 | amd64 |
+| Solaris 11.4, illumos (OmniOS, OpenIndiana) | x86_64 |
+| Debian GNU/Hurd | x86_64 |
+| Darwin, in part (see [below](#darwin)) | arm64 |
+
+When, with which versions, and what could not be run: [TESTING.md](TESTING.md#where-it-has-been-tested).
 
 ## Darwin
 
-Darwin (libSystem) is supported in part: obsdmalloc has been run on PureDarwin 26.5 arm64 only, not on Apple's macOS.
+Darwin (libSystem) is supported in part: obsdmalloc has been run on PureDarwin 26.5 arm64 only.
 
 libSystem calls its own `malloc` directly, so replacing the symbol would miss its own allocations. Instead, the library registers itself as a malloc zone and makes it the default zone when it starts, so every allocation that goes through libSystem comes from obsdmalloc, libSystem's own included. Build with the page size of the machine (`make OBM_PAGE_SHIFT=14` for 16 KiB pages on arm64); `libobsdmalloc.so` is a Mach-O dylib despite its name. Load it with `DYLD_INSERT_LIBRARIES` (on macOS, SIP and the hardened runtime ignore that variable for system programs and hardened apps).
 
@@ -195,10 +205,7 @@ Some things work differently there:
 - The exports are given to the linker as a list of symbols (`-exported_symbols_list`): Mach-O linkers take no version script.
 - `malloc_options` is read from the program itself; a definition in another dylib is not found.
 
-**Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.  That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
-
-- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
-- **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
+Not yet run on Apple's macOS. What was run on PureDarwin: [TESTING.md](TESTING.md#where-it-has-been-tested).
 
 ## Acknowledgements
 
