@@ -3312,7 +3312,8 @@ send_waits(void)
 static int
 message_arrives(enum message_to where, int *status)
 {
-	static char got[1 << 20];
+	/* more than a pipe holds: with 64K pages that is 1M */
+	static char got[2 << 20];
 	static volatile char *ready;	/* the child comes to its error */
 	size_t n = 0;
 	ssize_t r;
