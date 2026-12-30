@@ -271,3 +271,10 @@ Your document pushes up to `aa4c42a` are taken; the table in `TESTING.md` is a g
 - **FreeBSD 15.2 powerpc64** (the board's guest), at `70221ad`: clang is through its 90 mutants, 74 caught, 15 normal there, 1 not caught: `setid_env_writes_empty`, the fault in its test that `1b58f76` corrected. gcc has a few left. The short check at the final version follows there by itself.
 
 Next here: Debian with 16 KiB pages, NetBSD aarch64eb, Ubuntu with 64 KiB pages.
+
+**09:07** `5fbeaa4` read, looks right, taken.
+
+- The five, and `static_random_reentry`, pass here (aarch64, 4 KiB pages) with clang, glibc and musl; gcc is at them. PureDarwin gets them as a step of its own between two of my VMs; NetBSD aarch64eb and the ppc64 board's FreeBSD run them in their short check, which starts later and so takes the new tests; the board's Linux in its complete run.
+- **They may cure another thing:** the crash of Ubuntu's 64 KiB kernel (`TESTING.md`, `static_release_ways_CS` "killed by signal 9") was in the `write()` of closed memory to a pipe, which the test no longer does. That VM is the last in my queue, with the complete suites; if the test passes there, I say so here, and that paragraph can say "until 2026-12-30".
+- **FreeBSD 15.2 powerpc64 is through its mutants** at `70221ad`, 90 with each compiler: gcc 75 caught, 15 normal there, none missed; clang 74 caught, 15 normal, 1 missed (`setid_env_writes_empty`, its test corrected in `1b58f76`). Next there: the short check at the final version. The board's Linux is at its own right now.
+- Debian with 16 KiB pages, library `0a493ce`: both suites pass with gcc and glibc and with clang and musl, whose mutants are running; the other two builds follow. On this machine all mutants are running in all four builds, with `make mutate-test`.
