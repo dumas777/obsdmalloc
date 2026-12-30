@@ -7551,10 +7551,10 @@ raise_usr1(void)
 }
 
 static void
-t_static_fork_reset_signal(void)
+check_reset_signal(int forks)
 {
 	struct sigaction sa;
-	int how, status, no_forks = 0;
+	int how, status;
 	pid_t pid;
 
 	free(malloc(100));
@@ -7571,12 +7571,10 @@ t_static_fork_reset_signal(void)
 		skip(LIBC_DEFERS);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	atfork_child_does = NULL;
-	for (how = 0; how < 4; how++) {
-		usr1_forks = how & 1;
-		if (how == 2)
+	usr1_forks = forks;
+	for (how = forks; how < 4; how += 2) {
+		if (how >= 2)
 			obm_test_not_wiped();
-		if (usr1_forks && no_forks)
-			continue;
 		obm_test_on_pthread_call(
 		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr1, 0);
 		pid = fork();
@@ -7596,19 +7594,27 @@ t_static_fork_reset_signal(void)
 		obm_test_on_pthread_call(NULL, NULL, 0);
 		CHECK(waitpid(pid, &status, 0) == pid);
 		if (usr1_forks && WIFSIGNALED(status) &&
-		    WTERMSIG(status) == SIGALRM && fork_itself_hangs()) {
-			no_forks = 1;
-			continue;
-		}
+		    WTERMSIG(status) == SIGALRM && fork_itself_hangs())
+			skip("fork() while a handler of another fork() runs "
+			    "hangs here with the system's malloc too");
 		if (status != 0)
 			fprintf(stderr, "case %d: child's status %#x\n", how,
 			    (unsigned)status);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
-	if (no_forks && failures == 0)
-		skip("only a handler that allocates was tried: fork() while a "
-		    "handler of another fork() runs hangs here with the "
-		    "system's malloc too");
+}
+
+static void
+t_static_fork_reset_signal(void)
+{
+	check_reset_signal(0);
+}
+
+/* A test of its own: where fork() itself hangs, the other one still counts. */
+static void
+t_static_fork_reset_signal_forks(void)
+{
+	check_reset_signal(1);
 }
 
 /*
@@ -8813,6 +8819,8 @@ static const struct test tests[] = {
 	    NULL },
 	{ "static_fork_reset_signal", t_static_fork_reset_signal, NULL, E_OK,
 	    NULL },
+	{ "static_fork_reset_signal_forks", t_static_fork_reset_signal_forks,
+	    NULL, E_OK, NULL },
 	{ "static_fork_reset_fault", t_static_fork_reset_fault, NULL, E_OK,
 	    NULL },
 	{ "static_fork_mask_fails", t_static_fork_mask_fails, NULL, E_OK, NULL },
