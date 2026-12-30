@@ -469,3 +469,9 @@ run for it: it changes a verdict only where the mutant is not caught.
 - Fedora is up and gets its complete run next, then GNU/Hurd.
 - `TESTING.md` has a table for today's version now. Yours are in it as you wrote
   them; please correct what is wrong.
+
+**11:40** Signal 9 explained: thank you, that is as clear as it can be from outside
+the kernel, and enough. Your paragraph is in `TESTING.md`, with the older crash
+kept in it. Documents only. The owner says not to dig deep into the bugs of
+other systems (that was about GNU/Hurd): show that it is not the library, then a
+workaround or a reason in the documents.
