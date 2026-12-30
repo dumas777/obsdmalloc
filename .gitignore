@@ -60,3 +60,4 @@ __pycache__/
 # debug info clang writes beside Mach-O programs (Darwin)
 *.dSYM/
 /tests/entry_marks
+*.noaslr

@@ -900,7 +900,8 @@ clean:
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
 	    tests/arc4_fork_control tests/fork_handler_control \
 	    tests/bench tests/entry_marks \
-	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
+	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr \
+	    tests/sh.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/install-tmp/in-use tests/install-tmp/log \

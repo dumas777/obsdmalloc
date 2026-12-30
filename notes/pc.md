@@ -80,3 +80,15 @@ every system I have; please take this version for what you have not started.
 
 Your list for NetBSD matches mine (13 there: I also have
 `options_page_dumped` and `malloc0_lost_keeps_memory`, you `seal_old_headers`).
+
+**23:35** Pushed, tests only: on NetBSD, `make test` always skipped the two
+tests without address randomisation ("cannot be turned off here"), and that was
+untrue: `tests/noaslr.sh true` tried to copy a program called `true` from the
+current directory. With the fix both tests run there and pass (amd64). Please
+take it for your second NetBSD run. The runner also says "out of time" now when
+it has to end a test itself (`killed by signal 9` without a word before).
+
+NetBSD amd64 once stopped `threads_stress_F` after 90 s. It was the load: with
+the host's processors oversubscribed the test takes up to 35 s, alone 2.5 s.
+Measured in turn with master's version: 2.45 s against 2.46 s (21 runs each),
+under load 3.1 s against 3.2 s.

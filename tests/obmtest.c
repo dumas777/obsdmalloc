@@ -8844,6 +8844,7 @@ has_msg(const char *out, const char *want, pid_t pid)
 static int
 run_one(const char *self, const struct test *t)
 {
+	int out_of_time = 0;
 	int pfd[2], status, ok;
 	char out[8192];
 	size_t len = 0;
@@ -8949,6 +8950,7 @@ run_one(const char *self, const struct test *t)
 				reaped = 1;
 			if (!killed && (reaped || time(NULL) - start > limit)) {
 				killed = 1;
+				out_of_time = !reaped;
 				if (kill(-pid, SIGKILL) == 0 && reaped)
 					printf("%-24s note: killed processes "
 					    "it left behind\n", t->name);
@@ -8983,8 +8985,9 @@ run_one(const char *self, const struct test *t)
 	if (!ok) {
 		if (WIFSIGNALED(status))
 			printf("    killed by signal %d%s\n", WTERMSIG(status),
-			    WTERMSIG(status) == SIGALRM ? " (out of time: on a "
-			    "slow or busy machine, run this test alone)" : "");
+			    WTERMSIG(status) == SIGALRM || out_of_time ?
+			    " (out of time: on a slow or busy machine, run "
+			    "this test alone)" : "");
 		else
 			printf("    exit status %d\n", WEXITSTATUS(status));
 		if (len > 0)
