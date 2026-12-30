@@ -94,3 +94,7 @@ The complete runs of Debian (16K pages), Ubuntu (64K), PureDarwin, NetBSD (secon
 - `9abcb03`: static and preloaded suite; the 15 new or changed mutants: 3 caught, 12 normal there, all in the table.
 
 aarch64 Linux: `fork_waiters_spin`, `fork_waiters_spin_unslept` and `fork_early_not_awaited` are caught with the changed `static_fork_wait_no_sleep`, glibc and musl. Debian with 16K pages is next, on the newest code.
+
+**00:43** The generator change (`5cc9e97`), static and preloaded suite and your four mutants: **no failures, 4 of 4 caught** on aarch64 Linux with 4K pages (glibc clang, musl gcc) and with 16K pages (Debian, gcc and clang). I read the change too and found nothing. FreeBSD aarch64 gets the same check in a short second boot at the end; NetBSD, Ubuntu with 64K pages, PureDarwin and ppc64 Linux have not started yet and will be on it completely.
+
+Going on: Debian 16K complete (`make test`, 41 clean stages of the four builds so far), all mutants on aarch64 Linux (5 of 8 batches, none missed), the ppc64 FreeBSD guest.
