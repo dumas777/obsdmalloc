@@ -50,6 +50,10 @@ TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
               '-D_POSIX_PTHREAD_SEMANTICS', '-D_REENTRANT', '-w']
 # the embedded generator, also in a build that chose the C library's
 EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
+# obm_random.c: a fork child's generator is cleared, by the fork handler, and
+# by the check of the process ID
+GENERATOR_FORKED = '\t} else {\n\t\t_rs_forget();\n'
+GENERATOR_NOTICED = '\t\trs_pid = pid;\n\t\t_rs_forget();\n'
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']
@@ -70,7 +74,7 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 # On FreeBSD 15 amd64 the stack lies just above the data segment's space,
 # so there is no such room: neither is caught there, as before (a range from
 # half the stack's address failed the test without the mutation too).
-STACK_CUT = '\tif (here >= lo && here < hi) {'
+STACK_CUT = '\tobm_range_avoid_stack(&lo, &hi, here, gap, wsz);\n'
 STACK_RANGE = (
     '\t{\n'
     '\t\tuintptr_t l = db > here / 2 ? db : here / 2;\n'
@@ -102,12 +106,12 @@ STACK_RANGE = (
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
 #                         calls fail now and then
-SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, roldsz - mopts.malloc_guard);\n'
+SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, oldend);\n'
                '\t\t\tif (mopts')
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
-    ('fmt_p', 'obsdmalloc.c', [("obm_put(buf, &len, sizeof(buf), 'x');\n", '')],
+    ('fmt_p', 'obsdmalloc.c', [("obm_put(buf, &len, cap, 'x');\n", '')],
      'runner:message_format', []),
     ('unknown_opt', 'obsdmalloc.c',
      [('''obm_errf("%s: obsdmalloc warning: unknown option '%c'\\n",''',
@@ -154,9 +158,10 @@ MUTANTS = [
 		wrterror(''')],
      'static:static_lock_reentry', []),
     ('atfork', 'obsdmalloc.c',
-     [('''	if (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
-	    obm_atfork_child) != 0)''', '''	if (0)''')],
-     'runner:fork_threads', []),
+     [('''	if (pthread_atfork(obm_atfork_prepare, NULL, obm_atfork_child) != 0)''', '''	if (0)''')],
+     # where the kernel wipes memory in fork children, they notice by
+     # themselves that they are new (OBM FIX #69), and mostly get by
+     'runner:fork_threads', ['-DOBM_RANDOM_FALLBACK']),
     ('pool_index_check', 'obsdmalloc.c',
      [('\tif ((u_int)n >= OBM_MAX_POOLS)\n\t\twrterror(NULL, "bad pool index %d", n);',
        '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
@@ -218,10 +223,15 @@ MUTANTS = [
     # OBM FIX (#26): the fork handler zeroes the generator's state at once;
     # built as without the kernel's wipe (Solaris), which would hide it
     ('random_forked_lazy', 'obm_random.c',
-     [('\t} else {\n\t\tobm_explicit_bzero(rs, sizeof(*rs));\n'
-       '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n\t}\n', '\t}\n')],
+     [(GENERATOR_FORKED, '\t} else {\n')],
      'static:static_fork_random_cleared',
      ['-DOBM_RANDOM_FALLBACK'] + EMBRANDOM),
+    ('random_forget_order', 'obm_random.c',
+     [('\tobm_explicit_bzero(rsx, sizeof(*rsx));\n#ifdef',
+       '\tobm_explicit_bzero(rs, sizeof(*rs));\n#ifdef'),
+      ('#endif\n\tobm_explicit_bzero(rs, sizeof(*rs));\n}',
+       '#endif\n\tobm_explicit_bzero(rsx, sizeof(*rsx));\n}')],
+     'static:static_fork_random_order', EMBRANDOM),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
        '	obm_arc4random_buf(buf, n);\n\tif (1)')],
@@ -234,8 +244,8 @@ MUTANTS = [
      'static:no_false_sharing', []),
     # found by the final security review
     ('fork_holds_locks', 'obsdmalloc.c',
-     [('\tobm_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use',
-       '\tobm_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
+     [('\t/*\n\t * Give pools in use',
+       '\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
        '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
      'runner:fork_stdio', []),
     # OBM FIX (#21): libthr allocating inside pthread_self() (MidnightBSD)
@@ -244,8 +254,8 @@ MUTANTS = [
      'static:static_self_allocs', []),
     # OBM FIX (#21): the generator's lock, too, waits for the threads library
     ('random_lock_unguarded', 'obm_random.c',
-     [('\tif (obm_threads_ready())\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);',
-       '\tif (1)\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);')],
+     [('\tif (obm_threads_ready() && pthread_mutex_lock(&arc4random_mtx) != 0)',
+       '\tif (pthread_mutex_lock(&arc4random_mtx) != 0)')],
      'static:static_self_allocs', EMBRANDOM),
     # found by review: once ready, the threads library is not asked again
     ('threads_up_not_kept', 'obm_port.h',
@@ -313,8 +323,7 @@ MUTANTS = [
     ('shrink_shows_old_canary', 'obsdmalloc.c',
      [(SHRINK_HIDE, '\t\t\tif (mopts'),
       ('\t\t\t\t\tr->req = newsz + 1;\n',
-       '\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t\t    mopts.malloc_guard);\n'
+       '\t\t\t\t\thide_canary(p, datasz, oldend);\n'
        '\t\t\t\t\tr->req = newsz + 1;\n')],
      'static:static_shrink_regrow_canary', []),
     # what freezero() clears for a lost pool is not looked at (OBM FIX #44)
@@ -395,8 +404,7 @@ MUTANTS = [
        '\t\t\t;\n')],
      'runner:free_hides_canary', []),
     ('freed_large_shows_canary', 'obsdmalloc.c',
-     [('\t\t\t\thide_canary(p, REQSIZE(r, sz),\n'
-       '\t\t\t\t    PAGEROUND(sz - mopts.malloc_guard));\n', '')],
+     [('\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n', '')],
      'runner:free_hides_canary_large', []),
     # freezero() in a fork child, of a busy pool's block (OBM FIX #39)
     ('fork_freezero_skips', 'obsdmalloc.c',
@@ -455,8 +463,8 @@ MUTANTS = [
        '\t\tcase 0:\n\t\t\tj = obm_issetugid();')], 'conf', []),
     # an options file that is there but unreadable must not go unnoticed
     ('conf_unreadable_silent', 'obsdmalloc.c',
-     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
-       '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+     [('\t\tobm_conf_unreadable(errno);\n\t\treturn OBM_CONF',
+       '\t\treturn OBM_CONF')], 'conf', []),
     # ... nor one that is not trusted, nor the end of a long line (OBM FIX
     # #41)
     ('conf_untrusted_silent', 'obsdmalloc.c',
@@ -467,8 +475,8 @@ MUTANTS = [
        '\t\tif (0) obm_errf("%s: %s: the line is too long')], 'conf', []),
     # ... but a missing one, also behind a file on its path, says nothing
     ('conf_notdir_warns', 'obsdmalloc.c',
-     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n',
-       '\t\tif (errno != ENOENT)\n')], 'runner:conf_notdir_silent', []),
+     [('\t\tif (errno == ENOENT || errno == ENOTDIR)\n',
+       '\t\tif (errno == ENOENT)\n')], 'runner:conf_notdir_silent', []),
     ('randmap_off', 'obsdmalloc.c',
      [('\tif (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)\n\t\treturn MAP_FAILED;',
        '\treturn MAP_FAILED;')],
@@ -480,15 +488,14 @@ MUTANTS = [
      'static:static_randmap_fallback', []),
     ('randmap_stack_in_range', 'obsdmalloc.c',
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
-      (STACK_CUT, STACK_RANGE + '\tif (0) {')],
+      (STACK_CUT, STACK_RANGE)],
      'static_noaslr:static_randmap_range', []),
     # The stack itself kept out of the range, but not the space it grows
     # into (OBM FIX #15): the range ends 4 MiB below it, less than any
     # stack limit.  Without the 4 MiB line the test passes with this range.
     ('randmap_stack_growth', 'obsdmalloc.c',
-     [(STACK_CUT, STACK_RANGE + STACK_CUT),
-      ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
-       '\t\t\thi = here - ((uintptr_t)4 << 20);')],
+     [(STACK_CUT, STACK_RANGE + STACK_CUT +
+       '\tif (hi < here)\n\t\thi = here - ((uintptr_t)4 << 20);\n')],
      'static_noaslr:static_randmap_range', []),
     # The data segment's growth space (brk) in the range: NetBSD aarch64
     # puts programs at 8 GiB, Linux PIE ones high.  On aarch64 Linux PIE
@@ -497,7 +504,7 @@ MUTANTS = [
     # non-PIE program loads low, and the 4 GiB from its break reach past
     # 4 GiB, where the range starts.
     ('randmap_data_in_range', 'obsdmalloc.c',
-     [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n', '')],
+     [('\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n', '')],
      'static_nopie:static_randmap_range', []),
     # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
     # The cap is lowered to 2^45, so that x86_64 (47-bit) and ppc64 with
@@ -615,10 +622,8 @@ MUTANTS = [
        '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
      'static:static_pool_index_swapped', []),
     ('recalloc_same_unchecked', 'obsdmalloc.c',
-     [('\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
-       '\t\tif (sz <= MALLOC_MAXCHUNK) {',
-       '\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
-       '\t\tif (0) {')],
+     [('\tif (sz <= MALLOC_MAXCHUNK) {\n'
+       '\t\tcheck_delayed(pool, p, "double free");\n', '\tif (0) {\n')],
      'runner:recallocarray_same_freed_small,recallocarray_same_freed_large', []),
     ('recalloc_guard_any_size', 'obsdmalloc.c',
      [('\t\t    oldsize < (sz - mopts.malloc_guard) / 2 :',
@@ -641,30 +646,62 @@ MUTANTS = [
      'runner:realloc_no_canary_leak', []),
     # a canary where free() looks for none, and so never hides it (#49)
     ('large_same_pages_adds_canary', 'obsdmalloc.c',
-     [('if (mopts.chunk_canaries &&\n\t\t\t\t    !MALLOC_MOVE_COND(gnewsz))',
-       'if (mopts.chunk_canaries)')],
+     [('\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n',
+       '\t\t\tif (!MALLOC_MOVE_COND(sz))\n'
+       '\t\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n')],
      'runner:realloc_page_no_canary', []),
     # freezero() of a part of a malloc_conceal() block clears just that (#50)
     ('conceal_part_cleared', 'obsdmalloc.c',
-     [('\t\tclear = 1;\n\t\targsz = sz;\n\t\tif (sz > MALLOC_MAXCHUNK)\n',
-       '\t\tclear = 1;\n\t\tif (!check)\n\t\t\targsz = sz;\n'
-       '\t\tif (!check && sz > MALLOC_MAXCHUNK)\n')],
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear ? (check ? argsz : PAGEROUND(sz - '
+       'mopts.malloc_guard)) : 0);\n')],
      'static:static_munmap_fails', []),
     # covered by the tests found while porting to ottomalloc
     ('recalloc_same_page_start', 'obsdmalloc.c',
-     [('\t\t\twrterror(pool, "bogus pointer %p", p);\n\t\tnewptr = p;',
-       '\t\t\t;\n\t\tnewptr = p;')],
+     [('\t    p != MALLOC_MOVE(r->p, sz))\n'
+       '\t\twrterror(pool, "bogus pointer %p", p);\n\telse if',
+       '\t    p != MALLOC_MOVE(r->p, sz))\n\t\t;\n\telse if')],
      'runner:recallocarray_same_page_start', []),
+    ('big_cache_not_cleared', 'obsdmalloc.c',
+     [('\t\tif (clear > 0)\n\t\t\tobm_explicit_bzero(p, clear);\n'
+       '\t\tif (mopts.malloc_freeunmap) {', '\t\tif (mopts.malloc_freeunmap) {')],
+     'static:static_release_ways', []),
+    ('small_cache_not_cleared', 'obsdmalloc.c',
+     [('\tif (clear > 0)\n\t\tobm_explicit_bzero(p, clear);\n'
+       '\t/* OBM FIX (#36)', '\t/* OBM FIX (#36)')],
+     'static:static_release_ways', []),
+    ('moved_block_not_cleared', 'obsdmalloc.c',
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear && r->p == p ? PAGEROUND(sz - mopts.malloc_guard) '
+       ': 0);\n')],
+     'static:static_release_ways', []),
+    ('chunk_not_cleared', 'obsdmalloc.c',
+     [('\t\tif (clear && sz > 0)\t\t\t/* OBM FIX (#72) */\n'
+       '\t\t\tobm_explicit_bzero(p, sz);\n', '')],
+     'static:static_release_ways', []),
+    ('conceal_not_cleared', 'obsdmalloc.c',
+     [('\tif (pool->mmap_flag)\n\t\tclear = 1;\n', '')],
+     'static:static_munmap_fails', []),
+    ('freezero_leaves_chunk', 'obsdmalloc.c',
+     [('\t\tif (clear && sz > 0)\t\t\t/* OBM FIX (#72) */\n'
+       '\t\t\tobm_explicit_bzero(p, sz);\n', '\t\tif (clear && argsz > 0)\n'
+       '\t\t\tobm_explicit_bzero(p, argsz);\n')],
+     'static:static_release_ways', []),
+    ('freezero_leaves_pages', 'obsdmalloc.c',
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear ? (pool->mmap_flag ? PAGEROUND(sz - '
+       'mopts.malloc_guard) :\n\t\t    (size_t)((char *)p - (char *)r->p) '
+       '+ argsz) : 0);\n')], 'static:static_release_ways', []),
+    ('stack_limit_takes_range', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && to > a && to - a > (*hi - *lo) / 2)\n'
+       '\t\ta = to - (*hi - *lo) / 2;\n', '\t(void)to;\n')],
+     'static:static_stack_cut', []),
     ('large_same_pages_shows_canary', 'obsdmalloc.c',
-     [('\t\t\tif (p == r->p)\t\t/* OBM FIX (#9) */\n'
-       '\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t    mopts.malloc_guard);\n', '')],
+     [('\t\t\thide_canary(p, datasz, oldend);\t/* OBM FIX (#9) */\n', '')],
      'runner:realloc_no_canary_leak_large', []),
     ('large_grow_shows_canary', 'obsdmalloc.c',
-     [('\t\t\t\t\t} else\t\t/* OBM FIX (#9) */\n'
-       '\t\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t\t\t    mopts.malloc_guard);',
-       '\t\t\t\t\t}')],
+     [('\t\t\t\t\t/* OBM FIX (#9) */\n'
+       '\t\t\t\t\thide_canary(p, datasz, oldend);\n', '')],
      'runner:realloc_no_canary_leak_grow', []),
     ('aligned_recalloc_page_size', 'obsdmalloc.c',
      [('\t\tif (REQSIZE(r, sz) < oldsize)\t\t/* OBM FIX (#7) */',
@@ -673,6 +710,172 @@ MUTANTS = [
     ('aligned_realloc_copies_canary', 'obsdmalloc.c',
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
+    ('abort_waits_in_vain', 'obm_random.c',
+     [('\tif (r == 0 || kill(getpid(), SIGABRT) != 0)\n\t\treturn;\n',
+       '\tif (r == 0 || (kill(getpid(), SIGABRT) && 0))\n\t\treturn;\n')],
+     'static:static_abort_at_once', []),
+    ('abort_waits_any_error', 'obm_random.c',
+     [('(r == ESRCH || last)', '1')],
+     'static:static_abort_at_once', []),
+    ('abort_refused_not_sent', 'obm_random.c',
+     [('\tif (r == 0 || kill(getpid(), SIGABRT) != 0)\n\t\treturn;\n',
+       '\tif (1)\n\t\treturn;\n')], 'static:static_abort_refused', []),
+    ('abort_refused_no_moment', 'obm_random.c',
+     [('(r == ESRCH || last)', 'r == ESRCH')],
+     'static:static_abort_refused_thread', []),
+    ('signals_forgotten_by_ignoring', 'obm_random.c',
+     [('\tfor (i = 0; i < 10000; i++) {\n', '\tfor (i = 0; i < 0; i++) {\n')],
+     'static:error_ends_program', []),
+    ('sigtimedwait_missing_ignored', 'obm_random.c',
+     [('\t\tif (r == -1 && errno != EINTR)\n\t\t\tbreak;\n',
+       '\t\tif (r == -1 && errno != EINTR)\n\t\t\treturn;\n'),
+      ('"sigtimedwait") != 0)\n\t\t\tbreak;\n',
+       '"sigtimedwait") != 0)\n\t\t\treturn;\n')],
+     'static:static_error_no_sigtimedwait', []),
+    ('message_sigpipe_to_all', 'obm_random.c',
+     [('\t\tif (r > 0 && (p.revents & POLLHUP) != 0)\n\t\t\treturn i > 0;\n',
+       '')],
+     'static:error_ends_program', []),
+    ('message_waits_poll_error', 'obm_random.c',
+     [('\t\t\tif (r > 0 && errno != ENOTSOCK)\n\t\t\t\treturn 1;\n', '')],
+     'static:error_ends_program', []),
+    ('message_send_waits', 'obm_random.c',
+     [('(MSG_DONTWAIT | MSG_NBIO | MSG_NOSIGNAL)',
+       '(MSG_DONTWAIT | MSG_NOSIGNAL)')],
+     'static:error_ends_program', []),
+    # the C library's abort() may wait for stdio, for good
+    ('abort_left_to_libc', 'obm_random.c',
+     [('\tif (!again && obm_handler_may_run(&old)) {\n',
+       '\tabort();\n\tif (!again && obm_handler_may_run(&old)) {\n')],
+     'static:static_error_without_abort', []),
+    ('abort_handler_kept', 'obm_random.c',
+     [('last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;',
+       'last = getpid() != 1;')],
+     'static:static_error_without_abort', []),
+    ('abort_blocked', 'obm_random.c',
+     [('\tobm_send_abort(&set, last);\n', '\tobm_send_abort(NULL, last);\n')],
+     'static:static_error_without_abort', []),
+    # called again, a crash handler waits for a lock that it has itself
+    ('abort_opened_for_handler', 'obm_random.c',
+     [('\tif (sigismember(blocked, SIGABRT) == 1)\n', '\tif (0)\n'),
+      ('\t\tobm_send_abort(blocked ? &old : NULL, 0);\n',
+       '\t\t(void)sigdelset(&old, SIGABRT);\n\t\tobm_send_abort(&old, 0);\n')],
+     'static:error_ends_program', []),
+    ('abort_in_crash_handler', 'obm_random.c',
+     [('\t\tif (sigismember(blocked, obm_fault_signals[i]) == 1)\n',
+       '\t\tif (0)\n')], 'static:error_ends_program', []),
+    # another signal's handler, let through for nothing, jumps out
+    ('abort_blocked_opens_others', 'obm_random.c',
+     [('\tif (sigismember(blocked, SIGABRT) == 1)\n', '\tif (0)\n'),
+      ('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
+     'static:error_ends_program', []),
+    ('abort_ignored_opens_others', 'obm_random.c',
+     [('\treturn sigaction(SIGABRT, NULL, &sa) != 0 ||\n',
+       '\treturn sigaction(SIGABRT, NULL, &sa) == 0 ||\n'),
+      ('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
+     'static:error_ends_program', []),
+    # another signal's handler runs first, and jumps out
+    ('abort_waiting_signals_first', 'obm_random.c',
+     [('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
+     'static:error_ends_program', []),
+    # the SIGPIPE of the message's write()
+    ('message_sigpipe_waits', 'obm_random.c',
+     [('\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 ||\n'
+       '\t\t\t    i > 0;\n',
+       '\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 && i > 0;\n')],
+     'static:error_ends_program', []),
+    # a sandbox may end the thread for it
+    ('error_asks_needlessly', 'obm_random.c',
+     [('\t\tif (late || clock_gettime(', '\t\tif (1 || clock_gettime(')],
+     'static:static_error_asks_little', []),
+    ('error_slow_write_unseen', 'obm_random.c',
+     [(' <= 0 || ns > 100 * 1000)', ' <= 0)')],
+     'static:static_error_slow_write', []),
+    ('error_coarse_clock_unseen', 'obm_random.c',
+     [(' <= 0 || ns > 100 * 1000)', ' > 100 * 1000)')],
+     'static:static_error_coarse_clock', []),
+    ('error_waits_at_once', 'obm_random.c',
+     [('i == 0 ? 0 : 10);', '10);'), ('i <= 10; i++) {\t/* a', 'i < 1; i++) {\t/* a')],
+     'static:error_message_arrives', []),
+    # the handler runs for somebody else's SIGABRT and for the library's
+    ('abort_from_outside_kept', 'obm_random.c',
+     [('\t\t(void)sigaddset(&waiting, SIGABRT);',
+       '\t\t(void)sigdelset(&waiting, SIGABRT);')],
+     'static:error_ends_program', []),
+    # GNU/Hurd only: an ignored signal waits on until it is let in
+    ('ignored_signal_kept', 'obm_random.c',
+     [('\t\t\t(void)pthread_sigmask(SIG_UNBLOCK, &one, NULL);\n', '')],
+     'static:static_error_no_sigtimedwait', []),
+    # the other threads go on for a second, and nothing comes of it
+    ('abort_refused_waits_pid1', 'obm_random.c',
+     [(' && getpid() != 1;', ';')], 'static:static_abort_refused_pid1', []),
+    ('abort_refused_waits_action', 'obm_random.c',
+     [('last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;',
+       'last = (sigaction(SIGABRT, &dfl, NULL), getpid() != 1);')],
+     'static:static_abort_at_once', []),
+    ('error_leaves_signals_open', 'obm_random.c',
+     [('\tblocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;\n',
+       '\tblocked = 0;\n')],
+     'static:error_ends_program,error_message_arrives', []),
+    ('abort_signals_only', 'obm_random.c',
+     [('\t\t(void)sigaction(obm_fault_signals[i], &dfl, NULL);\n\tabort();\n',
+       '\t\t;\n\tfor (;;)\n\t\t(void)pause();\n')],
+     'static:error_ends_pid1', []),
+    # glibc before 2.41: abort() ends in a trap that a handler may catch
+    ('abort_trap_caught', 'obm_random.c',
+     [('\t\t(void)sigaction(obm_fault_signals[i], &dfl, NULL);\n\tabort();\n',
+       '\t\t;\n\tabort();\n')], 'static:static_old_abort_ends_pid1', []),
+    # musl: an error in a bare clone(2)'s child ends its parent
+    ('raw_fork_error_to_parent', 'obm_random.c',
+     [('#if defined(SYS_tgkill) && defined(SYS_gettid)\n', '#if 0\n')],
+     'static:raw_fork_error_spares_parent', []),
+    ('no_entropy_to_parent', 'obm_random.c',
+     [('\t\tRNG_ABORT("the system gives no random bytes");\n',
+       '\t\t(void)raise(SIGKILL);\n')], 'static:static_no_entropy',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    # FreeBSD: the signal never arrives in such a child
+    ('raw_fork_error_unsent', 'obm_random.c',
+     [('\tint r = raise(sig);\n',
+       '\tint r = pthread_kill(pthread_self(), sig);\n')],
+     'static:raw_fork_error_spares_parent', []),
+    # an error in the program's SIGABRT handler: until the stack runs out
+    ('abort_handler_again', 'obm_random.c',
+     [('late, again = obm_tget(obm_ending);\n',
+       'late, again = 0;\n')], 'static:error_ends_program', []),
+    # as if each file had a flag of its own
+    ('abort_handler_again_random', 'obm_random.c',
+     [('\tobm_tset(obm_ending, 1);\n',
+       '\tif (strstr(msg, "random") == NULL)\n\t\tobm_tset(obm_ending, 1);\n')],
+     'static:static_random_error_ends', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('error_waits_for_stderr', 'obm_random.c',
+     [('\tif (len != 0 && obm_error_message(msg, len))\n',
+       '\tif (obm_write(STDERR_FILENO, msg, len) == -1)\n')],
+     'static:error_ends_program', []),
+    ('stderr_check_interrupted', 'obm_random.c',
+     [('\t\tif (r > 0 || (r == -1 && errno != EINTR)) {\n',
+       '\t\tif (r != 0) {\n')], 'static:static_error_without_abort', []),
+    ('message_in_pieces', 'obm_random.c',
+     [('\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 ||\n',
+       '\t\t\treturn obm_write(STDERR_FILENO, msg, 5) == -1 ||\n'
+       '\t\t\t    obm_write(STDERR_FILENO, msg + 5, len - 5) == -1 ||\n')],
+     'static:error_message_arrives', []),
+    ('message_to_socket_lost', 'obm_random.c',
+     [('\t\tif (obm_send_now(STDERR_FILENO, msg, len) > 0)\n', '\t\tif (0)\n')],
+     'static:error_message_arrives', []),
+    # a program's own poll() or send() gets the library's call
+    ('poll_by_name', 'obm_random.c',
+     [('#if defined(SYS_poll)\n', '#if 0\n'),
+      ('#elif defined(SYS_ppoll) && defined(__linux__)\n', '#elif 0\n'),
+      ('#elif defined(SYS_pollsys)\t\t/* Solaris, illumos */\n', '#elif 0\n')],
+     'names', []),
+    ('send_by_name', 'obm_random.c',
+     [('#if defined(SYS_sendto)\n', '#if 0\n')],
+     'names', []),
+    # a long program name leaves no room for what is wrong
+    ('message_prefix_whole', 'obsdmalloc.c',
+     [('\t\tlen = obm_fmt(buf, sizeof(buf) / 2, "%s(%d) in %s(): ",\n',
+       '\t\tlen = obm_fmt(buf, sizeof(buf) - 1, "%s(%d) in %s(): ",\n')],
+     'static:error_long_name', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
        '\tobm_tset(obm_in_error, in_error + 1);')],
@@ -686,8 +889,9 @@ MUTANTS = [
     ('hooks_shipped', 'obsdmalloc.c',
      # as if the shipped build defined OBM_TEST_HOOKS: every block from
      # the first hook state on (the hook functions use that state)
-     [('#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;',
-       '#define OBM_TEST_HOOKS 1\n#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;')],
+     [('static _Atomic(uintptr_t) obm_rwin;',
+       'static int obm_noprot;\n#define OBM_TEST_HOOKS 1\n'
+       'static _Atomic(uintptr_t) obm_rwin;')],
      'build', []),
     # bugs planted for the fuzzer
     ('fuzz_valloc', 'obsdmalloc.c',
@@ -736,6 +940,356 @@ MUTANTS = [
      [('#else\n\treturn -1;\n#endif\n}',
        '#else\n\treturn getuid() != geteuid() || getgid() != getegid();\n'
        '#endif\n}')], 'env_failclosed', NOSETUGID),
+    # OBM FIX #51 to #57, from the review of the whole library (2026-12-29)
+    ('key_left_on_stack', 'obm_random.c',
+     [('\tchacha_encrypt_blocks(x, m, c, bytes);\n\tchacha_clear_stack();\n',
+       '\tchacha_encrypt_blocks(x, m, c, bytes);\n'
+       '\tif (bytes == 0)\n\t\tchacha_clear_stack();\n')],
+     'static:static_no_key_on_stack', []),
+    ('generator_unguarded', 'obm_random.c',
+     [('\tif (mprotect(area + pg, len, PROT_READ | PROT_WRITE) != 0) {',
+       '\tif (mprotect(area, len + 2 * pg, PROT_READ | PROT_WRITE) != 0) {')],
+     'static:static_generator_guarded', EMBRANDOM),
+    ('generator_unsealed', 'obsdmalloc.c',
+     [('\tif (area != NULL)\n\t\tobm_seal_guarded(area, sb);\n',
+       '\t(void)area;\n')], 'static:static_sealed', EMBRANDOM),
+    ('generator_count_unchecked', 'obm_random.c',
+     [('\tif (g->have > sizeof(g->buf))\n\t\trng_corrupt();\n', '')],
+     'static:static_generator_spoiled', []),
+    ('random_buf_unchecked', 'obm_random.c',
+     [('\t_rs_stir_if_needed(n);\n\tif (rs->rs_have > sizeof(rsx->rs_buf))\n'
+       '\t\trng_corrupt();\n', '\t_rs_stir_if_needed(n);\n')], 'random', []),
+    ('random_u32_unchecked', 'obm_random.c',
+     [('\t_rs_stir_if_needed(sizeof(*val));\n'
+       '\tif (rs->rs_have > sizeof(rsx->rs_buf))\n\t\trng_corrupt();\n',
+       '\t_rs_stir_if_needed(sizeof(*val));\n')], 'random', []),
+    ('random_left_unchecked', 'obsdmalloc.c',
+     [('\tif (r->left > sizeof(r->rbytes))', '\tif (0)')],
+     'static:static_random_spoiled', []),
+    ('setid_env_passed_on', 'obsdmalloc.c',
+     [('{\n\tobm_blank_environment();\n', '{\n\tif (0) obm_blank_environment();\n')],
+     'static:static_setid_env', []),
+    ('setid_env_first_only', 'obsdmalloc.c',
+     [("\t\t\t(*e)[sizeof(name) - 1] = '\\0';\n",
+       "\t\t{\n\t\t\t(*e)[sizeof(name) - 1] = '\\0';\n\t\t\tbreak;\n\t\t}\n")],
+     'static:static_setid_env', []),
+    ('setid_env_writes_empty', 'obsdmalloc.c',
+     [("sizeof(name) - 1) == 0 &&\n\t\t    (*e)[sizeof(name) - 1] != '\\0')",
+       "sizeof(name) - 1) == 0)")], 'static:static_setid_env_empty', []),
+    ('setid_env_always', 'obsdmalloc.c',
+     [('\tif (e == NULL || obm_issetugid() != 1)', '\tif (e == NULL)')],
+     'static:static_setid_env', []),
+    ('conf_setid_ignored', 'obsdmalloc.c',
+     [('\t\t\t\tp = "S";\n', '\t\t\t\tcontinue;\n')], 'conf', []),
+    ('conf_always_S', 'obsdmalloc.c',
+     [('\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() != 0)',
+       '\t\t\tif (j != 0)')], 'conf', []),
+    ('conf_unknown_setid_open', 'obsdmalloc.c',
+     [('\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() != 0)',
+       '\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() == 1)')],
+     'conf', []),
+    ('data_limit_whole_range', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && b > from && b - from > (*hi - *lo) / 2)',
+       '\tif (0)')], 'static:static_data_limit', []),
+    ('data_limit_always_half', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && b > from && b - from > (*hi - *lo) / 2)',
+       '\tif (*hi > *lo)')], 'static:static_data_limit', []),
+    ('setid_stale_errno', 'obsdmalloc.c',
+     [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
+       '\tsecure = getauxval(at) != 0;')],
+     'static:static_setid_errno', []),
+    ('setid_errno_changed', 'obsdmalloc.c',
+     [('\terrno = saved_errno;\n\treturn missing ? -1 : secure;',
+       '\t(void)saved_errno;\n\treturn missing ? -1 : secure;')],
+     'static:static_setid_errno', []),
+    ('options_page_dumped', 'obsdmalloc.c',
+     [('\t\t\t(void)madvise(&malloc_readonly,\n'
+       '\t\t\t    sizeof(malloc_readonly), MADV_DONTDUMP);\n', ''),
+      ('\t\t\t(void)madvise((void *)&malloc_readonly,\n'
+       '\t\t\t    sizeof(malloc_readonly), MADV_NOCORE);\n', ''),
+      # a fork child would make good what is missing (OBM FIX #74)
+      ('\t\t(void)madvise((void *)&malloc_readonly,\n'
+       '\t\t    sizeof(malloc_readonly), MADV_DONTDUMP);\n',
+       '\t\t(void)0;\n')],
+     'static:static_secrets_nodump', []),
+    ('nodump_not_again', 'obsdmalloc.c',
+     [('\t\tobm_nodump_again(lost & 1);\n',
+       '\t\tif (0) obm_nodump_again(lost & 1);\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_nodump_not_again', 'obsdmalloc.c',
+     [('\t\t(void)madvise(MASK_POINTER(p), len, MADV_DONTDUMP);\n',
+       '\t\t(void)len;\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_table_not_again', 'obsdmalloc.c',
+     [('\tif (d->regions_total > 0)\n\t\t(void)madvise((void *)d->r,',
+       '\tif (d->regions_total > 0 && len == 1)\n\t\t(void)madvise((void *)d->r,'),
+      ('\tif (conceal_pool_lost)\n\t\tgoto done;\n',
+       '\tif (conceal_pool_lost)\n\t\tgoto done;\n\tlen = 0;\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_info_not_again', 'obsdmalloc.c',
+     [('\t\t\t(void)madvise(MASK_POINTER(info), MALLOC_PAGESIZE,\n'
+       '\t\t\t    MADV_DONTDUMP);\n', ''),
+      ('\t\t\tif ((p = MASK_POINTER(info)) != last)\n',
+       '\t\t\tif ((p = MASK_POINTER(info)) == NULL)\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_new_records_not_again', 'obsdmalloc.c',
+     [('\tif (d->chunk_pages != NULL && d->chunk_pages_used < CHUNK_INFO_PAGES)\n',
+       '\tif (d->chunk_pages_used > CHUNK_INFO_PAGES)\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_walk_unchecked', 'obsdmalloc.c',
+     [('\t\tgoto done;\n\tif (mopts.malloc_canary != (d->canary1 ^ '
+       '(uint32_t)(uintptr_t)d) ||\n\t    d->canary1 != ~d->canary2)\n',
+       '\t\tgoto done;\n\tif (0)\n')],
+     'static:static_fork_corrupt_pool', []),
+    ('generator_nodump_not_again', 'obm_random.c',
+     [(GENERATOR_FORKED + '\t\t_rs_nodump_again();\n', GENERATOR_FORKED)],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    # a child without fork handlers, on a kernel that cannot wipe
+    ('keys_dumped_raw_fork', 'obsdmalloc.c',
+     [('\t\t\tobm_nodump_again(1);\n', '')],
+     'static:static_raw_fork_nodump', HINTONLY),
+    ('generator_dumped_raw_fork', 'obm_random.c',
+     [(GENERATOR_NOTICED + '\t\t_rs_nodump_again();\n', GENERATOR_NOTICED)],
+     'static:static_raw_fork_nodump', HINTONLY + EMBRANDOM),
+    ('at_secure_missing', 'obsdmalloc.c',
+     [('\treturn missing ? -1 : secure;', '\t(void)missing;\n\treturn secure;')],
+     'static:static_no_at_secure', []),
+    # OBM FIX #58 to #61: memory running out, and the stack's growth space
+    ('table_full_at_half', 'obsdmalloc.c',
+     [('\t\tif (omalloc_grow(d) && (d->regions_total == 0 ||\n'
+       '\t\t    d->regions_free * 4 < d->regions_total))\n',
+       '\t\tif (omalloc_grow(d))\n')], 'static:static_table_nomem', []),
+    ('chunk_info_lost', 'obsdmalloc.c',
+     [('\tif (bp != NULL)\n\t\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list'
+       '[bucket], bp, entries);\n', '')], 'static:static_table_nomem', []),
+    ('chunk_info_none', 'obsdmalloc.c',
+     [('\tif (bp != NULL)\n\t\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list'
+       '[bucket], bp, entries);\n',
+       '\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list[bucket], bp, entries);\n')],
+     'static:static_chunk_info_nomem', []),
+    ('fork_reset_needs_caches', 'obsdmalloc.c',
+     [('\t\t\tif (p == MAP_FAILED) {\n', '\t\t\tif (p == MAP_FAILED)\n'
+       '\t\t\t\twrterror(NULL, "malloc_init mmap2 failed");\n'
+       '\t\t\tif (0) {\n')], 'static:static_fork_reset_nomem', []),
+    ('malloc0_lost_keeps_memory', 'obsdmalloc.c',
+     [('\t\trelease(d, p, MALLOC_PAGESIZE, 0);\t/* OBM FIX (#61) */\n',
+       '\t\tmunmap(p, MALLOC_PAGESIZE);\n')],
+     'static:static_malloc0_lost_memory', []),
+    ('randmap_stack_above_range', 'obsdmalloc.c',
+     [('\tobm_range_avoid(lo, hi, a, here + 2 * wsz, wsz);\n',
+       '\tif (here >= *lo && here < *hi)\n\t\tobm_range_avoid(lo, hi, a, '
+       'here + 2 * wsz, wsz);\n')], 'static:static_stack_cut', []),
+    # OBM FIX #68 to #71: threads, fork() and signal handlers
+    ('fork_takes_init_lock', 'obsdmalloc.c',
+     [('static void\nobm_atfork_prepare(void)\n{\n',
+       'static void\nobm_atfork_parent(void)\n{\n'
+       '\tobm_mutex_unlock(&obm_init_lock);\n}\n\n'
+       'static void\nobm_atfork_prepare(void)\n{\n'),
+      ('\t/*\n\t * Give pools in use a moment',
+       '\tobm_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use a '
+       'moment'),
+      ('pthread_atfork(obm_atfork_prepare, NULL, obm_atfork_child)',
+       'pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n'
+       '\t    obm_atfork_child)')],
+     'static:static_raw_fork_forks,fork_in_fork_handler', []),
+    ('raw_fork_in_malloc', 'obsdmalloc.c',
+     [('\t/* made in a signal handler that interrupted malloc: as in fork() */'
+       '\n\tif (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))\n',
+       '\tif (0)\n')], 'static:static_raw_fork_in_malloc', []),
+    ('fork_early_child_waits', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n', '\tobm_lock_index(n);\n'),
+      ('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tobm_lock_index(obm_pool_index(d));\n')], 'static:static_fork_early_child', []),
+    ('raw_fork_child_waits', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n', '\tobm_lock_index(n);\n'),
+      ('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tobm_lock_index(obm_pool_index(d));\n')], 'static:static_raw_fork_locked', []),
+    ('fork_child_reset_twice', 'obsdmalloc.c',
+     [('\telse if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,'
+       '\n\t    memory_order_relaxed) == OBM_SETTLED) {\n', '\telse {\n')],
+     'static:static_fork_early_child', []),
+    ('fork_child_trusts_wipe', 'obsdmalloc.c',
+     [('\telse if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,'
+       '\n\t    memory_order_relaxed) == OBM_SETTLED) {\n',
+       '\telse if (mopts.settled == NULL) {\n')],
+     'static:static_fork_not_wiped', []),
+    ('fork_early_all_reset', 'obsdmalloc.c',
+     [('\t\tif (atomic_load_explicit(mopts.settled, memory_order_acquire) !=\n'
+       '\t\t    OBM_NEW_CHILD) {\n', '\t\tif (0) {\n'),
+      ('\t\tif (atomic_compare_exchange_strong_explicit(mopts.settled,\n'
+       '\t\t    &expect, OBM_SETTLING, memory_order_acquire,\n'
+       '\t\t    memory_order_acquire))\n', '\t\t(void)expect;\n')],
+     'static:static_fork_early_threads', []),
+    # a new child that a signal handler made here; waiting threads
+    ('fork_early_only_once', 'obsdmalloc.c',
+     [('\t} while (obm_is_new_child());\n\terrno = saved_errno;\n',
+       '\t} while (0);\n\twhile (obm_is_new_child())\n'
+       '\t\tobm_wait_for_reset(&rounds);\n\terrno = saved_errno;\n')],
+     'static:static_raw_fork_again', []),
+    ('fork_waiters_spin', 'obsdmalloc.c',
+     [('\tif (*rounds < 100) {\n', '\tif (1) {\n')],
+     'static:static_fork_early_threads,static_fork_early_pool', []),
+    ('fork_waiters_spin_unslept', 'obsdmalloc.c',
+     [('\tif (nanosleep(&ts, NULL) != 0 && errno != EINTR)\n'
+       '\t\tobm_fork_yield();', '\t(void)nanosleep(&ts, NULL);')],
+     'static:static_fork_wait_no_sleep', []),
+    ('raw_fork_keeps_seed', 'obsdmalloc.c',
+     [('\t */\n\tobm_reservoirs_forked();\n',
+       '\t */\n\tif (!zeroed)\n\t\tobm_reservoirs_forked();\n')],
+     'static:static_raw_fork_random', []),
+    ('fork_early_index_first', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tint n = obm_pool_index(d);\n\n'
+       '\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n')],
+     'static:static_fork_early_pool', []),
+    ('fork_early_not_awaited', 'obsdmalloc.c',
+     [('\tuint32_t lost = 0;\n\tint i, r;\n\n\tfor (i = 0; i < OBM_MAX_POOLS',
+       '\tuint32_t lost = 0;\n\tint i, r;\n\n\tif (zeroed)\n'
+       '\t\tatomic_store(mopts.settled, OBM_SETTLED_CHILD);\n'
+       '\tfor (i = 0; i < OBM_MAX_POOLS')],
+     'static:static_fork_early_threads', []),
+    ('fork_early_reentry_waits', 'obsdmalloc.c',
+     [('\tif (obm_tget(obm_settling))\n\t\twrterror(NULL, "recursive call");\n',
+       '')], 'static:static_fork_settle_reentry', []),
+    ('fork_busy_cleared_early', 'obsdmalloc.c',
+     [('\t\t\tlost |= (uint32_t)1 << i;\n\t\t/*\n\t\t * Its owner',
+       '\t\t\tlost |= (uint32_t)1 << i;\n'
+       '\t\tatomic_store(&obm_mutexes[i].s.busy, 0);\n'
+       '\t\t/*\n\t\t * Its owner')], 'static:static_fork_during_reset', []),
+    ('fork_early_signals_open', 'obsdmalloc.c',
+     [('\t\tblocked = obm_block_signals(&old);\n'
+       '\t\tobm_tset(obm_settling, 1);',
+       '\t\tblocked = 0;\n\t\t(void)old;\n\t\tobm_tset(obm_settling, 1);')],
+     'static:static_fork_reset_signal,static_fork_reset_signal_forks', []),
+    ('fork_handler_signals_open', 'obsdmalloc.c',
+     [('\t\tblocked = obm_block_signals(&old);\n\t\tobm_child_reset(0);',
+       '\t\tblocked = 0;\n\t\tobm_child_reset(0);')],
+     'static:static_fork_reset_signal,static_fork_reset_signal_forks', []),
+    ('fork_signals_stay_blocked', 'obsdmalloc.c',
+     [('\t\tif (blocked)\n\t\t\tobm_restore_signals(&old);\n\t} while (',
+       '\t\t(void)blocked;\n\t} while (')],
+     'static:static_fork_reset_signal,static_fork_reset_signal_forks,'
+     'static_fork_mask_fails', []),
+    ('fork_mask_failure_ignored', 'obsdmalloc.c',
+     [('\t/* before the threads library is ready there is one thread only */',
+       '\tsigfillset(old);'),
+      ('\t    sigprocmask(SIG_BLOCK, &all, old)) == 0;',
+       '\t    sigprocmask(SIG_BLOCK, &all, old)) != -1;')],
+     'static:static_fork_mask_fails', []),
+    ('fork_faults_blocked', 'obsdmalloc.c',
+     [('\tobm_most_signals(&all);\n\t(void)sigdelset(&all, SIGABRT);\n',
+       '\t(void)sigfillset(&all);\n')],
+     'static:static_fork_reset_fault', []),
+    ('fork_late_init', 'obsdmalloc.c',
+     [('\t\tif (!obm_threads_ready())\n\t\t\tcontinue;\n\t\tr = pthread_mutex_init',
+       '\t\tr = pthread_mutex_init')], 'static:static_fork_threads_late', []),
+    ('fork_late_mask', 'obsdmalloc.c',
+     [('\treturn (obm_threads_ready() ? pthread_sigmask(',
+       '\treturn (1 ? pthread_sigmask(')], 'static:static_fork_threads_late', []),
+    ('fork_late_random_init', 'obm_random.c',
+     [('\tif (obm_threads_ready() &&\n\t    pthread_mutex_init(',
+       '\tif (pthread_mutex_init(')], 'static:static_fork_threads_late',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('fork_word_cleared', 'obsdmalloc.c',
+     [('\tif (w != NULL) {\n\t\tn = (size_t)(w - p);',
+       '\tif (0) {\n\t\tn = (size_t)(w - p);')],
+     'static:static_fork_not_wiped_threads', []),
+    ('random_error_cancelled', 'obm_random.c',
+     [('\t(void)obm_disable_cancel();\t\t/* see obm_abort() */\n', '')],
+     'static:static_cancel_in_random', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('lock_error_ignored', 'obsdmalloc.c',
+     [('\t\tobm_lock_failed("cannot take a lock", r);\n', '\t\t(void)r;\n')],
+     'static:static_lock_fails', []),
+    ('fork_lock_error_ignored', 'obsdmalloc.c',
+     [('\t\tif (r != 0)\n\t\t\tobm_lock_failed("cannot make a lock", r);\n',
+       '\t\t(void)r;\n')], 'static:static_fork_lock_init_fails', []),
+    ('random_lock_error_ignored', 'obm_random.c',
+     [('\t\tRNG_ABORT("cannot take the random generator\'s lock");\n',
+       '\t\t;\n')], 'static:static_random_lock_fails',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('fork_random_lock_error_ignored', 'obm_random.c',
+     [('\t\tRNG_ABORT("cannot make the random generator\'s lock");\n',
+       '\t\t;\n')], 'static:static_fork_random_init_fails',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('random_reentry_waits', 'obm_random.c',
+     [('\tif (obm_tget(rs_entered))\n\t\tRNG_ABORT(', '\tif (0)\n\t\tRNG_ABORT(')],
+     'static:static_random_reentry', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    # OBM FIX #62 to #67: realloc(), calloc() and canaries
+    ('realloc_chunk_unchecked', 'obsdmalloc.c',
+     [('\t\tinfo = (struct chunk_info *)r->size;\n'
+       '\t\tchunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);\n'
+       '\t} else if',
+       '\t\tinfo = (struct chunk_info *)r->size;\n'
+       '\t\tif (mopts.chunk_canaries) chunknum = find_chunknum(pool, info, p, '
+       '1);\n\t} else if')],
+     'runner:realloc_freed_long_ago,realloc_chunk_interior,'
+     'realloc_zero_interior', []),
+    ('realloc_chunk_canary_unchecked', 'obsdmalloc.c',
+     [('\t\tchunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);\n'
+       '\t} else if',
+       '\t\tchunknum = find_chunknum(pool, info, p, 0);\n\t} else if')],
+     'runner:realloc_canary_chunk', []),
+    ('realloc_large_canary_unchecked', 'obsdmalloc.c',
+     [('\t\t\tvalidate_canary(pool, p, REQSIZE(r, oldsz), oldend);\n',
+       '\t\t\t(void)oldend;\n')],
+     'runner:realloc_canary_same_pages,realloc_canary_shrink', []),
+    ('calloc_slack_junk', 'obsdmalloc.c',
+     [('\t\t\tmemset(p, 0, usable_end(sz));\n', '\t\t\tmemset(p, 0, sz);\n')],
+     'runner:calloc_usable_zero', []),
+    ('recallocarray_slack_junk', 'obsdmalloc.c',
+     [('\tend = usable_end(newsize);\n', '\tend = newsize;\n')],
+     'runner:calloc_usable_zero', []),
+    ('shrink_not_recorded', 'obsdmalloc.c',
+     [('\t\t\thide_canary(p, datasz, oldend);\n\t\t\tr->req = newsz + 1;\n'
+       '\t\t\tif (mopts.chunk_canaries)\n\t\t\t\tfill_canary(p, newsz, oldend);'
+       '\n', '')], 'runner:realloc_shrink_recorded', []),
+    ('shrink_without_canary', 'obsdmalloc.c',
+     [('\t\t\t\tfill_canary(p, newsz, oldend);\n', '\t\t\t\t;\n')],
+     'runner:realloc_shrink_recorded_C', []),
+    ('recallocarray_copies_first', 'obsdmalloc.c',
+     [('\t    p != MALLOC_MOVE(r->p, sz))\n'
+       '\t\twrterror(pool, "bogus pointer %p", p);\n\telse if',
+       '\t    p != MALLOC_MOVE(r->p, sz))\n\t\t;\n\telse if')],
+     'runner:recallocarray_interior_copy', []),
+    ('recallocarray_canary_unchecked', 'obsdmalloc.c',
+     [('\telse if (mopts.chunk_canaries)\n\t\tvalidate_canary(pool, p, '
+       'REQSIZE(r, sz), large_end(r, p, sz));\n', '')],
+     'runner:recallocarray_same_canary_large', []),
+    ('recallocarray_chunk_canary_unchecked', 'obsdmalloc.c',
+     [('\t\tfind_chunknum(pool, (struct chunk_info *)r->size, p,\n'
+       '\t\t    mopts.chunk_canaries);\n',
+       '\t\tfind_chunknum(pool, (struct chunk_info *)r->size, p, 0);\n')],
+     'runner:recallocarray_same_canary', []),
+    ('shifted_no_canary', 'obsdmalloc.c',
+     [('\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, sz - mopts.malloc_guard,\n'
+       '\t\t\t\t    MALLOC_PAGESIZE -\n'
+       '\t\t\t\t    ((uintptr_t)p & MALLOC_PAGEMASK));\n', '')],
+     'runner:shifted_C', []),
+    ('shifted_unchecked', 'obsdmalloc.c',
+     [('\t\t\tvalidate_canary(pool, p, REQSIZE(r, sz),\n'
+       '\t\t\t    large_end(r, p, sz));\n',
+       '\t\t\tif (!MALLOC_MOVE_COND(sz))\n'
+       '\t\t\t\tvalidate_canary(pool, p, REQSIZE(r, sz),\n'
+       '\t\t\t\t    large_end(r, p, sz));\n')], 'runner:shifted_overflow', []),
+    ('shifted_realloc_no_canary', 'obsdmalloc.c',
+     [('\t\t\t */\n\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n',
+       '\t\t\t */\n\t\t\tif (mopts.chunk_canaries && !MALLOC_MOVE_COND(gnewsz))\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n')],
+     'runner:shifted_C', []),
+    ('shifted_shrink_no_canary', 'obsdmalloc.c',
+     [('\t\t\t}\n\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n',
+       '\t\t\t}\n\t\t\tif (mopts.chunk_canaries && !MALLOC_MOVE_COND(gnewsz))\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n')],
+     'runner:shifted_C', []),
     ('setugid_silent', 'obsdmalloc.c',
      [('\t\t\t\tif (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)\n',
        '\t\t\t\tif (0)\n')], 'env_failclosed', NOSETUGID),
@@ -804,14 +1358,15 @@ ZONE_MUTANTS = [
     ('zone_fork_asks_others', 'obsdmalloc.c',
      [('\tif (obm_fork_holds() && obm_zone_owned(p) != 0)\n\t\treturn NULL;\n', '')],
      'static:fork_handlers_allocate', []),
-    # abort() from a thread with a cancellation request pending
-    ('zone_abort_cancelled', 'obsdmalloc.c',
-     [('\t\t(void)kill(getpid(), SIGABRT);\n', '\t\t;\n')],
-     'runner:cancel_during_error', []),
+    # an error in a thread with a cancellation request pending: the program's
+    # handler, which another thread runs there, is cut short by SIGKILL
+    ('zone_abort_cancelled', 'obm_random.c',
+     [('\tfor (i = 0; i < 100 && (r == ESRCH || last); i++)\t/* a second */\n',
+       '\tfor (i = 0; i < 0; i++)\n')],
+     'runner:cancel_during_error_handler', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
-     [('#if OBM_MALLOC_ZONE\n#define OBM_TSD_KEYS\t\t1',
-       '#if 0\n#define OBM_TSD_KEYS\t\t1')],
+     [('#define OBM_TSD_KEYS\t\tOBM_MALLOC_ZONE', '#define OBM_TSD_KEYS\t\t0')],
      'runner:threads_stress', []),
 ]
 
@@ -822,9 +1377,11 @@ ZONE_MUTANTS = [
 #   ('unreached', edits, reason)  the mutant again, but aborting where the
 #                   change makes a difference: if its test still passes, the
 #                   changed code never acts here
-#   ('notest', None, reason)      its test is not in this system's suite, or
-#                   says when it runs that it is skipped here, and why
+#   ('notest', function or None, reason)  its test is not in this system's
+#                   suite, or says when it runs that it is skipped here, and
+#                   why; and function(), if there is one, says so too
 #   ('probe', function, reason)   function() says so
+# or a list of these, where systems have different reasons: one is enough
 SEAL_WITNESS = [
     ('\tr = syscall(SYS_mseal, p, len, 0);\n',
      '\tr = syscall(SYS_mseal, p, len, 0);\n\tif (r == 0)\n\t\tabort();\n'),
@@ -841,17 +1398,28 @@ ATFORK_WITNESS = [
      '\tint i, spin, timed;\n',
      'static void\nobm_atfork_prepare(void)\n{\n\tstruct timespec t0, t;\n'
      '\tint i, spin, timed;\n\n\tabort();\n')]
+RAW_CHILD_WITNESS = [
+    ('\t\tmopts.settled = &mopts.reservoir[0].settled;\n', '\t\tabort();\n')]
+RAW_CHILD_REASON = ('the kernel cannot wipe memory in fork children, which is '
+                    'how the library notices a child made past the C '
+                    'library\'s fork()')
+NODUMP_WITNESS = [('\t\tobm_nodump_again(lost & 1);\n', '\t\tabort();\n')]
+NODUMP_REASON = ('fork children inherit what stays out of core dumps here, or '
+                 'nothing can be kept out')
+
 NORMAL = {
     'atfork': ('unreached',
-        [('\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n',
-          '\tabort();\n'
-          '\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n')],
+        [('\tif (pthread_atfork(obm_atfork_prepare, NULL, ',
+          '\tabort();\n\tif (pthread_atfork(obm_atfork_prepare, NULL, ')],
         ATFORK_REASON),
     'fork_holds_locks': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'fork_wait_unbounded': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'conceal_madvise': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
     'munmap_failure_keeps_memory': ('notest', None,
+        'madvise() gives no memory back here, or the system does not show '
+        'it'),
+    'malloc0_lost_keeps_memory': ('notest', None,
         'madvise() gives no memory back here, or the system does not show '
         'it'),
     'pool_rng_nopid': ('notest', None,
@@ -863,6 +1431,7 @@ NORMAL = {
     'seal_inside_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_caches_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_library_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'generator_unsealed': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_old_headers': ('probe', lambda: no_mseal(),
         'the kernel has no mseal(2), or a sandbox refuses it, so there is '
         'no number to know'),
@@ -881,6 +1450,119 @@ NORMAL = {
           '#elif defined(OBM_RANDOM_FALLBACK)\n\t(void)p;')],
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to turn off'),
+    'fork_child_trusts_wipe': ('unreached',
+        [('\t\tmopts.settled = &mopts.reservoir[0].settled;\n',
+          '\t\tabort();\n')],
+        'the kernel cannot wipe memory in fork children, so there is '
+        'nothing to trust'),
+    'abort_signals_only': ('notest', None, 'see its test'),
+    'abort_refused_waits_pid1': ('notest', None, 'see its test'),
+    'ignored_signal_kept': ('probe', lambda: ignoring_forgets(),
+        'to ignore a signal that waits throws it away here, blocked or not'),
+    'abort_from_outside_kept': ('probe', lambda: takes_no_signals() or
+        signals_merge(),
+        'a signal that waits cannot be taken here, only ignored, or two '
+        'waiting SIGABRTs are one here'),
+    'message_sigpipe_waits': ('probe', lambda: pipe_hangs_up(),
+        'poll() here says of a pipe that nobody reads, and the message is not '
+        'written'),
+    'abort_trap_caught': ('notest', None, 'see its test'),
+    'message_prefix_whole': ('notest', None, 'see its test'),
+    'message_in_pieces': ('probe', lambda: no_packet_pipes(),
+        'pipes have no packet mode here'),
+    'message_to_socket_lost': ('probe', lambda: poll_knows_sockets(),
+        'poll() here says that a socket takes data when it does'),
+    'abort_refused_no_moment': ('probe', lambda: kill_is_at_once(),
+        'a signal to the whole process arrives here before kill() returns'),
+    'signals_forgotten_by_ignoring': ('probe', lambda: takes_no_signals() or
+        signals_merge(),
+        'sigtimedwait() leaves the signal waiting here, or there is none, so '
+        'the other way is the only one; or two waiting SIGABRTs are one here'),
+    'sigtimedwait_missing_ignored': ('probe', lambda: no_sigtimedwait(),
+        'there is no sigtimedwait() here, so the other way is the only one'),
+    'message_sigpipe_to_all': ('probe', lambda: sigpipe_to_thread(),
+        'SIGPIPE goes to the thread that wrote here, or poll() says something '
+        'else of a pipe that nobody reads'),
+    'message_waits_poll_error': ('probe', lambda: no_poll_error(),
+        'poll() here does not report an error for a full socket, or the '
+        'library does not use send(2)'),
+    'message_send_waits': ('probe', lambda: dontwait_is_enough(),
+        'MSG_DONTWAIT is enough here, or the library does not use send(2)'),
+    'poll_by_name': ('probe', lambda: no_number('SYS_poll', 'SYS_ppoll',
+                                               'SYS_pollsys'),
+        'this system has no number for poll(2)'),
+    'send_by_name': ('probe', lambda: sends_by_name(),
+        'the library does not use send(2) here, or this system has no number '
+        'for it'),
+    'raw_fork_error_to_parent': ('probe',
+        lambda: raise_knows_children(),
+        'the C library signals the right thread in a child that it did not '
+        'make itself, or the system cannot signal by thread ID'),
+    'raw_fork_error_unsent': ('probe',
+        lambda: pthread_kill_knows_children(),
+        'the system signals by thread ID, or pthread_kill() works or says '
+        'that it does not in a child that the C library did not make itself'),
+    # its test hangs without obsdmalloc too on some systems and is skipped, but
+    # a threads library that refuses to lock twice ends the mutant before that
+    'fork_takes_init_lock': ('notest', lambda: not relock_refused(),
+        'see its test'),
+    'fork_early_child_waits': ('notest', None, 'see its test'),
+    'fork_early_all_reset': ('notest', None, 'see its test'),
+    'fork_early_not_awaited': ('notest', None, 'see its test'),
+    'fork_early_index_first': ('notest', None, 'see its test'),
+    'fork_early_reentry_waits': ('unreached', RAW_CHILD_WITNESS,
+        RAW_CHILD_REASON),
+    'raw_fork_in_malloc': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),
+    # Solaris, illumos: libc holds signals back meanwhile, the tests say
+    'fork_early_signals_open': [('notest', None, 'see its test'),
+        ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON)],
+    'fork_signals_stay_blocked': ('unreached', RAW_CHILD_WITNESS,
+        RAW_CHILD_REASON),
+    'fork_busy_cleared_early': ('notest', None, 'see its test'),
+    'fork_handler_signals_open': ('notest', None, 'see its test'),
+    'fork_faults_blocked': ('notest', None, 'see its test'),
+    'fork_word_cleared': ('notest', None, 'see its test'),
+    'fork_early_only_once': ('notest', None, 'see its test'),
+    'fork_waiters_spin': ('notest', None, 'see its test'),
+    'fork_waiters_spin_unslept': ('notest', None, 'see its test'),
+    'raw_fork_keeps_seed': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),
+    'raw_fork_child_waits': ('notest', None, 'see its test'),
+    'fork_child_reset_twice': ('notest', None, 'see its test'),
+    'options_page_dumped': ('notest', None,
+        'the system has no way to keep a mapping out of core dumps'),
+    'nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_table_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_info_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_new_records_not_again': ('unreached', NODUMP_WITNESS,
+        NODUMP_REASON),
+    'conceal_walk_unchecked': ('notest', None, NODUMP_REASON),
+    'keys_dumped_raw_fork': ('unreached',
+        [('\t\t\tobm_nodump_again(1);\n', '\t\t\tabort();\n')],
+        NODUMP_REASON + ', or its test was skipped'),
+    'generator_dumped_raw_fork': ('unreached',
+        [(GENERATOR_NOTICED + '\t\t_rs_nodump_again();\n',
+          GENERATOR_NOTICED + '#if OBM_NODUMP_AGAIN\n\t\tabort();\n#endif\n')],
+        NODUMP_REASON + ', or its test was skipped'),
+    'generator_nodump_not_again': ('unreached',
+        [(GENERATOR_FORKED + '\t\t_rs_nodump_again();\n', GENERATOR_FORKED +
+          '#if OBM_NODUMP_AGAIN\n\t\tif (rs_wipeonfork)\n\t\t\tabort();\n'
+          '#endif\n')],
+        NODUMP_REASON + ', or the generator is marked when it is next used, '
+        'and is empty until then'),
+    'setid_stale_errno': ('unreached',
+        [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
+          '\tabort();\n\tsecure = 0;')],
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
+    'setid_errno_changed': ('unreached',
+        [('\terrno = saved_errno;\n\treturn missing ? -1 : secure;',
+          '\tabort();\n\treturn missing ? -1 : secure;')],
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
+    'at_secure_missing': ('notest', None,
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
     'randmap_above_cap': ('unreached',
         [('\tif (kmin > top)\n\t\tkmin = top;\n',
           '\tif (kmax >= top)\n\t\tabort();\n')],
@@ -889,17 +1571,16 @@ NORMAL = {
     'randmap_stack_in_range': ('unreached',
         [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
          (STACK_CUT, STACK_RANGE +
-          '\tif (here >= lo && here < hi)\n\t\tabort();\n\tif (0) {')],
+          '\tif (here >= lo && here < hi)\n\t\tabort();\n')],
         'the stack lies outside the range for random placement anyway'),
     'randmap_stack_growth': ('unreached',
-        [(STACK_CUT, STACK_RANGE + STACK_CUT),
-         ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
-          '\t\t\tabort();')],
+        [(STACK_CUT, STACK_RANGE + STACK_CUT +
+          '\tif (hi < here && hi > lo)\n\t\tabort();\n')],
         'the stack never cuts the range for random placement short'),
     'randmap_data_in_range': ('unreached',
-        [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n',
+        [('\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n',
           '\t{\n\t\tuintptr_t l = lo, h = hi;\n\n'
-          '\t\tobm_range_avoid(&lo, &hi, da, db, wsz);\n'
+          '\t\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n'
           '\t\tif (l != lo || h != hi)\n\t\t\tabort();\n\t}\n')],
         'the data segment\'s space lies outside the range for random '
         'placement anyway'),
@@ -994,6 +1675,376 @@ def no_mseal():
     return probe('probe_mseal', MSEAL_C) == 0
 
 
+PACKET_C = '''
+#include <fcntl.h>
+#include <unistd.h>
+int main(void) {
+#ifdef O_DIRECT
+	char b[100];
+	int fds[2];
+	if (pipe2(fds, O_DIRECT) != 0 || write(fds[1], "ab", 2) != 2 ||
+	    write(fds[1], "cd", 2) != 2)
+		return 0;
+	return read(fds[0], b, sizeof(b)) == 2;
+#else
+	return 0;
+#endif
+}
+'''
+
+SOCKET_C = '''
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+	static char b[1000];
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2], i, n = 0;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+		return 0;
+	(void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
+	(void)fcntl(fds[1], F_SETFL, O_NONBLOCK);
+	while (write(fds[1], b, sizeof(b)) > 0)
+		n++;
+	while (read(fds[0], b, sizeof(b)) > 0)
+		;
+	for (i = 0; i < n / 3; i++)
+		(void)!write(fds[1], b, sizeof(b));
+	p.fd = fds[1];
+	return poll(&p, 1, 0) != 1;
+}
+'''
+
+
+KILL_NOW_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "%s/tests/no_core.h"
+static void *t(void *a) {
+	kill(getpid(), SIGABRT);
+	kill(getpid(), SIGKILL);
+	return a;
+}
+int main(void) {
+	int i, status;
+	pthread_t p;
+	for (i = 0; i < 100; i++) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			no_core();
+			if (pthread_create(&p, NULL, t, NULL) == 0)
+				for (;;)
+					pause();
+			_exit(1);
+		}
+		if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT)
+			return 1;
+	}
+	return 0;
+}
+''' % REPO
+
+SIGPIPE_C = '''
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+static void *t(void *a) { for (;;) pause(); return a; }
+int main(void) {
+	struct timespec ts = { 0, 200 * 1000 * 1000 };
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2], status;
+	pthread_t other;
+	sigset_t s;
+	pid_t pid;
+	if (pipe(fds) != 0 || close(fds[0]) != 0)
+		return 1;
+	p.fd = fds[1];
+	if (poll(&p, 1, 0) != 1 || (p.revents & POLLHUP) == 0)
+		return 0;
+	pid = fork();
+	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
+		if (pthread_create(&other, NULL, t, NULL) != 0)
+			_exit(1);
+		(void)sigemptyset(&s);
+		(void)sigaddset(&s, SIGPIPE);
+		(void)pthread_sigmask(SIG_BLOCK, &s, NULL);
+		(void)nanosleep(&ts, NULL);
+		(void)!write(fds[1], "", 1);
+		(void)nanosleep(&ts, NULL);
+		_exit(0);
+	}
+	return waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0;
+}
+'''
+
+# exits with 1 if poll() says POLLERR of a full socket, and not that it has room
+POLL_ERROR_C = '''
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+#ifdef SO_TIMESTAMPING
+	static char b[4096];
+	int i, when = 1 << 1 | 1 << 4 | 1 << 11;
+	int in = socket(AF_INET, SOCK_STREAM, 0);
+	int out = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in to;
+	socklen_t n = sizeof(to);
+	struct pollfd p = { -1, POLLOUT, 0 };
+	memset(&to, 0, sizeof(to));
+	to.sin_family = AF_INET;
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(in, (struct sockaddr *)&to, n) != 0 || listen(in, 1) != 0 ||
+	    getsockname(in, (struct sockaddr *)&to, &n) != 0 ||
+	    connect(out, (struct sockaddr *)&to, n) != 0 ||
+	    setsockopt(out, SOL_SOCKET, SO_TIMESTAMPING, &when, sizeof(when)))
+		return 0;
+	(void)fcntl(out, F_SETFL, O_NONBLOCK);
+	for (i = 0; i < 10; i++) {
+		while (write(out, b, sizeof(b)) > 0)
+			;
+		while (write(out, b, 1) > 0)
+			;
+		usleep(20000);
+	}
+	p.fd = out;
+	return poll(&p, 1, 0) == 1 && (p.revents & POLLOUT) == 0;
+#else
+	return 0;
+#endif
+}
+'''
+
+# exits with 1, or is killed, if send(MSG_DONTWAIT) waits
+DONTWAIT_C = '''
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+	static char b[4096];
+	int fds[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+		return 0;
+	(void)fcntl(fds[1], F_SETFL, O_NONBLOCK);
+	while (write(fds[1], b, sizeof(b)) > 0)
+		;
+	while (write(fds[1], b, 1) > 0)
+		;
+	(void)fcntl(fds[1], F_SETFL, 0);
+	(void)alarm(2);
+	return send(fds[1], b, 60, MSG_DONTWAIT | MSG_NOSIGNAL) != -1;
+}
+'''
+
+
+def kill_is_at_once():
+    return probe('probe_kill_now', KILL_NOW_C) == 0
+
+
+def sigpipe_to_thread():
+    return probe('probe_sigpipe', SIGPIPE_C) == 0
+
+
+def no_send():
+    """the library does not use send(2)"""
+    return probe('probe_send', '#include "%s/obm_port.h"\n'
+                 'int main(void) { return OBM_HAVE_SEND; }\n' % REPO) == 0
+
+
+def no_sigtimedwait():
+    return probe('probe_sigtimedwait', '#include "%s/obm_port.h"\n'
+                 'int main(void) { return OBM_HAVE_SIGTIMEDWAIT; }\n'
+                 % REPO) == 0
+
+
+def takes_no_signals():
+    return no_sigtimedwait() or probe('probe_takes', """
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+int main(void) {
+	struct timespec none = { 0, 0 };
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	if (sigtimedwait(&s, 0, &none) != SIGUSR2 || sigpending(&s) != 0)
+		return 0;
+	return !sigismember(&s, SIGUSR2);	/* GNU/Hurd leaves it there */
+}
+""") == 0
+
+
+def signals_merge():
+    """a signal that waits for the process and the same one for this thread
+    are delivered as one (DragonFly)"""
+    return probe('probe_merge', """
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t n;
+static void count(int s) { (void)s; n++; }
+int main(void) {
+	struct sigaction sa;
+	sigset_t s;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = count;
+	sigaction(SIGUSR2, &sa, 0);
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	raise(SIGUSR2);
+	pthread_sigmask(SIG_UNBLOCK, &s, 0);
+	return n != 1;
+}
+""") == 0
+
+
+def ignoring_forgets():
+    return probe('probe_ignores', """
+#include <signal.h>
+#include <unistd.h>
+int main(void) {
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	signal(SIGUSR2, SIG_IGN);
+	return sigpending(&s) != 0 || sigismember(&s, SIGUSR2);
+}
+""") == 0
+
+
+def pipe_hangs_up():
+    return probe('probe_hangup', """
+#include <poll.h>
+#include <unistd.h>
+int main(void) {
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2];
+	if (pipe(fds) != 0 || close(fds[0]) != 0)
+		return 2;
+	p.fd = fds[1];
+	return poll(&p, 1, 0) != 1 || (p.revents & POLLHUP) == 0;
+}
+""") == 0
+
+
+def no_poll_error():
+    return no_send() or probe('probe_poll_error', POLL_ERROR_C) == 0
+
+
+def dontwait_is_enough():
+    return no_send() or probe('probe_dontwait', DONTWAIT_C) == 0
+
+
+def no_packet_pipes():
+    return probe('probe_packet', PACKET_C) == 0
+
+
+def poll_knows_sockets():
+    if no_send():
+        return True                 # the change makes no difference
+    return probe('probe_socket', SOCKET_C) == 0
+
+
+def no_number(*names):
+    """no such system call"""
+    cond = ' || '.join('defined(%s)' % n for n in names)
+    return probe('probe_number', '''
+#include <sys/syscall.h>
+int main(void) {
+#if %s
+	return 1;
+#else
+	return 0;
+#endif
+}
+''' % cond) == 0
+
+
+def sends_by_name():
+    if no_send():
+        return True                 # the change makes no difference
+    return no_number('SYS_sendto')
+
+
+RAISE_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+#if defined(SYS_tgkill) && defined(SYS_gettid) && defined(SYS_clone)
+	int status;
+	pid_t pid = (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+	if (pid == 0) {
+		pthread_kill(pthread_self(), SIGTERM);	/* musl: the parent */
+		_exit(1);
+	}
+	return waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status);
+#else
+	return 0;		/* the library uses pthread_kill() itself */
+#endif
+}
+'''
+
+
+KILL_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "%s/tests/raw_fork.h"
+int main(void) {
+#if defined(SYS_tgkill) && defined(SYS_gettid)
+	return 0;		/* the library uses these */
+#elif defined(HAVE_RAW_FORK)
+	int status;
+	pid_t pid = raw_fork();
+	if (pid == 0)		/* an honest error is good enough, too */
+		_exit(pthread_kill(pthread_self(), SIGTERM) == 0);
+	return waitpid(pid, &status, 0) != pid ||
+	    (!WIFSIGNALED(status) && WEXITSTATUS(status) != 0);
+#else
+	return 0;		/* no such children here */
+#endif
+}
+''' % REPO
+
+
+def pthread_kill_knows_children():
+    return probe('probe_kill', KILL_C) == 0
+
+
+def raise_knows_children():
+    return probe('probe_raise', RAISE_C) == 0
+
+
 def early_abort_exits():
     return run(['./tests/pagesize_test'],
                {'LD_PRELOAD': os.path.abspath('tests/early_abort.so')}) == 127
@@ -1024,10 +2075,17 @@ def skipped_here(test, static):
 
 def normal_here(mutant):
     """Why no test can catch this mutant on this system, or None."""
+    why = NORMAL.get(mutant[0], [])
+    for w in why if isinstance(why, list) else [why]:
+        reason = excused(mutant, *w)
+        if reason:
+            return reason
+    return None
+
+
+def excused(mutant, kind, arg, reason):
+    """The reason, if this one holds on this system, or None."""
     name, path, _, how, extra = mutant
-    if name not in NORMAL:
-        return None
-    kind, arg, reason = NORMAL[name]
     if kind == 'unreached':
         holds = not check(name + '-reached', path, arg, how, extra)
     elif kind == 'notest':
@@ -1038,7 +2096,7 @@ def normal_here(mutant):
             static = static_program('real', '-obmtest', [], build(
                 'real', path, [], list(extra) + ['-DOBM_TEST_HOOKS']))
         said = [skipped_here(t, static) for t in sorted(mine)]
-        holds = bool(names) and None not in said
+        holds = bool(names) and None not in said and (not arg or arg())
         if holds and said:
             reason = 'its test was skipped here: ' + '; '.join(said)
     else:
@@ -1186,7 +2244,7 @@ def check(name, path, edits, how, extra):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
-                     ['-UOBM_MALLOC_CONF',
+                     ['-UOBM_MALLOC_CONF', '-DOBM_TEST_SETID',
                       '-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
         return run(['./tests/conf_test'],
                    {'LD_PRELOAD': shared(name, objs, '-conf')}) != 0
@@ -1220,6 +2278,11 @@ def check(name, path, edits, how, extra):
                     for t in tests.split(',')):
                 return True
         return False
+    if how == 'names':
+        exe = os.path.join(OUT, name + '-own_names')
+        sh(CC + TEST_FLAGS + ['-o', exe, 'tests/own_names.c'] + objs +
+           ['-lpthread'])
+        return run([exe], {}) != 0
     if how == 'fuzz':
         so = shared(name, objs)
         crash = os.path.join(OUT, name + '-crash.bin')

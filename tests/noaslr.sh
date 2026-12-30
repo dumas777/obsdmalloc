@@ -13,7 +13,14 @@ elif setarch "$(uname -m)" -R true >/dev/null 2>&1; then
 elif command -v paxctl >/dev/null 2>&1; then		# NetBSD: marks a file
 	p=$1
 	shift
-	cp "$p" "$p.noaslr" && paxctl +a "$p.noaslr" || exit 77
-	exec "$p.noaslr" "$@"
+	copy=$p.noaslr
+	if [ "$p" = true ]; then	# a script there, and only a program
+		p=/bin/sh		# can be marked
+		copy=$(dirname "$0")/sh.noaslr
+		set -- -c :
+	fi
+	rm -f "$copy"
+	cp "$p" "$copy" && chmod u+w "$copy" && paxctl +a "$copy" || exit 77
+	exec "$copy" "$@"
 fi
 exit 77

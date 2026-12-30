@@ -49,9 +49,318 @@
  * obsdmalloc.c: programs that link only this file (tests/random_test) use
  * it too, through _ARC4_LOCK.
  */
-OBM_TLS int obm_in_self;
+OBM_SELF_TLS int obm_in_self;
 _Atomic int obm_threads_up;
 #endif
+
+/* ---- The end of the program after an error ---- */
+
+/*
+ * poll(2) and send(2) by number, where there is one.  ISO C does not reserve
+ * these names: a program's own function called poll() got the library's call,
+ * and if that was its event loop, the program did not end (found by review).
+ * Darwin calls its syscall() deprecated.
+ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+static inline int
+obm_poll(struct pollfd *p, int ms)
+{
+#if defined(SYS_poll)
+	return (int)syscall(SYS_poll, p, 1, ms);
+#elif defined(SYS_ppoll) && defined(__linux__)
+	struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+
+	return (int)syscall(SYS_ppoll, p, 1, &ts, NULL, 0);
+#elif defined(SYS_pollsys)		/* Solaris, illumos */
+	struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+
+	return (int)syscall(SYS_pollsys, p, 1, &ts, NULL);
+#else
+	return poll(p, 1, ms);
+#endif
+}
+
+#if OBM_HAVE_SEND
+#if defined(MSG_NBIO)		/* NetBSD: send(2) waits without it */
+#define OBM_MSG_NOW	(MSG_DONTWAIT | MSG_NBIO | MSG_NOSIGNAL)
+#else
+#define OBM_MSG_NOW	(MSG_DONTWAIT | MSG_NOSIGNAL)
+#endif
+
+static inline ssize_t
+obm_send_now(int fd, const char *msg, size_t len)
+{
+#if defined(SYS_sendto)
+	return (ssize_t)syscall(SYS_sendto, fd, msg, len, OBM_MSG_NOW, NULL, 0);
+#else
+	return send(fd, msg, len, OBM_MSG_NOW);
+#endif
+}
+#endif
+#pragma GCC diagnostic pop
+
+/*
+ * The message of an error, in one write(2), unless stderr takes nothing for a
+ * tenth of a second (a full pipe, a stopped terminal): writing would wait then,
+ * for good if nobody reads, while the program's other threads go on (OBM FIX
+ * #76).  Still possible: another writer takes the last room in between.
+ *
+ * Nor if nobody reads any more (POLLHUP; Linux says POLLERR for a pipe): the
+ * write()'s SIGPIPE is for the whole process on NetBSD, and ended the program in
+ * another thread.  POLLERR without POLLOUT may also be a full socket with
+ * something in its error queue: a write() would wait.
+ *
+ * Returns 1 if it waited, or if the write() failed (SIGPIPE).
+ */
+static int
+obm_error_message(const char *msg, size_t len)
+{
+	struct pollfd p = { STDERR_FILENO, POLLOUT, 0 };
+	int i, r;
+
+	for (i = 0; i <= 10; i++) {	/* a signal may end a step early */
+		r = obm_poll(&p, i == 0 ? 0 : 10);
+		if (r > 0 && (p.revents & POLLHUP) != 0)
+			return i > 0;
+#if OBM_HAVE_SEND
+		/* a socket in part full: Linux says so from a quarter on */
+		if (r == 0 || (r > 0 &&
+		    (p.revents & (POLLOUT | POLLNVAL)) == 0)) {
+			if (obm_send_now(STDERR_FILENO, msg, len) > 0)
+				return i > 0;
+			if (r > 0 && errno != ENOTSOCK)
+				return 1;
+		}
+#endif
+		/* poll() may not be able to say */
+		if (r > 0 || (r == -1 && errno != EINTR)) {
+#ifdef OBM_TEST_HOOKS
+			(void)obm_test_pthread_call("obm_write");
+#endif
+			return obm_write(STDERR_FILENO, msg, len) == -1 ||
+			    i > 0;
+		}
+	}
+	return 1;
+}
+
+/*
+ * Signal this thread; returns an error number.  Not with pthread_kill(): in a
+ * child made past the C library's fork(), FreeBSD's does nothing and says that
+ * it did, and NetBSD's finds no such thread.  musl's raise() uses the ID that
+ * it remembers, too, there one of the parent's threads: an error in the child
+ * ended the parent.  Hence the system call, where there is one.
+ */
+static int
+obm_raise(int sig)
+{
+#if defined(OBM_TEST_HOOKS)
+	int refused = obm_test_pthread_call("obm_raise");
+
+	if (refused != 0)
+		return refused;
+#endif
+#if defined(SYS_tgkill) && defined(SYS_gettid)
+	return syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid),
+	    sig) == 0 ? 0 : errno;
+#else
+	int r = raise(sig);
+
+	return r == -1 ? errno : r;	/* some return the error itself */
+#endif
+}
+
+/*
+ * Send SIGABRT, and only then let signals in (after; NULL: all as it is):
+ * without a handler it ends the program before any other is looked at.
+ *
+ * Darwin's kernel refuses to signal a thread with a cancellation request
+ * pending (ESRCH, even with cancellation disabled), and its abort() then traps:
+ * SIGTRAP, not SIGABRT (cancel_during_error).  Such a thread signals the
+ * process instead, and gives another thread time to take the signal: abort()
+ * right away trapped first, now and then.  For another error it does not wait:
+ * a sandbox may refuse the first signal, or both, and then waiting would only
+ * let the other threads go on after an error (OBM FIX #73).
+ *
+ * But it does if this is the last SIGABRT, with the default action (last != 0),
+ * and it was sent: the program is ending then, as soon as the thread that the
+ * system chose gets to run.  SIGKILL came first, and there was no core file, as
+ * if somebody had killed the program.  Not where that signal cannot end it: the
+ * default action was refused, too, or this is process 1 of a container.
+ */
+static void
+obm_send_abort(const sigset_t *after, int last)
+{
+	struct timespec ts = { 0, 10 * 1000 * 1000 };
+	int i, r = obm_raise(SIGABRT);
+
+	if (after != NULL)
+		(void)pthread_sigmask(SIG_SETMASK, after, NULL);
+	if (r == 0 || kill(getpid(), SIGABRT) != 0)
+		return;
+	for (i = 0; i < 100 && (r == ESRCH || last); i++)	/* a second */
+		(void)nanosleep(&ts, NULL);
+}
+
+/*
+ * Take the signals that wait, and forget them: one whose handler jumps out
+ * would come before the program's handler for SIGABRT.  They do not stay
+ * blocked: a crash handler may use alarm() to end itself, or the program have a
+ * timer that ends it when it hangs.
+ *
+ * Without sigtimedwait(), ignoring a signal for a moment does the same (POSIX),
+ * with two flaws: Linux does not start an interval timer again whose signal was
+ * thrown away like that, and a child that another thread makes in that moment
+ * goes on ignoring it.  GNU/Hurd throws it away only when it is let in (and
+ * its sigtimedwait() leaves it waiting).  128: no system has more signals.
+ *
+ * SIGABRT is among them if somebody else sent it: the program's handler would
+ * run for that one, and again for the library's.  It is never ignored: another
+ * thread may be in abort().
+ */
+static void
+obm_forget_signals(void)
+{
+	struct sigaction ignore, was;
+	sigset_t waiting, one;
+	int i;
+#if OBM_HAVE_SIGTIMEDWAIT
+	struct timespec none = { 0, 0 };
+	int r;
+
+	/* as many as may wait in a queue; more keep coming only by intent */
+	for (i = 0; i < 10000; i++) {
+		(void)sigemptyset(&waiting);
+		(void)sigpending(&waiting);
+		(void)sigaddset(&waiting, SIGABRT);	/* Solaris: not empty */
+#if defined(OBM_TEST_HOOKS)
+		if (obm_test_pthread_call("sigtimedwait") != 0)
+			break;
+#endif
+		r = sigtimedwait(&waiting, NULL, &none);
+		if (r == -1 && errno == EAGAIN)
+			return;
+		if (r == -1 && errno != EINTR)
+			break;
+	}
+#endif
+
+	memset(&ignore, 0, sizeof(ignore));
+	ignore.sa_handler = SIG_IGN;
+	(void)sigemptyset(&ignore.sa_mask);
+	(void)sigemptyset(&waiting);
+	(void)sigpending(&waiting);
+	for (i = 1; i <= 128; i++)
+		if (i != SIGABRT && sigismember(&waiting, i) == 1 &&
+		    sigaction(i, &ignore, &was) == 0) {
+			(void)sigemptyset(&one);
+			(void)sigaddset(&one, i);
+			(void)pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+			(void)pthread_sigmask(SIG_BLOCK, &one, NULL);
+			(void)sigaction(i, &was, NULL);
+		}
+}
+
+/*
+ * Whether the program's handler for SIGABRT is to run.  Not if it had SIGABRT
+ * or a fault's signal blocked: this may be its crash handler already, for its
+ * own abort() or a crash, and called once more it would wait for a lock that it
+ * has itself.  (One installed with signal() blocks only the signal that it was
+ * called for.)
+ */
+static int
+obm_handler_may_run(const sigset_t *blocked)
+{
+	struct sigaction sa;
+	size_t i;
+
+	if (sigismember(blocked, SIGABRT) == 1)
+		return 0;
+	for (i = 0; i < OBM_FAULT_SIGNALS; i++)
+		if (sigismember(blocked, obm_fault_signals[i]) == 1)
+			return 0;
+	return sigaction(SIGABRT, NULL, &sa) != 0 ||
+	    (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN);
+}
+
+OBM_THREAD_VAR(int, obm_ending);	/* this thread is in obm_abort() */
+
+/*
+ * Cancellation must be disabled: the message is written with write(2), a
+ * cancellation point, and a request that is pending would end the thread there,
+ * with a lock held, not the program.
+ *
+ * OBM FIX (#76): this does itself what OpenBSD's abort() does, and calls the C
+ * library's only if that did not end the program.  POSIX lets abort() write out
+ * first what stdio still holds, and FreeBSD's, NetBSD's and Solaris' do.  While
+ * nobody took that data (a full pipe), or, on Solaris, another thread or fork()
+ * had a lock of stdio's, the program did not end, and its other threads went on
+ * after an error in the heap.
+ */
+void
+obm_abort(const char *msg, size_t len)
+{
+	struct sigaction dfl;
+	struct timespec t0, t;
+	sigset_t set, old;
+	int blocked, last, late, again = obm_tget(obm_ending);
+	long long ns;
+	size_t i;
+
+	if (!obm_threads_ready()) {	/* poll(2) is a cancellation point */
+		(void)!obm_write(STDERR_FILENO, msg, len);
+		abort();
+	}
+	obm_tset(obm_ending, 1);
+	/*
+	 * No signal handler runs from here on until SIGABRT is on its way: it
+	 * could jump out of the error, and signals would shorten the wait for
+	 * a slow reader.  SIGPIPE neither, if nobody reads.
+	 */
+	obm_most_signals(&set);
+	(void)sigemptyset(&old);
+	late = clock_gettime(CLOCK_MONOTONIC, &t0) != 0;
+	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
+	if (len != 0 && obm_error_message(msg, len))
+		late = 1;
+	/*
+	 * The program's own handler comes first, but only once: one that ran
+	 * into an error itself is back here.  The program's other signals are
+	 * open again while it runs.  Those that waited are forgotten, but only
+	 * if there was time for any (a write() to a busy disk takes long, too):
+	 * a sandbox may end this thread, and not the others, for a system call
+	 * that it does not expect.  The same time twice: the clock is too
+	 * coarse to tell (GNU/Hurd's has steps of 10 ms).
+	 */
+	if (!again && obm_handler_may_run(&old)) {
+		if (late || clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
+		    (ns = (t.tv_sec - t0.tv_sec) * 1000000000LL +
+		    t.tv_nsec - t0.tv_nsec) <= 0 || ns > 100 * 1000)
+			obm_forget_signals();
+		obm_send_abort(blocked ? &old : NULL, 0);
+	}
+	/* no handler, or it returned: now nothing but SIGABRT gets through */
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	(void)sigemptyset(&dfl.sa_mask);
+	last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;
+	(void)sigdelset(&set, SIGABRT);
+	obm_send_abort(&set, last);
+	/*
+	 * Solaris' libc holds signals back while fork handlers run, and once
+	 * it did so for one that the program catches, blocks all others.
+	 */
+	(void)kill(getpid(), SIGKILL);
+	/*
+	 * Still here: process 1 of a container, to which Linux delivers no
+	 * signal of its own.  Only the trap that ends abort() is left; it comes
+	 * again and again if the program catches it and returns.
+	 */
+	for (i = 0; i < OBM_FAULT_SIGNALS; i++)
+		(void)sigaction(obm_fault_signals[i], &dfl, NULL);
+	abort();
+}
 
 /* ---- ChaCha20, keystream only (chacha_private.h) ---- */
 
@@ -131,8 +440,8 @@ chacha_ivsetup(chacha_ctx *x,const u8 *iv)
   x->input[15] = U8TO32_LITTLE(iv + 4);
 }
 
-static void
-chacha_encrypt_bytes(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
+static __attribute__((__noinline__)) void
+chacha_encrypt_blocks(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
 {
   u32 x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;
   u32 j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15;
@@ -246,6 +555,52 @@ chacha_encrypt_bytes(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
   }
 }
 
+/*
+ * OBM FIX (#51): the function above leaves the key it was given on the
+ * stack, below its caller's frame, and nothing ever cleared it: there it
+ * stayed for whoever could read the stack, a fork child, or a core dump,
+ * although the state itself is kept from both.  Its own frame is
+ * smaller than this; neither function may become part of its caller, or
+ * the two would not use the same part of the stack.
+ */
+static __attribute__((__noinline__)) void
+chacha_clear_stack(void)
+{
+	unsigned char b[1024];
+
+	obm_explicit_bzero(b, sizeof(b));
+}
+
+static void
+chacha_encrypt_bytes(chacha_ctx *x, const u8 *m, u8 *c, u32 bytes)
+{
+	chacha_encrypt_blocks(x, m, c, bytes);
+	chacha_clear_stack();
+}
+
+static void rng_abort(const char *, size_t)
+    __attribute__((__noreturn__, __noinline__, __cold__));
+
+static void
+rng_abort(const char *msg, size_t len)
+{
+	(void)obm_disable_cancel();		/* see obm_abort() */
+	obm_abort(msg, len);
+}
+#define RNG_ABORT(msg)	\
+	rng_abort("obsdmalloc: " msg "\n", sizeof("obsdmalloc: " msg "\n") - 1)
+
+/*
+ * OBM FIX (#52): a generator's count of the bytes left in its buffer is
+ * where it reads them, and clears them, and was never checked: overwritten,
+ * it made the next draw clear memory anywhere.  There is no way on.
+ */
+static __attribute__((__noreturn__)) void
+rng_corrupt(void)
+{
+	RNG_ABORT("random generator's state modified");
+}
+
 /* ---- the generator (arc4random.c) ---- */
 
 #define minimum(a, b) ((a) < (b) ? (a) : (b))
@@ -327,6 +682,8 @@ obm_rng_buf(struct obm_rng *g, void *buf, size_t n)
 		g->count = 0;
 	else
 		g->count -= n;
+	if (g->have > sizeof(g->buf))
+		rng_corrupt();
 	while (n > 0) {
 		if (g->have > 0) {
 			m = minimum(n, g->have);
@@ -383,42 +740,76 @@ static struct _rsx {
  * called while it was being set up"), with this generator chosen.
  */
 static pthread_mutex_t arc4random_mtx = PTHREAD_MUTEX_INITIALIZER;
-#define _ARC4_LOCK()	do {						\
-	if (obm_threads_ready())					\
-		pthread_mutex_lock(&arc4random_mtx);			\
-} while (0)
-#define _ARC4_UNLOCK()	do {						\
-	if (obm_threads_ready())					\
-		pthread_mutex_unlock(&arc4random_mtx);			\
-} while (0)
+
+/*
+ * OBM FIX (#71): this thread is in the generator.  A signal handler that
+ * interrupts it there and allocates would wait for ever for the lock, or,
+ * without locks yet, use a generator that is half-way.  The pools' locks
+ * have the same check.
+ */
+OBM_THREAD_VAR(int, rs_entered);
+
+static void
+arc4_lock(void)
+{
+	if (obm_tget(rs_entered))
+		RNG_ABORT("recursive call (from a signal handler?)");
+	obm_tset(rs_entered, 1);
+	/* OBM FIX (#70): it can fail */
+	if (obm_threads_ready() && pthread_mutex_lock(&arc4random_mtx) != 0)
+		RNG_ABORT("cannot take the random generator's lock");
+}
+
+static void
+arc4_unlock(void)
+{
+	if (obm_threads_ready())
+		pthread_mutex_unlock(&arc4random_mtx);
+	obm_tset(rs_entered, 0);
+}
+#define _ARC4_LOCK()	arc4_lock()
+#define _ARC4_UNLOCK()	arc4_unlock()
 
 static int	rs_wipeonfork;		/* the kernel zeroes state in children */
 static pid_t	rs_pid;			/* fallback: owner of the state */
 static volatile sig_atomic_t rs_forked;	/* fallback: fork handler ran */
 
-/* No entropy: there is no safe way on, so die (as OpenBSD does). */
-static void
-_getentropy_fail(void)
-{
-	raise(SIGKILL);
-	abort();
-}
+/* the state's mapping, a guard page on either side (obm_random_area()) */
+static void	*rs_area;
+static size_t	rs_area_len;
 
+/*
+ * OBM FIX (#52): with a guard page on either side.  OpenBSD's kernel
+ * places every mapping at random; others put the program's next one right
+ * below this, from where an overflow reached the counters and the key.
+ */
 static int
 _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 {
-	struct {
+	struct rs_state {
 		struct _rs rs;
 		struct _rsx rsx;
 	} *p;
 	int flags = MAP_ANON | MAP_PRIVATE;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t len = (sizeof(*p) + pg - 1) & ~(pg - 1);
+	char *area;
 
 #if defined(MAP_NOCORE)
 	flags |= MAP_NOCORE;		/* keep the key out of core dumps */
 #endif
-	if ((p = mmap(NULL, sizeof(*p), PROT_READ|PROT_WRITE, flags, -1,
-	    0)) == MAP_FAILED)
+	area = mmap(NULL, len + 2 * pg, PROT_NONE
+#if defined(PROT_MPROTECT)
+	    | PROT_MPROTECT(PROT_READ | PROT_WRITE)	/* OBM FIX (#12) */
+#endif
+	    , flags, -1, 0);
+	if (area == MAP_FAILED)
 		return (-1);
+	if (mprotect(area + pg, len, PROT_READ | PROT_WRITE) != 0) {
+		munmap(area, len + 2 * pg);
+		return (-1);
+	}
+	p = (struct rs_state *)(area + pg);
 #if defined(MADV_DONTDUMP)
 	/* keep the key out of core dumps; best effort (Linux 3.4+) */
 	(void)madvise(p, sizeof(*p), MADV_DONTDUMP);
@@ -427,9 +818,91 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 	rs_pid = getpid();
 	rs_forked = 0;
 
+	rs_area = area;
+	rs_area_len = len + 2 * pg;
 	*rsxp = &p->rsx;
 	*rsp = &p->rs;
 	return (0);
+}
+
+/*
+ * Where the state is, guard pages included, and how long that is (NULL: not
+ * set up): for obm_seal_guarded().
+ */
+void *
+obm_random_area(size_t *len)
+{
+	*len = rs_area_len;
+	return rs_area;
+}
+
+#ifdef OBM_TEST_HOOKS
+/* Test hook (hidden): set up another state, and say where; nothing uses it. */
+OBM_HIDDEN void	obm_test_random_area(uintptr_t *);
+
+void
+obm_test_random_area(uintptr_t *out)
+{
+	char *area = rs_area;
+	size_t len = rs_area_len;
+	struct _rs *r;
+	struct _rsx *x;
+
+	out[0] = out[1] = 0;
+	if (_rs_allocate(&r, &x) == 0) {
+		out[0] = (uintptr_t)rs_area;
+		out[1] = rs_area_len;
+	}
+	rs_area = area;
+	rs_area_len = len;
+}
+#endif
+
+/* OBM FIX (#74): fork children may not inherit this, see obm_port.h. */
+static void
+_rs_nodump_again(void)
+{
+#if OBM_NODUMP_AGAIN
+	int saved_errno = errno;
+
+	(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),
+	    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);
+	errno = saved_errno;
+#endif
+}
+
+#ifdef OBM_TEST_HOOKS
+/* Test hook (hidden): call f once, when the state is half cleared. */
+OBM_HIDDEN void	obm_test_random_half_cleared(void (*)(void));
+static void (*rs_half_cleared)(void);
+
+void
+obm_test_random_half_cleared(void (*f)(void))
+{
+	rs_half_cleared = f;
+}
+#endif
+
+/*
+ * What MAP_INHERIT_ZERO would have done.  The key and the buffered bytes
+ * first, the counts that vouch for them last: if anything could draw in
+ * between, and what it left there were then cleared in part, zeros would pass
+ * for random bytes the other way round.  Nothing can today: signals are
+ * blocked, or a handler that allocates is refused.
+ */
+static void
+_rs_forget(void)
+{
+	obm_explicit_bzero(rsx, sizeof(*rsx));
+#ifdef OBM_TEST_HOOKS
+	if (rs_half_cleared != NULL) {
+		void (*f)(void) = rs_half_cleared;
+
+		rs_half_cleared = NULL;
+		f();
+	}
+#endif
+	obm_explicit_bzero(rs, sizeof(*rs));
 }
 
 static void
@@ -443,9 +916,8 @@ _rs_forkdetect(void)
 	if (rs_forked || pid != rs_pid) {
 		rs_forked = 0;
 		rs_pid = pid;
-		/* what MAP_INHERIT_ZERO would have done */
-		memset(rs, 0, sizeof(*rs));
-		memset(rsx, 0, sizeof(*rsx));
+		_rs_forget();
+		_rs_nodump_again();
 	}
 }
 
@@ -469,10 +941,13 @@ obm_random_forked(void)
 		rs = NULL;
 		rsx = NULL;
 	} else {
-		obm_explicit_bzero(rs, sizeof(*rs));
-		obm_explicit_bzero(rsx, sizeof(*rsx));
+		_rs_forget();
+		_rs_nodump_again();
 	}
-	pthread_mutex_init(&arc4random_mtx, NULL);
+	/* before the threads library is ready, nobody has used the lock */
+	if (obm_threads_ready() &&
+	    pthread_mutex_init(&arc4random_mtx, NULL) != 0)
+		RNG_ABORT("cannot make the random generator's lock");
 }
 
 static inline void _rs_rekey(unsigned char *dat, size_t datlen);
@@ -485,7 +960,8 @@ _rs_init(unsigned char *buf, size_t n)
 
 	if (rs == NULL) {
 		if (_rs_allocate(&rs, &rsx) == -1)
-			_getentropy_fail();	/* upstream: _exit(1), silently */
+			/* upstream: _exit(1), silently */
+			RNG_ABORT("no memory for the random generator");
 	}
 
 	chacha_keysetup(&rsx->rs_chacha, buf, KEYSZ * 8);
@@ -547,8 +1023,17 @@ _rs_stir(void)
 	unsigned char rnd[KEYSZ + IVSZ];
 	uint32_t rekey_fuzz = 0;
 
-	if (_rs_entropy(rnd, sizeof rnd) == -1)
-		_getentropy_fail();
+	/*
+	 * There is no safe way on.  Upstream: raise(SIGKILL), without a word,
+	 * and with musl that ended the parent of a child made by a bare
+	 * clone(2), as in obm_raise() (found by review).
+	 */
+	if (
+#ifdef OBM_TEST_HOOKS
+	    (obm_threads_ready() && obm_test_pthread_call("getentropy") != 0) ||
+#endif
+	    _rs_entropy(rnd, sizeof rnd) == -1)
+		RNG_ABORT("the system gives no random bytes");
 
 	if (!rs)
 		_rs_init(rnd, sizeof(rnd));
@@ -606,6 +1091,8 @@ _rs_random_buf(void *_buf, size_t n)
 	size_t m;
 
 	_rs_stir_if_needed(n);
+	if (rs->rs_have > sizeof(rsx->rs_buf))
+		rng_corrupt();
 	while (n > 0) {
 		if (rs->rs_have > 0) {
 			m = minimum(n, rs->rs_have);
@@ -628,6 +1115,8 @@ _rs_random_u32(uint32_t *val)
 	unsigned char *keystream;
 
 	_rs_stir_if_needed(sizeof(*val));
+	if (rs->rs_have > sizeof(rsx->rs_buf))
+		rng_corrupt();
 	if (rs->rs_have < sizeof(*val))
 		_rs_rekey(NULL, 0);
 	keystream = rsx->rs_buf + sizeof(rsx->rs_buf) - rs->rs_have;
@@ -719,5 +1208,13 @@ void
 obm_test_random_state(uintptr_t *out)
 {
 	out[0] = out[1] = out[2] = out[3] = 0;
+}
+
+OBM_HIDDEN void	obm_test_random_half_cleared(void (*)(void));
+
+void
+obm_test_random_half_cleared(void (*f)(void))
+{
+	(void)f;
 }
 #endif /* !OBM_SYSTEM_ARC4RANDOM */

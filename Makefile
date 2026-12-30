@@ -166,8 +166,8 @@ all: libobsdmalloc.so libobsdmalloc.a
 # OBM_PROBE_<name> in obm_port.h is a tiny program, and obm_config.h
 # records which of them this compiler can build and link.  NONE must
 # work, or the probes mean nothing.
-OBM_PROBES =	ISSETUGID GETAUXVAL GETPROGNAME INVOCATION_NAME PROGNAME \
-		ARC4RANDOM USABLE_CONST SBRK DL_ITERATE_PHDR HURD_IO
+OBM_PROBES =	SEND SIGTIMEDWAIT ISSETUGID GETAUXVAL GETPROGNAME \
+		INVOCATION_NAME PROGNAME ARC4RANDOM USABLE_CONST SBRK DL_ITERATE_PHDR HURD_IO
 OBM_PROBE_CC =	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) \
 		-Werror=implicit-function-declaration -DOBM_PROBE
 
@@ -281,8 +281,8 @@ tests/libobm_test.so: $(SRCS) obm_random.o
 # every uninitialised local filled with a garbage pattern.
 tests/libobm_conf.so: $(SRCS) obm_random.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(OBM_SHARED) \
-	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -c obsdmalloc.c \
-	    -o tests/obsdmalloc_conf.o
+	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -DOBM_TEST_SETID \
+	    -c obsdmalloc.c -o tests/obsdmalloc_conf.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_conf.o \
 	    obm_random.o $(LIBS)
 
@@ -342,7 +342,8 @@ tests/libobm_pattern.so: $(SRCS)
 	    tests/obm_random_pattern.o $(LIBS)
 
 tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
-	    tests/raw_fork.h obsdmalloc.h obm_config.h
+	    tests/raw_fork.h obsdmalloc.h obm_config.h \
+	    tests/fork_handler_control
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
 	    tests/obmtest.c $(TEST_LIBS)
 
@@ -367,6 +368,7 @@ tests/libobm_hooks.a: $(SRCS)
 
 tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	    tests/no_core.h tests/raw_fork.h \
+	    tests/fork_handler_control \
 	    tests/libobm_hooks.a obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
@@ -460,6 +462,11 @@ tests/spawnlib.so: tests/spawn_test.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DSPAWN_LIB -fPIC -shared $(LDFLAGS) \
 	    -o $@ tests/spawn_test.c $(HARDEN_LINK)
 
+# linked with the library: its calls must not reach the program's functions
+tests/own_names: tests/own_names.c tests/no_core.h tests/libobm_hooks.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/own_names.c \
+	    tests/libobm_hooks.a $(TEST_LIBS)
+
 tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h tests/no_core.h
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS) $(CXX_EH_LIBS)
@@ -504,7 +511,8 @@ tests/fuzz_ops_nomem: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h $(SRCS)
 # empty when they come from libc).  The _fallback copy is the embedded
 # generator with the fork detection used where the kernel cannot wipe
 # state in fork children; the _sys copy is the C library's arc4random.
-tests/random_test: tests/random_test.c tests/raw_fork.h obm_random.o
+tests/random_test: tests/random_test.c tests/raw_fork.h tests/no_core.h \
+	    obm_random.o
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
 	    tests/random_test.c obm_random.o $(TEST_LIBS)
 
@@ -518,6 +526,12 @@ tests/random_test_fallback: tests/random_test.c tests/raw_fork.h $(SRCS)
 tests/random_test_sys: tests/random_test.c tests/raw_fork.h $(SRCS)
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(SYSRANDOM) $(LDFLAGS) -o $@ \
 	    tests/random_test.c $(TEST_LIBS)
+
+# Does fork() in a signal handler that interrupted fork() come back, with the
+# system's malloc?  No: NetBSD.  The test fork_handler_forks asks it.
+tests/fork_handler_control: tests/fork_handler_control.c tests/raw_fork.h
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ \
+	    tests/fork_handler_control.c $(TEST_LIBS)
 
 # Does libc's own arc4random() work in a fork child of a threaded
 # program?  No: GNU/Hurd's glibc 2.44, FreeBSD's libc.  Then the libc
@@ -562,7 +576,7 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check \
 		tests/spawn_test tests/spawn_control tests/fuzz_ops_prefix \
-		tests/fuzz_ops_nomem
+		tests/fuzz_ops_nomem tests/own_names
 # Options users set (an administrator's /etc/obsdmalloc.conf): the suite
 # once with every security option on (S = CFGJ, no cache; U), tests that
 # check a default skipped; and a short fuzz under each set.  make fuzz
@@ -667,6 +681,7 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_branch.sh libobsdmalloc.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	LD_PRELOAD=$$lib ./tests/cxx_test || rc=1; \
+	./tests/own_names || rc=1; \
 	if LD_PRELOAD=$$lib ./tests/fuzz_ops -j 4 -t 3 \
 	    -o tests/fuzz-crash-preload.bin >/dev/null 2>&1; \
 	then printf '%-24s ok\n' fuzz_ops_preload; \
@@ -889,8 +904,10 @@ clean:
 	    tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
-	    tests/arc4_fork_control tests/bench tests/entry_marks \
-	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
+	    tests/arc4_fork_control tests/fork_handler_control \
+	    tests/bench tests/entry_marks \
+	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr \
+	    tests/sh.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi
 	rm -f tests/install-tmp/in-use tests/install-tmp/log \

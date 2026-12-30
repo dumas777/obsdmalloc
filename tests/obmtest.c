@@ -21,9 +21,12 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
 #include <dlfcn.h>
 #if defined(__has_include)
 #if __has_include(<link.h>)
@@ -34,8 +37,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +86,12 @@ skip(const char *why)
 #if __has_include("../obm_config.h")
 #include "../obm_config.h"	/* OBM_HAVE_SBRK */
 #endif
+#endif
+#ifndef OBM_HAVE_SEND
+#define OBM_HAVE_SEND	0	/* else sockets need a library */
+#endif
+#ifndef OBM_HAVE_SIGTIMEDWAIT
+#define OBM_HAVE_SIGTIMEDWAIT	0
 #endif
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK	0
@@ -127,18 +139,78 @@ void		obm_test_randmap_fail(int);
 /*
  * Also hidden: the library's next n mappings succeed and the ones after
  * them fail (n < 0: none does), and its every mprotect() (1), munmap() (2)
- * or both (3) fail or not (0), as when memory or mappings run out.
+ * or both (3) fail or not (0), as when memory or mappings run out.  8: there
+ * is no memory for a larger table of pages and large blocks.
  */
 void		obm_test_nomem(long, int);
 #pragma weak obm_test_nomem
 /*
  * Also hidden: what the library seals, out[0..5]: the options page and
  * its length, the block of pool descriptors (guard pages included) and
- * its length, the pools' random state (the same); and out[6], the size of
- * one pool's random state.
+ * its length, the pools' random state (the same); out[6], the size of one
+ * pool's random state; and out[7..8], the process-wide generator's state (the
+ * same; 0: the C library's is used).
  */
 void		obm_test_sealed_areas(uintptr_t *);
 #pragma weak obm_test_sealed_areas
+/*
+ * Also hidden: the ten secret words that this thread's pool draws its random
+ * bytes with; and what is left of the range out[0] to out[1] for random
+ * placement if the data segment may grow by lim from brk0.
+ */
+void		obm_test_pool_key(uint32_t *);
+#pragma weak obm_test_pool_key
+/*
+ * Also hidden: overwrite how many random bytes this thread's pool has left:
+ * those already drawn (0), or those in its generator (1).
+ */
+unsigned long	obm_test_yields(void);
+#pragma weak obm_test_yields
+/* Also hidden: nanosleep() fails from now on. */
+void		obm_test_no_sleep(void);
+#pragma weak obm_test_no_sleep
+/* Also hidden: the library's clock goes on by so many ns at each look. */
+void		obm_test_clock(long);
+#pragma weak obm_test_clock
+void		obm_test_no_abort(int);
+#pragma weak obm_test_no_abort
+void		obm_test_spoil_random(int);
+#pragma weak obm_test_spoil_random
+/*
+ * Also hidden: set up another state for the process-wide generator, unused and
+ * not sealed: where it is with its guard pages, and how long that is.
+ */
+void		obm_test_random_area(uintptr_t *);
+#pragma weak obm_test_random_area
+void		obm_test_data_cut(uintptr_t *, uintptr_t brk0, uintptr_t lim);
+/* The same for a stack that holds the address here and may grow by gap. */
+void		obm_test_stack_cut(uintptr_t *, uintptr_t here, uintptr_t gap);
+#pragma weak obm_test_stack_cut
+/*
+ * Also hidden: before the library's next pthread call fn, run f (if not
+ * NULL); the call then fails if fails is set.
+ */
+void		obm_test_on_pthread_call(const char *fn, void (*f)(void),
+		    int fails);
+#pragma weak obm_test_on_pthread_call
+void		obm_test_threads_late(int);
+#pragma weak obm_test_threads_late
+/* Also hidden: the pools a fork child has set aside (bit n: pool n). */
+uint32_t	obm_test_lost(void);
+#pragma weak obm_test_lost
+/* Also hidden: in the next fork child, as if the kernel had not wiped it. */
+void		obm_test_not_wiped(void);
+#pragma weak obm_test_not_wiped
+/* Also hidden: take the lock that setup and fork() take. */
+void		obm_test_lock_init(void);
+#pragma weak obm_test_lock_init
+/* Also hidden: how many mappings the library has made so far. */
+long		obm_test_mmaps(void);
+#pragma weak obm_test_mmaps
+#pragma weak obm_test_data_cut
+/* Also hidden: is this a set-ID program?  1, 0, or -1: cannot tell. */
+int		obm_test_issetugid(void);
+#pragma weak obm_test_issetugid
 /* Also hidden: where pool i's cache arrays start, NULL if it has none. */
 void		*obm_test_cache_arrays(unsigned);
 #pragma weak obm_test_cache_arrays
@@ -154,6 +226,14 @@ void		obm_test_table(size_t *);
  */
 void		*obm_test_cached_page(int);
 #pragma weak obm_test_cached_page
+/*
+ * Also hidden: all the memory that belongs to a block, from out[0] to out[1]
+ * (0: no such block), and what a canary would be at an address (-1: none).
+ */
+int		obm_test_extent(void *, uintptr_t *);
+#pragma weak obm_test_extent
+int		obm_test_canary(const void *);
+#pragma weak obm_test_canary
 void		*obm_test_record(int, void *);
 #pragma weak obm_test_record
 /* Also hidden: option M's current placement window (0: none yet). */
@@ -201,6 +281,10 @@ int		obm_test_reservoir_wiped(void);
  */
 void		obm_test_random_state(uintptr_t *);
 #pragma weak obm_test_random_state
+void		obm_test_random_half_cleared(void (*)(void));
+#pragma weak obm_test_random_half_cleared
+void		obm_random_forked(void);
+#pragma weak obm_random_forked
 /* this program, as run (for tests that run it again) */
 static const char *progpath = "./tests/obmtest_static";
 
@@ -1415,16 +1499,20 @@ core_has_mark(const unsigned char *core, size_t len, int which)
 	return 0;
 }
 
-/* The same as above, read from the core file of a child that aborts. */
+/*
+ * Fork a child that calls fill() and aborts, in a directory of its own, and
+ * have look() search each core file there.
+ */
+static pid_t (*core_fork)(void) = fork;
+
 static void
-t_conceal_nodump(void)
+search_core_files(void (*fill)(void),
+    void (*look)(const unsigned char *, size_t))
 {
-	static const size_t sizes[] = { 40, 2000, 3000, 5000, 1 << 20 };
-	enum { N = sizeof(sizes) / sizeof(sizes[0]) };
 	char dir[] = "/tmp/obmcoreXXXXXX", path[sizeof(dir) + 300];
 	struct rlimit rl;
 	struct dirent *e;
-	int i, fd, status, files = 0;
+	int fd, status, files = 0;
 	off_t len;
 	pid_t pid;
 	DIR *d;
@@ -1433,25 +1521,13 @@ t_conceal_nodump(void)
 	if (rl.rlim_max == 0)
 		skip("core dumps are off: ulimit -c is 0");
 	CHECK(mkdtemp(dir) != NULL);
-	pid = fork();
+	pid = core_fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		rl.rlim_cur = rl.rlim_max;
 		if (setrlimit(RLIMIT_CORE, &rl) != 0 || chdir(dir) != 0)
 			_exit(1);
-		for (i = 0; i < N; i++) {
-			char *p = malloc_conceal(sizes[i]);
-			char *q = malloc(sizes[i]);
-
-			if (p == NULL || q == NULL)
-				_exit(1);
-			core_mark((unsigned char *)q, i);
-			core_mark((unsigned char *)p, N + i);
-			p = realloc(p, sizes[i] * 3);	/* still concealed */
-			if (p == NULL)
-				_exit(1);
-			core_mark((unsigned char *)p, 2 * N + i);
-		}
+		fill();
 		signal(SIGABRT, SIG_DFL);
 		raise(SIGABRT);
 		_exit(1);
@@ -1473,19 +1549,68 @@ t_conceal_nodump(void)
 		core = mmap(NULL, (size_t)len, PROT_READ, MAP_PRIVATE, fd, 0);
 		close(fd);
 		unlink(path);
-		rmdir(dir);	/* also if a CHECK below fails */
+		rmdir(dir);	/* also if a CHECK in look() fails */
 		CHECK(core != MAP_FAILED);
-		for (i = 0; i < N; i++) {
-			CHECK(core_has_mark(core, (size_t)len, i));
-			CHECK(!core_has_mark(core, (size_t)len, N + i));
-			CHECK(!core_has_mark(core, (size_t)len, 2 * N + i));
-		}
+		look(core, (size_t)len);
 		munmap(core, (size_t)len);
 	}
 	closedir(d);
 	rmdir(dir);
 	if (files == 0)
 		skip("the system wrote no core file into /tmp");
+}
+
+enum { CORE_SIZES = 5 };
+
+static void
+fill_conceal(void)
+{
+	static const size_t sizes[CORE_SIZES] =
+	    { 40, 2000, 3000, 5000, 1 << 20 };
+	int i;
+
+	for (i = 0; i < CORE_SIZES; i++) {
+		char *p = malloc_conceal(sizes[i]);
+		char *q = malloc(sizes[i]);
+
+		if (p == NULL || q == NULL)
+			_exit(1);
+		core_mark((unsigned char *)q, i);
+		core_mark((unsigned char *)p, CORE_SIZES + i);
+		p = realloc(p, sizes[i] * 3);	/* still concealed */
+		if (p == NULL)
+			_exit(1);
+		core_mark((unsigned char *)p, 2 * CORE_SIZES + i);
+	}
+}
+
+static void
+look_conceal(const unsigned char *core, size_t len)
+{
+	int i;
+
+	/* from before the fork: Solaris' children do not inherit the mark */
+	CHECK(!core_has_mark(core, len, 3 * CORE_SIZES));
+	CHECK(!core_has_mark(core, len, 3 * CORE_SIZES + 1));
+
+	for (i = 0; i < CORE_SIZES; i++) {
+		CHECK(core_has_mark(core, len, i));
+		CHECK(!core_has_mark(core, len, CORE_SIZES + i));
+		CHECK(!core_has_mark(core, len, 2 * CORE_SIZES + i));
+	}
+}
+
+/* The same as above, read from the core file of a child that aborts. */
+static void
+t_conceal_nodump(void)
+{
+	unsigned char *small = malloc_conceal(40);
+	unsigned char *large = malloc_conceal(100000);
+
+	CHECK(small != NULL && large != NULL);
+	core_mark(small, 3 * CORE_SIZES);
+	core_mark(large, 3 * CORE_SIZES + 1);
+	search_core_files(fill_conceal, look_conceal);
 }
 #endif
 
@@ -2535,6 +2660,1367 @@ t_cancel_during_error(void)
 	sleep(1);			/* not reached if the error aborted */
 }
 
+/*
+ * ... and the program's SIGABRT handler may take its time there as well.  On
+ * Darwin another thread runs it, since a thread with a request pending gets no
+ * signals: the library must not go on to SIGKILL meanwhile.
+ */
+static void
+slow_abort_handler(int sig)
+{
+	struct timespec ts = { 0, 100 * 1000 * 1000 };
+
+	(void)sig;
+	(void)nanosleep(&ts, NULL);
+	_exit(42);
+}
+
+static void
+t_cancel_during_error_handler(void)
+{
+	int i, status;
+	pid_t pid;
+
+	for (i = 0; i < 3; i++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			signal(SIGABRT, slow_abort_handler);
+			t_cancel_during_error();
+			_exit(1);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status))
+			fprintf(stderr, "ended by signal %d, not by the "
+			    "handler\n", WTERMSIG(status));
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+	}
+}
+
+/*
+ * A sandbox may refuse to send signals (systemd's SystemCallFilter=~@process
+ * with an error number does).  The library then waited a second for a signal
+ * that never came, and the program's other threads went on after a detected
+ * error.  Even if only signals to threads are refused: the signal to the
+ * process ends nothing when its handler returns.  Three tries each: the
+ * machine may be busy.
+ */
+static void
+kill_is_refused(void)
+{
+	obm_test_on_pthread_call("kill", NULL, EPERM);
+}
+
+/*
+ * A detected error ends the program whatever the rest of it is doing, and by
+ * SIGABRT (OBM FIX #76).  POSIX lets abort() write out first what stdio still
+ * holds.  FreeBSD's, NetBSD's and Solaris' do: with data for a pipe that nobody
+ * reads, the program never ended, and its other threads went on after an error
+ * in the heap.  Solaris' also waited for the locks of stdio, which fork() holds
+ * while the handlers run, or another thread.
+ */
+enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, OWN_ABORT,
+	OWN_CRASH, OWN_CRASH_NO_MASK, FULL_PIPE, FULL_STDERR,
+	FULL_STDERR_SIGNALS, FULL_STDERR_NO_MASK, FULL_STDERR_HEARTBEAT,
+	FULL_STDERR_ABORTED, FULL_SOCKET, FULL_STDERR_JUMPS,
+	FULL_STDERR_JUMPS_BLOCKED,
+	FULL_STDERR_JUMPS_IGNORED, FULL_STDERR_JUMPS_CAUGHT,
+	FULL_STDERR_JUMPS_FULL_MASK, READER_GONE, READER_GONE_JUMPS,
+	READER_GONE_THREADS, STREAM_LOCKED, IN_FORK, IN_FORK_CAUGHT,
+	ERRORS_IN };
+#define JUMPS(w)	((w) >= FULL_STDERR_JUMPS && \
+			(w) <= FULL_STDERR_JUMPS_FULL_MASK)
+static const char *const error_in_name[] = { "a plain program",
+	"one that catches SIGABRT", "one that blocks it",
+	"one that ignores it", "one whose handler for it makes one, too",
+	"the handler of a program that raised SIGABRT itself",
+	"the handler of a program that crashed",
+	"the handler of one that crashed, installed with signal()",
+	"one with unwritten data for a full pipe",
+	"one whose stderr is a full pipe",
+	"one whose stderr is a full pipe, with signals all the time",
+	"one whose stderr is a full pipe, with signals all the time that it "
+	"may not block",
+	"one whose stderr is a full pipe, whose handler for SIGABRT hangs, and "
+	"whose timer ends it then",
+	"one that catches SIGABRT, whose stderr is a full pipe, and somebody "
+	"sends it SIGABRT meanwhile",
+	"one whose stderr is a full socket",
+	"one whose stderr is a full pipe, and a signal handler jumps out",
+	"one that blocks SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one that ignores SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one that catches SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one whose stderr is a full pipe, and the handler for a signal to the "
+	"thread jumps out and leaves all signals blocked",
+	"one whose stderr nobody reads any more",
+	"one whose stderr nobody reads any more, and its handler for SIGPIPE "
+	"jumps out",
+	"one with two threads whose stderr nobody reads any more",
+	"one whose other thread has locked a stream",
+	"a fork handler", "a fork handler, and the program catches SIGABRT" };
+static int abort_seen[2];		/* a pipe: the handler ran */
+static FILE *locked_stream;
+
+static void
+notes_abort(int sig)
+{
+	(void)sig;
+	(void)!write(abort_seen[1], "x", 1);
+}
+
+static void
+returns_from_signal(int sig)
+{
+	(void)sig;
+}
+
+/* not with signal(): on Solaris that is for one signal only */
+static void
+on_every(int sig, void (*handler)(int))
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handler;
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(sig, &sa, NULL) == 0);
+}
+
+static int in_generator;	/* the error is one of the random generator's */
+static volatile sig_atomic_t erring;	/* makes_error() has come to it */
+
+static void
+makes_error(void)
+{
+	char *p;
+
+	if (in_generator)	/* a new child: no pool has random bytes */
+		obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
+		    NULL, 1);
+#ifdef __APPLE__
+	/* a large one belongs to no zone once it is freed: libmalloc's error */
+	p = malloc(100);
+#else
+	p = malloc(200000);	/* a large block, whatever the page size */
+#endif
+	free(p);
+	erring = 1;
+	free(p);
+}
+
+static void *
+makes_error_thread(void *arg)
+{
+	makes_error();
+	return arg;
+}
+
+/* crash reporters allocate, and the heap is damaged */
+static void
+error_in_handler(int sig)
+{
+	notes_abort(sig);
+	makes_error();
+}
+
+/* a crash reporter that takes a lock of its own: called twice, it waits for
+   itself */
+static void
+crash_handler(int sig)
+{
+	static atomic_flag lock = ATOMIC_FLAG_INIT;
+
+	(void)sig;
+	while (atomic_flag_test_and_set(&lock))
+		usleep(1000);
+	makes_error();
+}
+
+static sigjmp_buf out_of_error;
+
+static void
+jumps_out(int sig)
+{
+	struct itimerval again = { { 0, 0 }, { 0, 30000 } };
+
+	if (!erring && sig == SIGALRM)	/* a busy machine: not there yet */
+		(void)setitimer(ITIMER_REAL, &again, NULL);
+	else
+		siglongjmp(out_of_error, 1);
+}
+
+static volatile sig_atomic_t hanging;
+
+static void
+hangs(int sig)
+{
+	(void)sig;
+	hanging = 1;
+	for (;;)
+		pause();
+}
+
+/* a watchdog: the handler of an interval timer */
+static void
+heartbeat(int sig)
+{
+	sigset_t set;
+
+	(void)sig;
+	if (!hanging)
+		return;
+	signal(SIGABRT, SIG_DFL);
+	sigemptyset(&set);
+	sigaddset(&set, SIGABRT);
+	(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+	(void)raise(SIGABRT);
+}
+
+static void *
+only_waits(void *arg)
+{
+	*(volatile char *)arg = 1;
+	for (;;)
+		pause();
+	return arg;
+}
+
+/*
+ * A full socket.  On Linux a TCP one that has something in its error queue
+ * (here: when data was sent): poll() then says POLLERR for good, and a write()
+ * would wait.
+ */
+static int
+full_socket(void)
+{
+#if OBM_HAVE_SEND
+	static char block[4096];
+	int fds[2], i;
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+#ifdef SO_TIMESTAMPING
+	{
+		struct sockaddr_in to;
+		socklen_t n = sizeof(to);
+		int in = socket(AF_INET, SOCK_STREAM, 0);
+		int out = socket(AF_INET, SOCK_STREAM, 0);
+		int when = 1 << 1 | 1 << 4 | 1 << 11;	/* TX_SOFTWARE, */
+						/* SOFTWARE, OPT_TSONLY */
+
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (in != -1 && out != -1 &&
+		    bind(in, (struct sockaddr *)&to, n) == 0 &&
+		    listen(in, 1) == 0 &&
+		    getsockname(in, (struct sockaddr *)&to, &n) == 0 &&
+		    connect(out, (struct sockaddr *)&to, n) == 0 &&
+		    setsockopt(out, SOL_SOCKET, SO_TIMESTAMPING, &when,
+		    sizeof(when)) == 0)
+			fds[1] = out;
+	}
+#endif
+	CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+	for (i = 0; i < 10; i++) {	/* its buffer grows meanwhile */
+		while (write(fds[1], block, sizeof(block)) > 0)
+			;
+		while (write(fds[1], block, 1) > 0)
+			;
+		usleep(20000);
+	}
+	CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+	return fds[1];
+#else				/* sockets need a library here */
+	return open("/dev/null", O_WRONLY);
+#endif
+}
+
+/* time for another thread to take a signal */
+static void
+takes_its_time(void)
+{
+	struct timespec ts = { 0, 100 * 1000 * 1000 };
+
+	(void)nanosleep(&ts, NULL);
+}
+
+static void *
+interrupts(void *arg)
+{
+	while (!erring)
+		usleep(1000);
+	usleep(30000);
+	(void)pthread_kill(*(pthread_t *)arg, SIGINT);
+	for (;;)
+		pause();
+	return arg;
+}
+
+/* as a service manager does when a program has not answered for too long */
+static void *
+aborts_process(void *arg)
+{
+	while (!erring)
+		usleep(1000);
+	usleep(30000);
+	(void)kill(getpid(), SIGABRT);
+	for (;;)
+		pause();
+	return arg;
+}
+
+/* can this system take a signal that waits, and forget it? */
+static int
+takes_signals(void)
+{
+#if OBM_HAVE_SIGTIMEDWAIT
+	struct timespec none = { 0, 0 };
+	sigset_t set, was, waiting;
+	int taken;
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &set, &was) == 0);
+	signal(SIGUSR2, returns_from_signal);
+	CHECK(kill(getpid(), SIGUSR2) == 0);
+	taken = sigtimedwait(&set, NULL, &none) == SIGUSR2;
+	/* GNU/Hurd's (glibc 2.44) returns it, and it goes on waiting */
+	CHECK(sigpending(&waiting) == 0);
+	taken = taken && sigismember(&waiting, SIGUSR2) == 0;
+	CHECK(sigprocmask(SIG_SETMASK, &was, NULL) == 0);
+	return taken;
+#else
+	return 0;
+#endif
+}
+
+static void *
+locks_stream(void *arg)
+{
+	flockfile(locked_stream);
+	*(volatile char *)arg = 1;
+	for (;;)
+		pause();
+	return arg;
+}
+
+/*
+ * A signal every half a millisecond, for as long as this process lives, but
+ * 15 s at most.  From another process: a timer may tick only 100 times a second
+ * (NetBSD).
+ */
+static void
+signals_all_the_time(void)
+{
+	struct timespec t0, t;
+	struct sigaction sa;
+	pid_t target = getpid(), pid;
+	long i, us;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = returns_from_signal;
+	sa.sa_flags = SA_RESTART;
+	CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid > 0)
+		return;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	for (i = 1; i < 30000 && getppid() == target; i++) {
+		(void)kill(target, SIGALRM);
+		do {
+			CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+			us = (t.tv_sec - t0.tv_sec) * 1000000 +
+			    (t.tv_nsec - t0.tv_nsec) / 1000;
+		} while (us < i * 500);
+	}
+	_exit(0);
+}
+
+static void
+error_in(enum error_in where)
+{
+	static volatile char locked;
+	static char block[4096];
+	struct itimerval every = { { 0, 1000 }, { 0, 30000 } };
+	struct sigaction sa;
+	sigset_t set;
+	pthread_t t, self = pthread_self();
+	int fds[2];
+
+	/* only what goes wrong is to be seen */
+	CHECK(dup2(open("/dev/null", O_WRONLY), STDERR_FILENO) ==
+	    STDERR_FILENO);
+	if (where == CAUGHT || where == IN_FORK_CAUGHT ||
+	    where == FULL_STDERR_ABORTED || where == FULL_STDERR_JUMPS_CAUGHT)
+		on_every(SIGABRT, notes_abort);
+	if (where == IGNORED || where == FULL_STDERR_JUMPS_IGNORED)
+		signal(SIGABRT, SIG_IGN);
+	if (where == HANDLER_FAILS) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = error_in_handler;
+		sa.sa_flags = SA_NODEFER;
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+	}
+	if (where == BLOCKED || where == FULL_STDERR_JUMPS_BLOCKED) {
+		sigemptyset(&set);
+		sigaddset(&set, SIGABRT);
+		CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	}
+	if (where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK)
+		signals_all_the_time();
+	if (where == OWN_ABORT || where == OWN_CRASH ||
+	    where == OWN_CRASH_NO_MASK) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = crash_handler;
+		if (where == OWN_CRASH) {	/* the others: as signal() */
+			sigaddset(&sa.sa_mask, SIGABRT);
+			sigaddset(&sa.sa_mask, SIGSEGV);
+		}
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+		CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+		(void)raise(where == OWN_ABORT ? SIGABRT : SIGSEGV);
+		_exit(4);
+	}
+	if (where == READER_GONE || where == READER_GONE_JUMPS ||
+	    where == READER_GONE_THREADS) {
+		CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		signal(SIGPIPE, where == READER_GONE_JUMPS ? jumps_out :
+		    SIG_DFL);
+		if (where == READER_GONE_JUMPS)
+			signal(SIGABRT, notes_abort);
+	}
+	if (where == READER_GONE_THREADS) {	/* SIGPIPE to the process? */
+		if (obm_test_on_pthread_call != NULL)
+			obm_test_on_pthread_call("obm_raise", takes_its_time,
+			    0);
+		CHECK(pthread_create(&t, NULL, only_waits, (void *)&locked) ==
+		    0);
+		while (!locked)
+			usleep(1000);
+	}
+	if (where == FULL_SOCKET)
+		CHECK(dup2(full_socket(), STDERR_FILENO) == STDERR_FILENO);
+	if (where == FULL_PIPE || where == FULL_STDERR ||
+	    where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK ||
+	    where == FULL_STDERR_HEARTBEAT || where == FULL_STDERR_ABORTED ||
+	    JUMPS(where)) {
+		CHECK(pipe(fds) == 0);
+		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+		while (write(fds[1], block, sizeof(block)) > 0)
+			;
+		while (write(fds[1], block, 1) > 0)
+			;
+		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+		if (where != FULL_PIPE)
+			CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		else {
+			locked_stream = fdopen(fds[1], "w");
+			CHECK(locked_stream != NULL &&
+			    fputs("x", locked_stream) >= 0);
+		}
+	}
+	if (where == STREAM_LOCKED || where == IN_FORK ||
+	    where == IN_FORK_CAUGHT) {	/* the last two: a second thread */
+		locked_stream = fopen("/dev/null", "w");
+		CHECK(locked_stream != NULL && fputs("x", locked_stream) >= 0);
+		CHECK(pthread_create(&t, NULL, locks_stream,
+		    (void *)&locked) == 0);
+		while (!locked)
+			usleep(1000);
+	}
+	if (where == IN_FORK || where == IN_FORK_CAUGHT) {
+		CHECK(pthread_atfork(makes_error, NULL, NULL) == 0);
+		(void)fork();
+	} else if (sigsetjmp(out_of_error,
+	    where != FULL_STDERR_JUMPS_FULL_MASK) == 0) {
+		if (where == FULL_STDERR_JUMPS_FULL_MASK) {
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = jumps_out;
+			(void)sigfillset(&sa.sa_mask);
+			CHECK(sigaction(SIGINT, &sa, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, interrupts, &self) ==
+			    0);
+		} else if (JUMPS(where)) {
+			signal(SIGALRM, jumps_out);
+			/* only one that waits already: the program's handler
+			   for SIGABRT runs with the others open */
+			if (where == FULL_STDERR_JUMPS_CAUGHT)
+				every.it_interval.tv_usec = 0;
+			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		}
+		if (where == FULL_STDERR_ABORTED) {
+			/* the signal waits for the thread with the error */
+			sigemptyset(&set);
+			sigaddset(&set, SIGABRT);
+			CHECK(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, aborts_process, NULL) ==
+			    0);
+			CHECK(pthread_sigmask(SIG_UNBLOCK, &set, NULL) == 0);
+		}
+		if (where == FULL_STDERR_HEARTBEAT) {
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = heartbeat;
+			CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+			signal(SIGABRT, hangs);
+			every.it_interval.tv_usec = 30000;
+			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		}
+		if (where == FULL_STDERR_NO_MASK)	/* as a sandbox may */
+			obm_test_on_pthread_call("pthread_sigmask", NULL, 1);
+		makes_error();
+	}
+	_exit(3);
+}
+
+/* no_abort: the C library's abort() is not needed for it, either */
+static void
+errors_end_program(int no_abort, unsigned int cases, const char *fails)
+{
+	int again = 0, bad = 0, i, ran, status, tries, most = 1000;
+	pid_t pid, ended;
+	char x[4];
+
+	for (i = 0; i < ERRORS_IN; i++) {
+		if (!(cases & 1U << i))
+			continue;
+		CHECK(pipe(abort_seen) == 0);
+		CHECK(fcntl(abort_seen[0], F_SETFL, O_NONBLOCK) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			if (no_abort)
+				obm_test_no_abort(1);
+			if (fails != NULL)
+				obm_test_on_pthread_call(fails, NULL, 1);
+			error_in((enum error_in)i);
+		}
+		for (tries = ended = 0; tries < most && ended == 0; tries++) {
+			ended = waitpid(pid, &status, WNOHANG);
+			if (ended == 0)
+				usleep(10000);
+		}
+		if (ended == 0) {
+			(void)kill(pid, SIGKILL);
+			CHECK(waitpid(pid, &status, 0) == pid);
+			fprintf(stderr, "an error in %s does not end it\n",
+			    error_in_name[i]);
+			bad++;
+			most = 100;	/* it has failed: be quick now */
+		} else if (i == IN_FORK_CAUGHT && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGKILL) {
+			;	/* the last step where fork() blocks SIGABRT */
+		} else if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "an error in %s ended it with status "
+			    "%#x\n", error_in_name[i], (unsigned)status);
+			bad++;
+		}
+		/*
+		 * The handler runs once, as with abort().  Twice if somebody
+		 * else sent the signal, too, and the library cannot take it
+		 * away; or if a busy machine sent it late.
+		 */
+		ran = (int)read(abort_seen[0], x, sizeof(x));
+		if (i == FULL_STDERR_ABORTED && ran == 2 &&
+		    (fails != NULL || !takes_signals()))
+			ran = 1;
+		if (i == FULL_STDERR_ABORTED && ran != 1 && again++ < 2)
+			i--;
+		else if ((i == CAUGHT || i == HANDLER_FAILS ||
+		    i == FULL_STDERR_ABORTED ||
+		    i == FULL_STDERR_JUMPS_CAUGHT) && ran != 1) {
+			fprintf(stderr, "the handler for SIGABRT of %s did not "
+			    "run once\n", error_in_name[i]);
+			bad++;
+		}
+		close(abort_seen[0]);
+		close(abort_seen[1]);
+	}
+	CHECK(!bad);
+}
+
+static void
+t_error_ends_program(void)
+{
+	errors_end_program(0, ~(1U << FULL_STDERR_NO_MASK), NULL);	/* a hook */
+}
+
+/*
+ * The message arrives wherever stderr takes it in time, although poll() may
+ * say that it does not (a socket in part full, on Linux and Solaris), and
+ * although signals interrupt the wait for a slow reader.  In a pipe in packet
+ * mode (Linux) each write() takes a slot: a message in pieces waited for the
+ * second one, for good.
+ */
+enum message_to { SOCKET, PACKETS, SLOW_READER, TERMINAL, PLAIN_FILE,
+	MESSAGES_TO };
+static const char *const message_to_name[] = { "a socket that is a third full",
+	"a pipe with room for one packet", "a pipe whose reader is slow",
+	"a terminal", "a file" };
+
+static int
+fill_fd(int fd, size_t most)
+{
+	static char block[1000];
+	size_t n = 0;
+	ssize_t r;
+
+	while (n < most && (r = write(fd, block, sizeof(block))) > 0)
+		n += (size_t)r;
+	return (int)n;
+}
+
+/* does send(2) wait for room in a full local socket, whatever the flags? */
+static int
+send_waits(void)
+{
+#if OBM_HAVE_SEND
+	int fds[2], status, flags = MSG_DONTWAIT;
+	pid_t pid;
+
+#ifdef MSG_NBIO
+	flags |= MSG_NBIO;
+#endif
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+	(void)fill_fd(fds[1], (size_t)-1);
+	while (write(fds[1], "", 1) > 0)
+		;
+	CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		signal(SIGALRM, SIG_DFL);
+		alarm(2);
+		(void)!send(fds[1], "x", 1, flags);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	close(fds[0]);
+	close(fds[1]);
+	return !WIFEXITED(status);
+#else
+	return 0;
+#endif
+}
+
+/* returns 1 if the message arrived, 0 if not, -1 if there is no such stderr */
+static int
+message_arrives(enum message_to where, int *status)
+{
+	/* more than a pipe holds: with 64K pages that is 1M */
+	static char got[2 << 20];
+	static volatile char *ready;	/* the child comes to its error */
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], full, tries;
+	pid_t pid, ended = 0;
+
+	if (where == SOCKET) {
+#if OBM_HAVE_SEND
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+#else
+		return -1;
+#endif
+	} else if (where == PACKETS) {
+#ifdef O_DIRECT
+		if (pipe2(fds, O_DIRECT) != 0)
+			return -1;
+#else
+		return -1;
+#endif
+	} else if (where == TERMINAL) {
+		fds[0] = posix_openpt(O_RDWR | O_NOCTTY);
+		if (fds[0] == -1 || grantpt(fds[0]) != 0 ||
+		    unlockpt(fds[0]) != 0 || ptsname(fds[0]) == NULL)
+			return -1;
+		fds[1] = open(ptsname(fds[0]), O_RDWR | O_NOCTTY);
+		if (fds[1] == -1)
+			return -1;
+	} else if (where == PLAIN_FILE) {
+		char name[] = "/tmp/obmtest.XXXXXX";
+
+		fds[1] = mkstemp(name);
+		if (fds[1] == -1)
+			return -1;
+		fds[0] = open(name, O_RDONLY);
+		CHECK(unlink(name) == 0 && fds[0] != -1);
+	} else
+		CHECK(pipe(fds) == 0);
+	CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK) == 0);
+	/* GNU/Hurd: to the last byte, or poll() promises room at once */
+	while (where == SLOW_READER && write(fds[1], got, 512) > 0)
+		;
+	full = where < TERMINAL ? fill_fd(fds[1], (size_t)-1) : 0;
+	while (where == SLOW_READER && write(fds[1], "", 1) > 0)
+		;		/* no room for the message (Solaris) */
+	if (where == SOCKET) {
+		for (r = tries = 0; r == 0 && tries < 500; tries++) {
+			while (read(fds[0], got, sizeof(got)) > 0)
+				;	/* Solaris: not all at once */
+			r = fill_fd(fds[1], (size_t)full / 3);
+			if (r == 0)
+				usleep(10000);
+		}
+		CHECK(r > 0);
+	} else if (where == PACKETS)
+		CHECK(read(fds[0], got, 1000) == 1000);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) & ~O_NONBLOCK) ==
+	    0);
+	if (ready == NULL)
+		ready = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED |
+		    MAP_ANONYMOUS, -1, 0);
+	CHECK(ready != MAP_FAILED);
+	*ready = 0;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		if (where == SLOW_READER)
+			signals_all_the_time();
+		*ready = 1;
+		makes_error();
+		_exit(3);
+	}
+	if (where != TERMINAL)	/* what it holds may be lost at the last close */
+		close(fds[1]);
+	for (tries = 0; where == SLOW_READER && !*ready && tries < 1000;
+	    tries++)
+		usleep(1000);
+	if (where == SLOW_READER)
+		usleep(50000);
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, status, WNOHANG);
+		if (where == SLOW_READER || ended != 0)
+			while (n < sizeof(got) - 1 && (r = read(fds[0], got + n,
+			    sizeof(got) - 1 - n)) > 0)
+				n += (size_t)r;
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0) {
+		(void)kill(pid, SIGKILL);
+		CHECK(waitpid(pid, status, 0) == pid);
+	}
+	close(fds[0]);
+	if (where == TERMINAL)
+		close(fds[1]);
+	for (full = 0; (size_t)full + 9 <= n; full++)
+		if (memcmp(got + full, "in free()", 9) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+t_error_message_arrives(void)
+{
+	int bad = 0, i, n, r, status = 0, tries;
+
+	for (i = 0; i < MESSAGES_TO; i++) {
+		/*
+		 * A busy machine may be too slow for the slow reader, or hold
+		 * up the message until he reads: not every try, and not one.
+		 */
+		n = i == SLOW_READER ? 5 : 1;
+		tries = i == SLOW_READER ? 20 : 1;
+		do {
+			r = message_arrives((enum message_to)i, &status);
+			if (r == 1)
+				n--;
+		} while (r != -1 && n > 0 && --tries > 0);
+		if (r != -1)
+			r = n == 0;
+		if (r == -1) {
+			fprintf(stderr, "%s: there is none here\n",
+			    message_to_name[i]);
+			continue;
+		}
+		if (r == 0 && i == SOCKET && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGABRT && send_waits()) {
+			fprintf(stderr, "%s: the message was lost, as it may "
+			    "be here: poll() can say that there is no room, "
+			    "and send() waits for it whatever the flags\n",
+			    message_to_name[i]);
+			continue;
+		}
+		if (r == 0 || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "the message to %s %s, status %#x\n",
+			    message_to_name[i], r ? "arrived" : "was lost",
+			    (unsigned)status);
+			bad++;
+		}
+	}
+	usleep(50000);		/* signals_all_the_time() ends */
+	CHECK(!bad);
+}
+
+/* A very long program name leaves room for the message itself. */
+static void
+t_error_long_name(void)
+{
+	static char name[2000];
+	char out[1024];
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], status;
+	pid_t pid;
+
+	memset(name, 'n', sizeof(name) - 1);
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execl(progpath, name, "double_free_default", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	while (n < sizeof(out) - 1 &&
+	    (r = read(fds[0], out + n, sizeof(out) - 1 - n)) > 0)
+		n += (size_t)r;
+	out[n] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (!WIFSIGNALED(status) || strstr(out, "double free") == NULL)
+		fprintf(stderr, "it ended with status %#x and said: %s\n",
+		    (unsigned)status, out);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	CHECK(strstr(out, "double free") != NULL);
+	if (strspn(out, "n") < 200)	/* Solaris: 127 */
+		skip("the C library cuts a program's name short here itself");
+}
+
+static void
+t_static_error_without_abort(void)
+{
+	errors_end_program(1, ~0U, NULL);
+}
+
+/*
+ * Without sigtimedwait() (Darwin, OpenBSD).  Not with the timer: on Linux it
+ * does not go on then, which cannot be helped there.
+ */
+static void
+t_static_error_no_sigtimedwait(void)
+{
+	errors_end_program(1, ~(1U << FULL_STDERR_HEARTBEAT |
+	    1U << FULL_STDERR_NO_MASK), "sigtimedwait");
+}
+
+/*
+ * A sandbox may end a thread, not the program, for a system call that it does
+ * not expect; after an error the other threads would go on.  So what arrived
+ * meanwhile is asked for only if the message took its time.
+ */
+static void
+sigpending_is_asked(void)
+{
+	_exit(33);
+}
+
+/* 1: the library asked; 0: it did not, and the program ended */
+static int
+error_asks(int full)
+{
+	static char block[4096];
+	int fds[2], status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(pipe(fds) == 0);
+		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+		while (full && write(fds[1], block, sizeof(block)) > 0)
+			;
+		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		signal(SIGABRT, returns_from_signal);
+		obm_test_on_pthread_call("sigpending", sigpending_is_asked, 0);
+		if (!full)	/* on a slow or busy machine, too */
+			obm_test_clock(1000);
+		makes_error();
+		_exit(3);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 33)
+		return 1;
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	return 0;
+}
+
+static void
+t_static_error_asks_little(void)
+{
+	CHECK(!error_asks(0));
+}
+
+static void
+t_static_error_waited_asks(void)
+{
+	CHECK(error_asks(1));
+}
+
+/*
+ * poll() may say at once that there is room, and the write() takes long all the
+ * same: a file on a busy disk.  A signal that arrives then is one whose handler
+ * must not run, since it could jump out of the error.
+ */
+static void
+signal_during_write(void)
+{
+	(void)kill(getpid(), SIGUSR1);
+}
+
+static void
+handler_runs(int sig)
+{
+	(void)sig;
+	_exit(34);
+}
+
+static void
+slow_write_takes(long ns)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		on_every(SIGABRT, returns_from_signal);
+		on_every(SIGUSR1, handler_runs);
+		obm_test_on_pthread_call("obm_write", signal_during_write, 0);
+		obm_test_clock(ns);
+		makes_error();
+		_exit(3);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 34)
+		fprintf(stderr, "another signal's handler ran in the error\n");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+static void
+t_static_error_slow_write(void)
+{
+	slow_write_takes(1000000);
+}
+
+/* a clock with steps of 10 ms (GNU/Hurd) mostly says that no time went by */
+static void
+t_static_error_coarse_clock(void)
+{
+	slow_write_takes(0);
+}
+
+static void
+raise_is_refused(void)
+{
+	obm_test_on_pthread_call("obm_raise", raise_is_refused, EPERM);
+}
+
+static double
+ms_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+	return (double)(t.tv_sec - t0->tv_sec) * 1e3 +
+	    (double)(t.tv_nsec - t0->tv_nsec) / 1e6;
+}
+
+#ifdef CLONE_NEWPID
+/*
+ * Linux ignores every signal that process 1 of a container sends itself and
+ * does not catch, SIGKILL too: only the trap that ends abort() is left.  If the
+ * program catches the trap's signal and the handler returns, the trap comes
+ * again, for good.
+ */
+static int
+error_ends_pid1(int catches, int old_abort, int refused)
+{
+	struct timespec t0;
+	pid_t pid, ended = 0;
+	int status, tries;
+
+	if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0)
+		return 77;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (refused)
+			raise_is_refused();
+		if (catches) {
+			signal(SIGSEGV, returns_from_signal);
+			signal(SIGBUS, returns_from_signal);
+			signal(SIGILL, returns_from_signal);
+			signal(SIGTRAP, returns_from_signal);
+		}
+		if (old_abort)
+			obm_test_no_abort(2);
+		if (getpid() == 1)
+			makes_error();
+		_exit(3);
+	}
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, &status, WNOHANG);
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0)
+		(void)kill(pid, SIGKILL);	/* from outside it works */
+	if (refused && ended == pid && ms_since(&t0) >= 1000)
+		return 2;
+	return ended == pid && WIFSIGNALED(status) ? 0 : 1;
+}
+
+static void
+errors_end_pid1(int old_abort)
+{
+	int catches, status, bad = 0;
+	pid_t pid;
+
+	for (catches = 0; catches < 2; catches++) {
+		pid = fork();		/* one such container for each process */
+		CHECK(pid >= 0);
+		if (pid == 0)
+			_exit(error_ends_pid1(catches, old_abort, 0));
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status));
+		if (WEXITSTATUS(status) == 77)
+			skip("this program may not make a PID namespace here");
+		if (WEXITSTATUS(status) != 0) {
+			fprintf(stderr, "an error in process 1 of a container "
+			    "did not end it%s\n", catches ? ", which catches "
+			    "the signals of faults" : "");
+			bad++;
+		}
+	}
+	CHECK(!bad);
+}
+
+static void
+t_error_ends_pid1(void)
+{
+	errors_end_pid1(0);
+}
+
+/* glibc's abort() before 2.41 (a stand-in for it) */
+static void
+t_static_old_abort_ends_pid1(void)
+{
+	errors_end_pid1(1);
+}
+
+/*
+ * Where a sandbox refuses the signal to the thread, the library waits for the
+ * one to the process to end it (static_abort_refused_thread), but not here: the
+ * other threads would go on for a second.  Three tries: a busy machine.
+ */
+static void
+t_static_abort_refused_pid1(void)
+{
+	int status, tries;
+	pid_t pid;
+
+	for (tries = 0; tries < 3; tries++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0)
+			_exit(error_ends_pid1(0, 0, 1));
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status));
+		if (WEXITSTATUS(status) == 77)
+			skip("this program may not make a PID namespace here");
+		CHECK(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 2);
+		if (WEXITSTATUS(status) == 0)
+			return;
+	}
+	fprintf(stderr, "it took a second, three times\n");
+	CHECK(tries < 3);
+}
+#endif
+
+#ifdef HAVE_RAW_FORK
+/*
+ * An error in a child made past the C library's fork() ends that child, not its
+ * parent.  musl's raise(), pthread_kill() and abort() signal the thread ID that
+ * the library remembers, which there is one of the parent's.
+ */
+static void
+t_raw_fork_error_spares_parent(void)
+{
+	pid_t parent, child;
+	sigset_t set;
+	int control, status;
+
+	free(malloc(1));
+	parent = fork();
+	CHECK(parent >= 0);
+	if (parent == 0) {
+		child = raw_fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			makes_error();
+			_exit(3);
+		}
+		CHECK(waitpid(child, &status, 0) == child);
+		CHECK(WIFSIGNALED(status));	/* it ended, in any case */
+		if (WTERMSIG(status) == SIGABRT)
+			_exit(0);
+		child = raw_fork();		/* and without an error? */
+		CHECK(child >= 0);
+		if (child == 0) {
+			sigemptyset(&set);
+			(void)pthread_sigmask(SIG_BLOCK, &set, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(child, &control, 0) == child);
+		if (control == status)
+			_exit(4);
+		fprintf(stderr, "the child ended with status %#x\n",
+		    (unsigned)status);
+		_exit(1);
+	}
+	CHECK(waitpid(parent, &status, 0) == parent);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 4)
+		skip("the C library's own pthread_sigmask() crashes in such a "
+		    "child here; the parent goes on");
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "the parent was ended by signal %d\n",
+		    WTERMSIG(status));
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+static void
+t_static_random_error_ends(void)
+{
+	uintptr_t a[9];
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	in_generator = 1;
+	errors_end_program(0, 1U << PLAIN | 1U << HANDLER_FAILS |
+	    1U << FULL_STDERR, NULL);
+}
+
+/*
+ * Without random bytes from the system there is no safe way on: the program
+ * ends, with a message, and only that program.  In a child made past the C
+ * library's fork(), musl's raise() signals the parent.
+ */
+static void
+t_static_no_entropy(void)
+{
+	char out[512];
+	uintptr_t a[9];
+	int fds[2], status, i;
+	pid_t pid, child;
+	ssize_t n;
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	for (i = 0; i < 2; i++) {
+		CHECK(pipe(fds) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+#ifdef HAVE_RAW_FORK
+			child = i == 1 ? raw_fork() : 0;
+#else
+			child = 0;
+#endif
+			CHECK(child >= 0);
+			if (child == 0) {
+				CHECK(dup2(fds[1], STDERR_FILENO) ==
+				    STDERR_FILENO);
+				obm_test_on_pthread_call("getentropy", NULL, 1);
+				free(malloc(100));	/* draws anew */
+				_exit(3);
+			}
+			CHECK(waitpid(child, &status, 0) == child);
+			_exit(WIFSIGNALED(status) ? 0 : 1);
+		}
+		close(fds[1]);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		n = read(fds[0], out, sizeof(out) - 1);
+		CHECK(n >= 0);
+		out[n] = '\0';
+		close(fds[0]);
+		fprintf(stderr, "%s: status %#x, message: %s\n", i == 0 ?
+		    "a program" : "a child past fork()", (unsigned)status, out);
+#ifdef HAVE_RAW_FORK
+		if (i == 1) {		/* the parent of such a child goes on */
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+			break;
+		}
+#endif
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+		CHECK(strstr(out, "random bytes") != NULL);
+	}
+}
+
+/* no signal to the thread, nor a change of what SIGABRT does: a handler that
+   returns stays there, and there is nothing to wait for */
+static void
+sigaction_is_refused(void)
+{
+	obm_test_on_pthread_call("sigaction", raise_is_refused, EPERM);
+}
+
+static void
+t_static_abort_at_once(void)
+{
+	struct timespec t0;
+	double ms, least = 1e9;
+	int i, status;
+	pid_t pid;
+	char *p;
+
+	for (i = 0; i < 9; i++) {
+		if (i % 3 == 0 && i != 0) {
+			CHECK(least < 1000);
+			least = 1e9;
+		}
+		p = malloc(32);
+		CHECK(p != NULL && clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			/* ESRCH: Darwin, the one case for a signal to all */
+			if (i < 3)
+				obm_test_on_pthread_call("obm_raise",
+				    kill_is_refused, ESRCH);
+			else if (i < 6)
+				raise_is_refused();
+			else
+				obm_test_on_pthread_call("obm_raise",
+				    sigaction_is_refused, EPERM);
+			on_every(SIGABRT, returns_from_signal);
+			free(p);
+			free(p);
+			_exit(1);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		ms = ms_since(&t0);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) ==
+		    (i < 6 ? SIGABRT : SIGKILL));
+		if (ms < least)
+			least = ms;
+		free(p);
+	}
+	if (least >= 1000)
+		fprintf(stderr, "it took %.0f ms at least\n", least);
+	CHECK(least < 1000);
+}
+
+/*
+ * A sandbox may refuse a signal to one thread and allow it to the process:
+ * then SIGABRT must be sent that way.  glibc's abort() ends the program with
+ * SIGSEGV otherwise.
+ */
+static void
+kill_is_asked(void)
+{
+	_exit(33);
+}
+
+static void
+now_wait_for_kill(void)
+{
+	obm_test_on_pthread_call("kill", kill_is_asked, 0);
+}
+
+static void
+t_static_abort_refused(void)
+{
+	char *p = malloc(32);
+	int status, handler;
+	pid_t pid;
+
+	CHECK(p != NULL);
+	for (handler = 0; handler < 2; handler++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			if (handler)
+				signal(SIGABRT, returns_from_signal);
+			obm_test_on_pthread_call("obm_raise",
+			    now_wait_for_kill, EPERM);
+			free(p);
+			free(p);
+			_exit(1);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 33);
+	}
+}
+
+static void *
+spins(void *arg)
+{
+	for (;;)
+		__asm__ volatile("");
+	return arg;
+}
+
+/*
+ * The same with the error in a second thread: the system gives SIGABRT to the
+ * first one, perhaps, and SIGKILL must not come before that thread has taken
+ * it.  A crash that leaves no core file, and looks as if somebody had killed
+ * the program, is hard to explain.
+ * With more busy threads than processors, the first one may have to wait.
+ */
+static void
+t_static_abort_refused_thread(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	int i, status, killed = 0;
+	sigset_t set, was;
+	pid_t pid;
+	pthread_t t;
+
+	n = n < 1 ? 2 : n > 16 ? 32 : 2 * n;
+	for (i = 0; i < 30; i++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			raise_is_refused();
+			(void)sigfillset(&set);
+			CHECK(pthread_sigmask(SIG_BLOCK, &set, &was) == 0);
+			while (n-- > 0)
+				CHECK(pthread_create(&t, NULL, spins, NULL) ==
+				    0);
+			CHECK(pthread_sigmask(SIG_SETMASK, &was, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, makes_error_thread,
+			    NULL) == 0);
+			(void)spins(NULL);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFSIGNALED(status));
+		if (WTERMSIG(status) != SIGABRT)
+			killed++;
+	}
+	if (killed != 0)
+		fprintf(stderr, "%d of 30 ended by another signal\n", killed);
+	CHECK(killed == 0);
+}
+
 /* C23 requires a valid alignment; 0 is not one. */
 static void
 t_free_aligned_sized_zero(void)
@@ -3112,12 +4598,15 @@ rw_page_opens(uintptr_t p, const char *what)
 	return 1;
 }
 
+static const char *sealed_name[] = { "options page", "pool block",
+    "random state", "process-wide generator" };
+
 static void
 check_sealed(void)
 {
-	uintptr_t a[7];
+	uintptr_t a[9];
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	int i;
+	int i, n;
 
 	obm_test_sealed_areas(a);
 	CHECK(a[0] != 0 && a[2] != 0 && a[4] != 0);
@@ -3129,24 +4618,772 @@ check_sealed(void)
 	 * state can never be made writable (FreeBSD's PROT_MAX cannot say
 	 * "no access", so there they may become readable at most)
 	 */
-	for (i = 2; i < 6; i += 2) {
+	for (n = 1; n < 4; n++) {
 		int lo, hi;
+
+		i = n == 3 ? 7 : 2 * n;
+		if (n == 3 && a[i] == 0)
+			break;		/* the C library's generator */
 
 		lo = mprotect((void *)a[i], pg, PROT_READ | PROT_WRITE);
 		hi = mprotect((void *)(a[i] + a[i + 1] - pg), pg,
 		    PROT_READ | PROT_WRITE);
 		if (lo == 0 || hi == 0)
 			fprintf(stderr, "guard pages of the %s opened\n",
-			    i == 2 ? "pool block" : "random state");
+			    sealed_name[n]);
 		CHECK(lo != 0 && hi != 0);
 		/* ... and what they guard, first page and last */
-		lo = rw_page_opens(a[i] + pg,
-		    i == 2 ? "pool block" : "random state");
-		hi = rw_page_opens(a[i] + a[i + 1] - 2 * pg,
-		    i == 2 ? "pool block" : "random state");
+		lo = rw_page_opens(a[i] + pg, sealed_name[n]);
+		hi = rw_page_opens(a[i] + a[i + 1] - 2 * pg, sealed_name[n]);
 		CHECK(lo == 0 && hi == 0);
 	}
 }
+
+/*
+ * OBM FIX (#52): the process-wide generator, which every pool's is seeded
+ * from, was in an ordinary mapping: a program's own next one could be right
+ * below it, and an overflow there reached its counters and its key.
+ */
+static void
+t_static_generator_guarded(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[9];
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	CHECK(a[7] % pg == 0 && a[8] >= 3 * pg && a[8] % pg == 0);
+	CHECK(faults((volatile char *)a[7]));
+	CHECK(faults((volatile char *)(a[7] + pg - 1)));
+	CHECK(!faults((volatile char *)(a[7] + pg)));
+	CHECK(faults((volatile char *)(a[7] + a[8] - pg)));
+	/* also where they are not sealed, which closes them by itself */
+	obm_test_random_area(a);
+	CHECK(a[0] != 0 && a[1] >= 3 * pg);
+	CHECK(faults((volatile char *)a[0]));
+	CHECK(!faults((volatile char *)(a[0] + pg)));
+	CHECK(faults((volatile char *)(a[0] + a[1] - pg)));
+}
+
+/*
+ * OBM FIX (#51): the generators' code left their key on the stack, below the
+ * frame of whoever called malloc(): from it follow all their later output, and
+ * their key was then in fork children and core dumps after all.  Look for it
+ * there after the calls in which the key changed.
+ */
+enum { DEAD_WORDS = 8192 };
+static uint32_t dead_stack[DEAD_WORDS];
+
+static __attribute__((__noinline__)) void
+clear_dead_stack(void)
+{
+	volatile uint32_t w[DEAD_WORDS + 1024];
+	int i;
+
+	for (i = 0; i < DEAD_WORDS + 1024; i++)
+		w[i] = 0;
+	(void)w[0];
+}
+
+static __attribute__((__noinline__)) void *
+malloc_and_look(size_t sz)
+{
+	volatile uint32_t *sp;
+	void *p;
+	int i;
+
+	p = malloc(sz);
+	sp = (volatile uint32_t *)((uintptr_t)__builtin_frame_address(0) &
+	    ~(uintptr_t)15) - DEAD_WORDS;
+	for (i = 0; i < DEAD_WORDS; i++)
+		dead_stack[i] = sp[i];
+	return p;
+}
+
+static void
+t_static_no_key_on_stack(void)
+{
+	static uint32_t key[2][10];
+	static void *keep[256];
+	int i, j, k, w, now = 0, rekeys = 0, found = 0;
+
+	for (i = 0; rekeys < 5; i++) {
+		CHECK(i < 200000);
+		clear_dead_stack();
+		free(keep[i % 256]);
+		CHECK((keep[i % 256] = malloc_and_look(24)) != NULL);
+		now = !now;
+		obm_test_pool_key(key[now]);
+		if (memcmp(key[0], key[1], sizeof(key[0])) == 0)
+			continue;
+		rekeys++;
+		for (k = 0; k < 2; k++)
+			for (w = 0; w < 10; w++)
+				for (j = 0; j < DEAD_WORDS; j++)
+					if (key[k][w] != 0 &&
+					    dead_stack[j] == key[k][w]) {
+						found++;
+						break;
+					}
+	}
+	if (found != 0)
+		fprintf(stderr, "%d words of the random generator's keys left "
+		    "on the stack by %d changes of key\n", found, rekeys);
+	CHECK(found == 0);
+}
+
+/*
+ * OBM FIX (#55): where addresses have 39 bits, a limit on the data segment
+ * that is larger than that left nothing to place mappings at random in, and
+ * option M was off without a word.
+ */
+static void
+t_static_data_limit(void)
+{
+	const uintptr_t g = (uintptr_t)1 << 30;
+	uintptr_t r[2] = { 4 * g, 256 * g - g / 16 };
+
+	obm_test_data_cut(r, 5 << 20, 300 * g);		/* not PIE */
+	if (r[1] <= r[0] || r[1] - r[0] < 32 * g)
+		fprintf(stderr, "%ld GiB of 252 are left\n",
+		    r[1] > r[0] ? (long)((r[1] - r[0]) / g) : 0L);
+	CHECK(r[1] > r[0] && r[1] - r[0] >= 32 * g);
+	r[0] = 4 * g;
+	r[1] = 256 * g - g / 16;
+	obm_test_data_cut(r, 170 * g, 1000 * g);	/* PIE */
+	CHECK(r[1] > r[0] && r[1] - r[0] >= 32 * g);
+	/* where there is room for all of it, none of it is used */
+	r[0] = 4 * g;
+	r[1] = 131072 * g;
+	obm_test_data_cut(r, 8 * g, 1000 * g);
+	CHECK(r[0] >= 1008 * g && r[1] == 131072 * g);
+	CHECK(r[0] <= 1009 * g);	/* and no more than that is taken */
+	r[0] = 4 * g;
+	r[1] = 131072 * g;
+	obm_test_data_cut(r, 1 * g, 2 * g);		/* below the range */
+	CHECK(r[0] == 4 * g && r[1] == 131072 * g);
+}
+
+/*
+ * OBM FIX (#52): the counts of random bytes left say where to read them and
+ * what to clear, and were not checked.
+ */
+static void *volatile spoil_sink;
+
+static void
+t_static_random_spoiled(void)
+{
+	int i;
+
+	free(malloc(1));
+	obm_test_spoil_random(0);
+	for (i = 0; i < 100; i++)
+		spoil_sink = malloc(16);
+}
+
+static void
+t_static_generator_spoiled(void)
+{
+	int i;
+
+	free(malloc(1));
+	obm_test_spoil_random(1);
+	for (i = 0; i < 100; i++)
+		spoil_sink = malloc(16);
+}
+
+/*
+ * OBM FIX (#60): a stack that began in the last 64 MiB below the top of the
+ * range was taken to be outside, and its growth space was not kept free.
+ */
+static void
+t_static_stack_cut(void)
+{
+	const uintptr_t m = (uintptr_t)1 << 20, g = m << 10, top = 131072 * g;
+	const uintptr_t grow = 8 * g;
+	uintptr_t at[5], r[2];
+	int i, bad = 0;
+
+	at[0] = top - 2 * m;		/* above the range, which ends here */
+	at[1] = top - 64 * m;
+	at[2] = top - 70 * m;		/* in it, near its end */
+	at[3] = 60000 * g;		/* in it */
+	at[4] = 100 * g;		/* in it, near its start */
+	for (i = 0; i < 5; i++) {
+		r[0] = 4 * g;
+		r[1] = top - 64 * m;
+		obm_test_stack_cut(r, at[i], grow);
+		if (r[1] <= r[0] || !(r[1] <= at[i] - grow || r[0] > at[i])) {
+			fprintf(stderr, "stack at %#lx: the range is "
+			    "%#lx..%#lx\n", (unsigned long)at[i],
+			    (unsigned long)r[0], (unsigned long)r[1]);
+			bad++;
+		}
+		CHECK(r[1] <= r[0] || r[1] - r[0] > 50000 * g);
+	}
+	CHECK(bad == 0);
+	/* a stack below the range costs nothing, nor one far above it */
+	r[0] = 200 * g;
+	r[1] = 1000 * g;
+	obm_test_stack_cut(r, 150 * g, grow);
+	obm_test_stack_cut(r, 2000 * g, grow);
+	CHECK(r[0] == 200 * g && r[1] == 1000 * g);
+	/*
+	 * Where addresses have 38 or 39 bits (riscv64, aarch64), a high limit
+	 * on the stack's size must not take all of the range, nor nearly all
+	 * of it, nor together with one on the data segment.
+	 */
+	for (i = 38; i <= 39; i++) {
+		uintptr_t end = ((uintptr_t)1 << i) - g, lim;
+
+		for (lim = 8 * g; lim <= 1024 * g; lim += g / 2) {
+			r[0] = 4 * g;
+			r[1] = end;
+			obm_test_stack_cut(r, end + 700 * m, lim);
+			if (r[1] > r[0] && r[1] - r[0] >= (end - 4 * g) / 2 - g)
+				obm_test_data_cut(r, 5 << 20, 1000 * g);
+			if (r[1] > r[0] && r[1] - r[0] >= (end - 4 * g) / 4 - g)
+				continue;
+			fprintf(stderr, "%d bits, a stack of up to %lu MiB: "
+			    "the range is %#lx..%#lx\n", i,
+			    (unsigned long)(lim / m), (unsigned long)r[0],
+			    (unsigned long)r[1]);
+			CHECK(0);
+		}
+	}
+}
+
+/*
+ * A page for small blocks at hand (in the cache), but no memory for the
+ * records of its blocks: malloc() fails, and the page goes back.  (Not with
+ * S, which has no cache, nor with G, where a block of a page takes two.)
+ */
+static void
+t_static_chunk_info_nomem(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *p[40], *q;
+	int i;
+
+	free(malloc(1));
+	/* a pool that has made no small block yet */
+	obm_test_set_thread_pool(obm_test_thread_pool() == 3 ? 4 : 3);
+	for (i = 0; i < 40; i++)
+		CHECK((p[i] = malloc(pg)) != NULL);
+	for (i = 0; i < 40; i++)
+		free(p[i]);
+	CHECK(obm_test_cached_page(0) != NULL);
+	obm_test_nomem(0, 0);
+	for (i = 0; i < 100; i++) {
+		errno = 0;
+		q = malloc(16 + 16 * (i % 8));
+		CHECK(q == NULL && errno == ENOMEM);
+	}
+	obm_test_nomem(-1, 0);
+	CHECK(obm_test_cached_page(0) != NULL);
+	CHECK((q = malloc(16)) != NULL);
+	memset(q, 1, 16);
+	free(q);
+}
+
+/*
+ * OBM FIX (#58): with no memory for a larger table of pages and large blocks,
+ * malloc() failed when half of the old one was in use, and each failed call
+ * for a small block lost the record of its page: a program that tried again
+ * and again used up all the memory that was left.
+ */
+static void
+t_static_table_nomem(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), t[2];
+	long i, n, before, fails = 0;
+
+	free(malloc(1));
+	obm_test_nomem(-1, 8);
+	for (i = 0; malloc(pg) != NULL; i++)
+		CHECK(i < 1000000);
+	CHECK(errno == ENOMEM);
+	obm_test_table(t);
+	if (t[1] * 4 > t[0])
+		fprintf(stderr, "%zu of %zu slots were still free\n", t[1],
+		    t[0]);
+	CHECK(t[1] * 4 <= t[0]);
+	/* each of the four lists of pages is full only after some more tries */
+	for (i = n = 0; n < 1000; i++) {
+		n = malloc(1) != NULL ? 0 : n + 1;
+		CHECK(i < 10000000);
+	}
+	before = obm_test_mmaps();
+	for (i = 0; i < 50000; i++)
+		fails += malloc(1) == NULL;
+	CHECK(fails == 50000);
+	if (obm_test_mmaps() - before > 1)
+		fprintf(stderr, "50000 failed calls made %ld mappings\n",
+		    obm_test_mmaps() - before);
+	CHECK(obm_test_mmaps() - before <= 1);
+	/* and it recovers */
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < 100000; i++)
+		CHECK(malloc(1) != NULL);
+}
+
+/*
+ * OBM FIX (#59): a fork child sets up afresh each pool that was busy at the
+ * fork.  With no memory for the lists of cached pages it aborted, inside
+ * fork(), even if all it was to do was to start another program.
+ */
+static void
+t_static_fork_reset_nomem(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *p[200];
+	int i, j, status;
+	pid_t pid;
+
+	free(malloc(1));
+	obm_test_mark_busy(1);
+	obm_test_nomem(0, 0);
+	pid = fork();
+	obm_test_nomem(-1, 0);
+	obm_test_mark_busy(0);
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		for (j = 0; j < 3; j++) {
+			for (i = 0; i < 200; i++) {
+				p[i] = malloc(i % 3 == 0 ? 100 :
+				    (size_t)i * pg);
+				if (p[i] == NULL)
+					_exit(1);
+				memset(p[i], 1, 100);
+			}
+			for (i = 0; i < 200; i++)
+				free(p[i]);
+		}
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "the child died of signal %d\n",
+		    WTERMSIG(status));
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+#ifdef HAVE_NOT_DUMPED
+/*
+ * OBM FIX (#56): the options page holds the canaries' key, and the address of
+ * the random state.
+ */
+static void
+t_static_secrets_nodump(void)
+{
+	uintptr_t a[9];
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	CHECK(not_dumped((void *)(a[4] + pg), a[5] - 2 * pg));
+	CHECK(a[7] == 0 || not_dumped((void *)(a[7] + pg), pg));
+	CHECK(not_dumped((void *)a[0], a[1]));
+}
+
+#if defined(MADV_DONTDUMP) && defined(MADV_DODUMP)
+/*
+ * Solaris' fork children do not inherit MADV_DONTDUMP: the keys and all memory
+ * from malloc_conceal() were in their core files.  Linux' children do, so a
+ * hook takes the marks away when the library starts to put the child in order.
+ */
+static struct {
+	char *p;
+	size_t len;
+} unmarked[13];
+static int unmark_errors, unmarks;
+
+static void
+unmark_in_child(void)
+{
+	int i;
+
+	unmarks++;
+	for (i = 0; i < 13; i++)
+		/* no allocation here: it would put the child in order */
+		if (unmarked[i].len != 0 && madvise(unmarked[i].p,
+		    unmarked[i].len, MADV_DODUMP) != 0)
+			unmark_errors++;
+}
+
+static void
+t_static_fork_nodump(void)
+{
+	static const size_t sizes[4] = { 40, 2000, 100000, 3 << 20 };
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 0;
+	uintptr_t a[9];
+	pid_t pid;
+	int i, status;
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	for (i = 0; i < 4; i++) {
+		char *p = malloc_conceal(sizes[i]);
+		char *lo = (char *)((uintptr_t)p & ~(pg - 1));
+
+		CHECK(p != NULL);
+		unmarked[n].p = lo;
+		unmarked[n++].len = ((size_t)(p - lo) + sizes[i] + pg - 1) &
+		    ~(pg - 1);
+		if (i > 0)
+			continue;
+		/* where the blocks are, and what is known of small ones */
+		unmarked[n].p = obm_test_record(10, NULL);
+		unmarked[n++].len = pg;
+		unmarked[n].p = (char *)((uintptr_t)obm_test_record(11, p) &
+		    ~(pg - 1));
+		CHECK(unmarked[n].p != NULL);
+		unmarked[n++].len = pg;
+	}
+	unmarked[n].p = obm_test_record(15, NULL);	/* for new records */
+	CHECK(unmarked[n].p != NULL);
+	unmarked[n++].len = pg;
+	unmarked[n].p = (char *)a[0];
+	unmarked[n++].len = a[1];
+	unmarked[n].p = (char *)(a[4] + pg);
+	unmarked[n++].len = a[5] - 2 * pg;
+	if (a[7] != 0) {
+		unmarked[n].p = (char *)(a[7] + pg);
+		unmarked[n++].len = pg;
+	}
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    unmark_in_child, 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(unmarks == 1 && unmark_errors == 0);
+		for (i = 0; i < (int)n; i++) {
+			if (!not_dumped(unmarked[i].p, unmarked[i].len))
+				fprintf(stderr, "area %d would be in a core "
+				    "file\n", i);
+			CHECK(not_dumped(unmarked[i].p, unmarked[i].len));
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#define HAVE_FORK_NODUMP
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A child that ran no fork handlers, such as one made in a signal handler on
+ * Solaris, marks the keys and the random state when it first draws.
+ */
+static void
+t_static_raw_fork_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[9];
+	pid_t pid;
+	int i, status;
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	unmarked[0].p = (char *)a[0];
+	unmarked[0].len = a[1];
+	unmarked[1].p = (char *)(a[4] + pg);
+	unmarked[1].len = a[5] - 2 * pg;
+	if (a[7] != 0) {
+		unmarked[2].p = (char *)(a[7] + pg);
+		unmarked[2].len = pg;
+	}
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		unmark_in_child();
+		CHECK(unmark_errors == 0);
+		free(malloc(1));
+		for (i = 0; i < 3; i++) {
+			if (unmarked[i].len == 0)
+				continue;
+			if (!not_dumped(unmarked[i].p, unmarked[i].len))
+				fprintf(stderr, "area %d would be in a core "
+				    "file\n", i);
+			CHECK(not_dumped(unmarked[i].p, unmarked[i].len));
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#define HAVE_RAW_FORK_NODUMP
+#endif
+#endif
+#elif defined(HAVE_CORE_FILE)
+/*
+ * The child writes these areas into a file straight from where they are;
+ * nothing of them may be in its core file.
+ */
+enum { SECRET_AREAS = 6 };
+static struct secret_area {
+	const char *what;
+	uintptr_t at;
+	size_t len;
+	int min;		/* look at 32 bytes if so many are not 0 */
+} secret_areas[SECRET_AREAS];
+static int secrets_fd = -1;
+
+static void
+fill_secrets(void)
+{
+	unsigned char *p = malloc(100);
+	int i;
+
+	if (p == NULL)
+		_exit(1);
+	core_mark(p, 0);		/* ordinary memory is dumped */
+	/* new records of small blocks: 16 bytes, a size not used before */
+	if (secret_areas[5].len != 0 && ((p = malloc_conceal(16)) == NULL ||
+	    ((uintptr_t)obm_test_record(11, p) & ~(secret_areas[5].len - 1)) !=
+	    secret_areas[5].at))
+		_exit(1);
+	for (i = 0; i < SECRET_AREAS; i++)
+		if (secret_areas[i].len != 0 && write(secrets_fd,
+		    (void *)secret_areas[i].at, secret_areas[i].len) !=
+		    (ssize_t)secret_areas[i].len)
+			_exit(1);
+}
+
+/* 32 bytes of what fill_secrets() wrote; how many are not 0 */
+static int
+secret_part(unsigned char *part, off_t at)
+{
+	int j, k = 0;
+
+	CHECK(pread(secrets_fd, part, 32, at) == 32);
+	for (j = 0; j < 32; j++)
+		k += part[j] != 0;
+	return k;
+}
+
+static void
+look_secrets(const unsigned char *core, size_t len)
+{
+	unsigned char part[32];
+	size_t at, j;
+	off_t off = 0;
+	int i, k, parts, found, most, min;
+
+	CHECK(core_has_mark(core, len, 0));
+	for (i = 0; i < SECRET_AREAS; i++) {
+		parts = found = most = 0;
+		for (at = 0; at + 32 <= secret_areas[i].len; at += 32)
+			if ((k = secret_part(part, off + (off_t)at)) > most)
+				most = k;
+		/*
+		 * A few parts of each that are not mostly zeros.  Now and then
+		 * none has as many other bytes as usual, since a byte of a key
+		 * or an address may be 0, too: then those that have the most.
+		 */
+		CHECK(secret_areas[i].len == 0 || most >= 8);
+		min = most < secret_areas[i].min ? most : secret_areas[i].min;
+		for (at = 0; at + 32 <= secret_areas[i].len && parts < 4;
+		    at += 32) {
+			if (secret_part(part, off + (off_t)at) < min)
+				continue;
+			parts++;
+			for (j = 0; j + 32 <= len; j++)
+				if (core[j] == part[0] &&
+				    memcmp(core + j, part, 32) == 0)
+					break;
+			if (j + 32 <= len) {
+				found++;
+				fprintf(stderr, "bytes %zu to %zu of %s are "
+				    "in the core file\n", at, at + 31,
+				    secret_areas[i].what);
+			}
+		}
+		CHECK(found == 0);
+		CHECK(secret_areas[i].len == 0 || parts > 0);
+		off += (off_t)secret_areas[i].len;
+	}
+}
+
+/* the options page, and both random states */
+static void
+secret_keys_areas(FILE *f)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[9];
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	secrets_fd = fileno(f);
+	secret_areas[0].what = "the options page";
+	secret_areas[0].at = a[0];
+	secret_areas[0].len = a[1];
+	secret_areas[0].min = secret_areas[1].min = secret_areas[2].min = 24;
+	secret_areas[1].what = "the pools' random state";
+	secret_areas[1].at = a[4] + pg;
+	secret_areas[1].len = a[5] - 2 * pg;
+	secret_areas[2].what = "the process-wide random state";
+	secret_areas[2].at = a[7] + pg;
+	secret_areas[2].len = a[7] == 0 ? 0 : pg;
+}
+
+static void
+t_static_secrets_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	FILE *f = tmpfile();
+	void *p = NULL;
+	int i;
+
+	CHECK(f != NULL);
+	secret_keys_areas(f);
+	/* addresses and sizes, which have more zeros in them */
+	for (i = 0; i < 40; i++)
+		CHECK((p = malloc_conceal(i < 20 ? 100 * pg + i : 40)) != NULL);
+	secret_areas[3].what = "the table of malloc_conceal()'s blocks";
+	secret_areas[3].at = (uintptr_t)obm_test_record(10, NULL);
+	secret_areas[3].len = pg;
+	secret_areas[3].min = 12;
+	secret_areas[4].what = "the records of malloc_conceal()'s small blocks";
+	secret_areas[4].at = (uintptr_t)obm_test_record(11, p) & ~(pg - 1);
+	secret_areas[4].len = pg;
+	secret_areas[4].min = 12;
+	secret_areas[5].what = "new records of malloc_conceal()'s blocks";
+	secret_areas[5].at = (uintptr_t)obm_test_record(15, NULL);
+	secret_areas[5].len = pg;
+	secret_areas[5].min = 12;
+	search_core_files(fill_secrets, look_secrets);
+	fclose(f);
+}
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A child that ran no fork handlers, such as one made in a signal handler on
+ * Solaris, marks the keys and the random state when it first draws.  Not what
+ * malloc_conceal() gave out (see SECURITY.md).
+ */
+static void
+t_static_raw_fork_nodump(void)
+{
+	FILE *f = tmpfile();
+
+	CHECK(f != NULL);
+	secret_keys_areas(f);
+	core_fork = raw_fork;
+	search_core_files(fill_secrets, look_secrets);
+	fclose(f);
+}
+#define HAVE_RAW_FORK_NODUMP
+#endif
+#endif
+
+/*
+ * OBM FIX (#53): a set-ID program ignores OBSDMALLOC_OPTIONS, but passed it
+ * on: a program that it starts, once it has taken on its new IDs for good,
+ * obeyed the options of whoever started the first.  Twice in the
+ * environment, since a shell passes on the last one.  "1" makes test builds
+ * act as in a set-ID program.
+ */
+static void
+t_static_setid_env(void)
+{
+	char out[512];
+	int st;
+
+	CHECK(setenv("OBM_TEST_PRINT_ENV", "1", 1) == 0);
+	st = run_self("OBSDMALLOC_OPTIONS", "cfgujm", RUN_OUT, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK(strcmp(out, "OBSDMALLOC_OPTIONS=cfgujm\n"
+	    "OBSDMALLOC_OPTIONS=second\n") == 0);
+	CHECK(setenv("OBM_TEST_SETID", "1", 1) == 0);
+	st = run_self("OBSDMALLOC_OPTIONS", "cfgujm", RUN_OUT, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	if (strstr(out, "cfgujm") != NULL || strstr(out, "second") != NULL)
+		fprintf(stderr, "passed on: %s", out);
+	CHECK(strcmp(out, "OBSDMALLOC_OPTIONS=\nOBSDMALLOC_OPTIONS=\n") == 0);
+}
+
+/*
+ * An empty value is left alone: a program that sets it itself, to be on the
+ * safe side, may do so with a string that cannot be written.  In a page of its
+ * own: clang puts the program's strings into .data.rel.ro on powerpc64, which
+ * FreeBSD makes read-only only when the constructors have run.
+ */
+__attribute__((constructor(101)))
+static void
+empty_value_read_only(void)
+{
+	static const char empty[] = "OBSDMALLOC_OPTIONS=";
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	extern char **environ;
+	char **e, *p;
+
+	if (getenv("OBM_TEST_EMPTY_ENV") == NULL)
+		return;
+	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
+	    0);
+	if (p == MAP_FAILED)
+		_exit(125);
+	memcpy(p, empty, sizeof(empty));
+	if (mprotect(p, pg, PROT_READ) != 0)
+		_exit(125);
+	for (e = environ; *e != NULL; e++)
+		if (strncmp(*e, empty, sizeof(empty) - 1) == 0)
+			*e = p;
+}
+
+static void
+t_static_setid_env_empty(void)
+{
+	char out[512];
+	int st;
+
+	CHECK(setenv("OBM_TEST_SETID", "1", 1) == 0);
+	CHECK(setenv("OBM_TEST_EMPTY_ENV", "1", 1) == 0);
+	st = run_self("OBSDMALLOC_OPTIONS", "x", RUN_OUT, out, sizeof(out));
+	if (WIFSIGNALED(st))
+		fprintf(stderr, "killed by signal %d\n", WTERMSIG(st));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/*
+ * OBM FIX (#57): getauxval() returns 0 for an entry that the kernel did not
+ * give, too: AT_SECURE missing was taken for "not a set-ID program".
+ */
+static void
+t_static_setid_errno(void)
+{
+	int plain;
+
+	errno = 0;
+	plain = obm_test_issetugid();
+	CHECK(errno == 0);
+	/* the program's own errno neither changes the answer nor is changed */
+	errno = ENOENT;
+	CHECK(obm_test_issetugid() == plain);
+	CHECK(errno == ENOENT);
+}
+
+#if !OBM_HAVE_ISSETUGID && OBM_HAVE_GETAUXVAL
+static void
+t_static_no_at_secure(void)
+{
+	char def[256], out[1024];
+
+	CHECK(unsetenv("OBSDMALLOC_OPTIONS") == 0);
+	(void)run_self(NULL, NULL, RUN_OUT, def, sizeof(def));
+	CHECK(setenv("OBSDMALLOC_OPTIONS", "CFGU", 1) == 0);
+	(void)run_self(NULL, NULL, RUN_OUT, out, sizeof(out));
+	CHECK(strcmp(def, out) != 0);		/* it is obeyed */
+	(void)run_self("OBM_TEST_SETID", "missing", RUN_OUT, out, sizeof(out));
+	CHECK(strcmp(def, out) == 0);
+	(void)run_self("OBM_TEST_SETID", "missing", RUN_ERR, out, sizeof(out));
+	CHECK(strstr(out, "OBSDMALLOC_OPTIONS ignored") != NULL);
+}
+#endif
 
 static void
 t_static_sealed(void)
@@ -3616,7 +5853,7 @@ static void
 t_static_random_state_size(void)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n;
-	uintptr_t a[7];
+	uintptr_t a[9];
 
 	free(malloc(1));
 	n = (size_t)obm_test_pool_layout(-1, NULL);
@@ -3881,6 +6118,346 @@ t_static_close_fails_evicts(void)
 }
 
 /*
+ * Every way to give memory back or to resize it, for every kind of block.
+ * Most mistakes found in this code were in one such path that forgot what the
+ * others do.  After each step, in all the memory that belonged to the block
+ * and can still be read, outside the block that is live now:
+ * - no canary is left (option C) but the live block's own;
+ * - nothing is left of the program's data, where the interface says that it
+ *   is cleared: freezero(), recallocarray(), malloc_conceal()'s blocks;
+ * and the live block holds the data it should.  A step that fails must leave
+ * the block as it was.  The system may refuse to close pages (1), to unmap
+ * them (2), or both (3).
+ */
+enum { W_FREE, W_FREEZERO, W_FREEZERO_PART, W_FREE_SIZED, W_RECALLOC_LESS,
+    W_RECALLOC_MORE, W_HALF, W_LESS, W_SOME, W_DOUBLE, W_PAGE, W_WAYS };
+static const char *way_name[W_WAYS] = { "free", "freezero",
+    "freezero of a part", "free_sized", "recallocarray to half",
+    "recallocarray to double", "realloc to half", "realloc to 1 less",
+    "realloc to a little more", "realloc to double", "realloc to a page - 15" };
+#define SECRET	0x5a
+
+static sigjmp_buf out_of_peek;
+static volatile sig_atomic_t peeking;
+
+static void
+page_is_closed(int sig)
+{
+	if (peeking)
+		siglongjmp(out_of_peek, 1);
+	signal(sig, SIG_DFL);	/* not peek()'s: an error, which comes again */
+}
+
+/*
+ * Read memory that may be closed or gone: -1 if it cannot be read.  Not by
+ * giving it to write(): GNU/Hurd's copies it in the program, and crashes.
+ */
+static int
+peek(uintptr_t at, unsigned char *buf, size_t n)
+{
+	struct stat st;
+
+	if (sigsetjmp(out_of_peek, 0) != 0) {
+		peeking = 0;
+		/*
+		 * On GNU/Hurd, two such jumps in a row make the next mapping
+		 * call fail once (measured without obsdmalloc).  Any call that
+		 * sends a message in between prevents that.
+		 */
+		(void)fstat(STDERR_FILENO, &st);
+		return -1;
+	}
+	peeking = 1;
+	atomic_signal_fence(memory_order_seq_cst);
+	memcpy(buf, (const void *)at, n);
+	atomic_signal_fence(memory_order_seq_cst);
+	peeking = 0;
+	return 0;
+}
+
+/*
+ * Fill a block with the program's data, or count how much of it is still
+ * there: of a long one the ends and the middle only.
+ */
+static size_t
+secret(unsigned char *p, size_t n, size_t upto, int fill)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, from, to;
+
+	for (i = 0; i < 3; i++) {
+		from = i == 0 ? 0 : i == 1 ? n / 2 - pg : n - 2 * pg;
+		to = from + 2 * pg;
+		if (n <= 16 * pg) {
+			from = 0;
+			to = n;
+			i = 3;
+		}
+		if (to > upto)
+			to = upto;
+		if (fill)
+			memset(p + from, SECRET, to - from);
+		for (; !fill && from < to; from++)
+			if (p[from] != SECRET)
+				return from;
+	}
+	return upto;
+}
+
+struct relblock {
+	unsigned char	*p;		/* the block, NULL: gone */
+	size_t		 n;		/* as asked for */
+	int		 conceal, aligned;
+	uintptr_t	 mem[2];	/* all that belongs to it */
+};
+
+/* What is wrong with the memory of block o, now that l is live?  NULL: nothing */
+static const char *
+left_behind(const struct relblock *o, const struct relblock *l,
+    int cleared, uintptr_t *where)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, step, canary = 0, data = 0;
+	uintptr_t at, a, live = (uintptr_t)l->p, end = live + l->n, own = 0;
+	uintptr_t old = (uintptr_t)o->p;
+	static unsigned char buf[4096];
+
+	/*
+	 * A block that shrinks by less than half may stay as it is, its size
+	 * and its canary too: malloc_usable_size() says where that is.
+	 */
+	if (l->p != NULL)
+		own = live + malloc_usable_size(l->p);
+
+	for (at = o->mem[0]; at < o->mem[1]; at += step) {
+		step = sizeof(buf) - at % sizeof(buf);
+		if (step > o->mem[1] - at)
+			step = o->mem[1] - at;
+		/* of long blocks, the ends, and around the old and new end */
+		if (at > o->mem[0] + 3 * pg && at + 4 * pg < o->mem[1] &&
+		    (at + pg < old + o->n || at > old + o->n + pg) &&
+		    (l->p == NULL || at + pg < end || at > end + pg))
+			continue;
+		if (peek(at, buf, step) == -1) {
+			canary = data = 0;
+			continue;
+		}
+		for (i = 0; i < step; i++) {
+			a = at + i;
+			*where = a;
+			if (l->p != NULL && a >= own && a < own + 32)
+				canary = 0;	/* its own */
+			else if (buf[i] == SECRET)
+				;	/* four canary bytes may be this too */
+			else if (buf[i] == obm_test_canary((void *)a)) {
+				if (++canary == 4)
+					return "a canary";
+			} else
+				canary = 0;
+			/* if it is gone, or moved: all that belonged to it */
+			if (cleared && (l->p == NULL || live != old ||
+			    (a >= old && a < old + o->n)) &&
+			    !(l->p != NULL && a >= live && a < end) &&
+			    buf[i] == SECRET) {
+				if (++data == 4)
+					return "data";
+			} else
+				data = 0;
+		}
+	}
+	/* and what the block brought along from its old place, past its data */
+	for (at = live + (l->n < o->n ? l->n : o->n), canary = 0;
+	    l->p != NULL && live != old && at < own && at < live + o->n + 32;
+	    at++) {
+		*where = old + (at - live);
+		if (*(unsigned char *)at != obm_test_canary((void *)*where))
+			canary = 0;
+		else if (++canary == 4)
+			return "copied, a canary";
+	}
+	return NULL;
+}
+
+/* One step; the block afterwards in b (p NULL: gone).  0: nothing to do */
+static int
+release_step(struct relblock *b, int way, int refuse, char *what,
+    size_t whatsz)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, keep, lock;
+	struct relblock o = *b;
+	const char *wrong;
+	uintptr_t at = 0;
+	int cleared = b->conceal;
+
+	if ((way == W_FREE_SIZED && b->aligned) || (way >= W_RECALLOC_LESS &&
+	    b->n < 40))
+		return 0;
+	secret(b->p, b->n, b->n, 1);
+	CHECK(obm_test_extent(b->p, o.mem) == 1);
+	/*
+	 * Linux clears pages that it is told to take back, and so hides what
+	 * the library left there, unless they are locked.
+	 */
+	lock = refuse && o.mem[1] - o.mem[0] <= 6 * pg ? b->n : 0;
+	if (lock)
+		(void)mlock(b->p, lock);
+	obm_test_nomem(-1, refuse);
+	switch (way) {
+	case W_FREE:
+		free(b->p);
+		b->n = 0;
+		break;
+	case W_FREEZERO:
+		freezero(b->p, b->n);
+		b->n = 0;
+		cleared = 1;
+		break;
+	case W_FREEZERO_PART:
+		freezero(b->p, b->n > 10 ? 10 : b->n);
+		b->n = 0;
+		break;
+	case W_FREE_SIZED:
+		free_sized(b->p, b->n);
+		b->n = 0;
+		break;
+	case W_RECALLOC_LESS:
+	case W_RECALLOC_MORE:
+		b->n = way == W_RECALLOC_LESS ? b->n / 2 : b->n * 2;
+		b->p = recallocarray(b->p, o.n, b->n, 1);
+		cleared = 1;
+		break;
+	default:
+		b->n = way == W_HALF ? b->n / 2 : way == W_LESS ? b->n - 1 :
+		    way == W_SOME ? b->n + b->n / 9 : way == W_DOUBLE ? b->n * 2 :
+		    pg - 15;
+		b->p = realloc(b->p, b->n);
+		break;
+	}
+	obm_test_nomem(-1, 0);
+	if (b->n == 0)
+		b->p = NULL;
+	else if (b->p == NULL) {	/* failed: it is still there, whole */
+		CHECK(refuse);
+		*b = o;
+	}
+	keep = b->n < o.n ? b->n : o.n;
+	if ((i = keep == 0 ? 0 : secret(b->p, o.n, keep, 0)) < keep)
+		snprintf(what, whatsz, "byte %zu of %zu is lost", i, b->n);
+	else if ((wrong = left_behind(&o, b, cleared, &at)) != NULL) {
+		snprintf(what, whatsz, "%s left at byte %ld", wrong,
+		    (long)(at - (uintptr_t)o.p));
+	}
+	if (lock)
+		(void)munlock(o.p, lock);
+	return 1;
+}
+
+static void
+t_static_release_ways(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), k, bad = 0, steps = 0;
+	size_t pairs = 0;
+	const struct { size_t align, n; } kind[] = {
+		{ 0, 1 }, { 0, 16 }, { 0, 100 }, { 0, 193 }, { 0, 900 },
+		{ 0, pg / 4 }, { 0, pg / 2 - 7 }, { 0, pg / 2 },
+		{ 0, pg / 2 + 1 }, { 0, pg - 100 }, { 0, pg - 16 },
+		{ 0, pg - 1 }, { 0, pg }, { 0, pg + 1 }, { 0, 2 * pg - 20 },
+		{ 0, 3 * pg + 100 }, { 0, 40 * pg + 5 }, { 0, 600 * pg + 7 },
+		{ 256, 100 }, { 256, pg / 4 * 3 }, { pg, 100 },
+		{ pg, pg - 100 }, { pg, pg - 15 }, { 4 * pg, 2 * pg + 5 },
+	};
+	int w1, w2, r1, r2, conceal, skip;
+	struct sigaction sa;
+	char what[100];
+	unsigned char *page;
+	struct relblock b;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = page_is_closed;
+	sa.sa_flags = SA_NODEFER;	/* peek() jumps out of it */
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	page = mmap(NULL, pg, PROT_NONE
+#ifdef PROT_MPROTECT
+	    | PROT_MPROTECT(PROT_READ | PROT_WRITE)	/* NetBSD: to be opened */
+#endif
+	    , MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(page != MAP_FAILED);
+	CHECK(peek((uintptr_t)page, (unsigned char *)what, 10) == -1);
+	CHECK(mprotect(page, pg, PROT_READ) == 0);
+	CHECK(peek((uintptr_t)page, (unsigned char *)what, 10) == 0);
+	free(malloc(1));
+	for (k = 0; k < 2 * sizeof(kind) / sizeof(kind[0]); k++)
+	for (w1 = 0; w1 < W_WAYS; w1++)
+	for (r1 = 0; r1 < 4; r1++)
+	for (w2 = 0; w2 < W_WAYS; w2++)
+	for (r2 = 0; r2 < 4; r2++) {
+		size_t al = kind[k / 2].align;
+		int once = kind[k / 2].n > 16 * pg;	/* these take long */
+		void *q = NULL;
+
+		conceal = k % 2;
+		if (conceal && al != 0)
+			break;		/* there is no such call */
+		if (r1 != 0 && r2 != 0 && r1 != r2)
+			continue;
+		/*
+		 * Larger pages take longer: not every pair there.  Every first
+		 * step once, but not again for a pair that is left out: with
+		 * 64K pages that took most of a minute.
+		 */
+		skip = !once && pairs++ % (pg / 4096 | 1) != 0;
+		if (skip && (w2 != 0 || r2 != 0))
+			continue;
+		memset(&b, 0, sizeof(b));
+		b.n = kind[k / 2].n;
+		b.conceal = conceal;
+		b.aligned = al != 0;
+		if (al != 0)
+			CHECK(posix_memalign(&q, al, b.n) == 0);
+		else
+			q = conceal ? malloc_conceal(b.n) : malloc(b.n);
+		CHECK(q != NULL);
+		b.p = q;
+		what[0] = 0;
+		steps += (size_t)release_step(&b, w1, r1, what,
+		    sizeof(what));
+		if (what[0] != 0) {
+			if (bad++ < 40)
+				fprintf(stderr, "%s%s%zu bytes, %s%s: %s\n",
+				    conceal ? "conceal, " : "",
+				    al ? "aligned, " : "", kind[k / 2].n,
+				    way_name[w1], r1 ? r1 == 1 ?
+				    " (closing refused)" : r1 == 2 ?
+				    " (unmapping refused)" : " (both refused)" :
+				    "", what);
+			w2 = W_WAYS;	/* the second step says no more */
+			r2 = 4;
+		} else if (b.p != NULL && !once) {
+			if (skip) {
+				free(b.p);
+				continue;
+			}
+			b.aligned = 0;
+			steps += (size_t)release_step(&b, w2, r2, what,
+			    sizeof(what));
+			if (what[0] != 0 && bad++ < 40)
+				fprintf(stderr, "%s%s%zu bytes, %s (%d), then "
+				    "%s (%d): %s\n", conceal ? "conceal, " :
+				    "", al ? "aligned, " : "", kind[k / 2].n,
+				    way_name[w1], r1, way_name[w2], r2, what);
+		} else {
+			w2 = W_WAYS;	/* there is no second step */
+			r2 = 4;
+		}
+		free(b.p);
+	}
+	if (bad > 0)
+		fprintf(stderr, "%zu of %zu steps left something behind\n",
+		    bad, steps);
+	CHECK(steps > 1000);
+	CHECK(bad == 0);
+}
+
+/*
  * OBM FIX (#36): a cached block that could not be opened again was returned
  * closed.  It must be NULL, and the block must still be good afterwards.
  */
@@ -4125,7 +6702,7 @@ t_static_munmap_fails(void)
 	 * itself (Linux: if locked; Solaris, which lets only root lock
 	 * memory: if shared).
 	 */
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 3; k++) {
 		p = malloc_conceal(3 * pg);
 		CHECK(p != NULL);
 		(void)mlock(p, 1);
@@ -4140,13 +6717,17 @@ t_static_munmap_fails(void)
 		}
 		close(fd[0]);
 		/* all of the block, even if told to clear less: OBM FIX (#50) */
-		freezero(p, k == 0 ? 3 * pg : 10);
+		if (k < 2)
+			freezero(p, k == 0 ? 3 * pg : 10);
+		else
+			free(p);
 		for (i = 0; i < 3 * pg; i++)
 			if (((volatile unsigned char *)p)[i] != 0)
 				break;
 		if (i < 3 * pg)
-			fprintf(stderr, "byte %zu is still there after "
-			    "freezero(p, %zu)\n", i, k == 0 ? 3 * pg : 10);
+			fprintf(stderr, "byte %zu is still there after %s\n",
+			    i, k == 0 ? "freezero() of all of it" : k == 1 ?
+			    "freezero() of 10 bytes" : "free()");
 		CHECK(i == 3 * pg);
 		close(fd[1]);
 		CHECK(waitpid(child, &r, 0) == child && r == 0);
@@ -4279,6 +6860,82 @@ t_static_munmap_fails_memory(void)
 		skip("madvise() gives no memory back here, or does not show it");
 	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held, n);
 	CHECK(held == 0);
+}
+
+/*
+ * OBM FIX (#61): nor may pages of malloc(0) that can be neither opened nor
+ * unmapped keep theirs.  They are pages that were used before: the cache's.
+ */
+static int
+by_address(const void *a, const void *b)
+{
+	uintptr_t x = (uintptr_t)*(void *const *)a;
+	uintptr_t y = (uintptr_t)*(void *const *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static void
+t_static_malloc0_lost_memory(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 10000 * (pg / 4096), i;
+	void **p = malloc(n * sizeof(*p));
+	uintptr_t page = 0;
+	size_t pages = 0, held = 0;
+	unsigned char *q;
+	void *used[300];
+
+	CHECK(p != NULL);
+	for (i = 0; i < 300; i++) {
+		CHECK((used[i] = malloc(pg)) != NULL);
+		memset(used[i], 0x5a, pg);
+	}
+	for (i = 0; i < 300; i++)
+		free(used[i]);
+	for (i = 0; i < n; i++)
+		CHECK((p[i] = malloc(0)) != NULL);
+	obm_test_nomem(-1, 3);
+	for (i = 0; i < n; i++)
+		free(p[i]);
+	/* let go of the blocks that free() holds back */
+	for (i = 0; i < 2000; i++)
+		free(malloc(100));
+	obm_test_nomem(-1, 0);
+	qsort(p, n, sizeof(*p), by_address);
+	for (i = 0; i < n; i++) {
+		if (((uintptr_t)p[i] & ~(uintptr_t)(pg - 1)) == page)
+			continue;		/* its neighbour's */
+		page = (uintptr_t)p[i] & ~(uintptr_t)(pg - 1);
+		if (mprotect((void *)page, pg, PROT_READ | PROT_WRITE) != 0)
+			continue;
+		pages++;
+		held += pages_held((void *)page, 1, pg, -1, 0);
+	}
+	CHECK(pages > 10);
+	if (held <= pages / 4)
+		return;		/* those that were still in use */
+	/*
+	 * The system's own way, on a page in the middle of a mapping, as those
+	 * are: NetBSD 11.1 gives such a part nothing back, but a whole one.
+	 */
+	q = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+	    -1, 0);
+	CHECK(q != MAP_FAILED);
+	memset(q, 0x5a, 3 * pg);
+	q += pg;
+	CHECK(mprotect(q, pg, PROT_NONE) == 0);
+#ifdef MADV_FREE
+	(void)madvise((void *)q, pg, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise((void *)q, pg, MADV_DONTNEED);
+#endif
+	CHECK(mprotect(q, pg, PROT_READ | PROT_WRITE) == 0);
+	if (pages_held(q, 1, pg, -1, 0) != 0)
+		skip("madvise() gives no memory back here, or does not show it");
+	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held,
+	    pages);
+	CHECK(held <= pages / 4);
 }
 
 /*
@@ -4492,32 +7149,37 @@ t_free_hides_canary_large(void)
 }
 
 /*
- * OBM FIX (#49): a block resized to just under a page starts where its page does, but
- * free() takes it for one that is shifted to the page's end, which has no
- * canary.  realloc() wrote one all the same: free() neither checked it nor
- * removed it, and the next owner could read it.  What lies behind such a
- * block must be all the same: junk, or the program's own old bytes.
+ * OBM FIX (#49): a block resized to just under a page starts where its page
+ * does, but counts as shifted to the page's end.  realloc() wrote a canary
+ * behind it, and free() neither checked nor removed it: the next owner could
+ * read it.  Such blocks have a canary since #67; none may be left after free().
  */
 static void
 t_realloc_page_no_canary(void)
 {
-	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, other;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, same;
 	size_t from[3] = { pg, pg / 4 * 3, pg - 1 };
-	unsigned char *p;
+	unsigned char canary[15];
+	volatile unsigned char *p;
 
 	for (i = 0; i < 3; i++) {
 		p = malloc(from[i]);
 		CHECK(p != NULL);
-		memset(p, 0x11, from[i]);
-		p = realloc(p, sz);
+		memset((void *)p, 0x11, from[i]);
+		p = realloc((void *)p, sz);
 		CHECK(p != NULL && p[0] == 0x11 && p[pg / 4 * 3 - 1] == 0x11);
-		for (other = 0, j = sz + 1; j < pg; j++)
-			other += p[j] != p[sz];
-		if (other > 1)
-			fprintf(stderr, "a canary behind a block of %zu bytes "
-			    "that had %zu\n", sz, from[i]);
-		CHECK(other <= 1);
-		free(p);
+		for (j = 0; j < sizeof(canary); j++)
+			canary[j] = p[sz + j];
+		free((void *)p);
+		if (faults((volatile char *)p))
+			skip("freed memory is out of reach here");
+		for (same = 0, j = 0; j < sizeof(canary); j++)
+			same += p[sz + j] == canary[j];
+		if (same >= sizeof(canary) / 2)
+			fprintf(stderr, "the canary of a block of %zu bytes "
+			    "that had %zu is readable after free()\n", sz,
+			    from[i]);
+		CHECK(same < sizeof(canary) / 2);
 	}
 }
 
@@ -4623,6 +7285,48 @@ t_static_fork_random_cleared(void)
 	CHECK(!all_zero(s[2], s[3]));		/* the parent keeps its own */
 }
 
+/*
+ * ... and it is cleared in the safe order: the key and the buffered bytes
+ * first, the counts last.  The other way round, a draw in between would leave
+ * counts that vouch for a key of zeros.
+ */
+static uintptr_t half_state[4];
+static volatile int half_seen;
+
+static void
+half_cleared(void)
+{
+	half_seen = all_zero(half_state[2], half_state[3]) &&
+	    !all_zero(half_state[0], half_state[1]) ? 1 : 2;
+}
+
+static void
+t_static_fork_random_order(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(1));
+	obm_test_random_state(half_state);
+	if (half_state[1] == 0)
+		skip("this build uses the C library's arc4random");
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		/* the kernel may have cleared it already: fill it again */
+		memset((void *)half_state[0], 1, half_state[1]);
+		memset((void *)half_state[2], 1, half_state[3]);
+		obm_test_random_half_cleared(half_cleared);
+		obm_random_forked();
+		if (half_seen != 1)
+			_exit(1 + half_seen);
+		_exit(!(all_zero(half_state[0], half_state[1]) &&
+		    all_zero(half_state[2], half_state[3])));
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void
 t_static_fork_busy_pool_realloc(void)
 {
@@ -4716,6 +7420,286 @@ static size_t
 scaled(size_t n)	/* n of 4096 bytes: the same part of a real page */
 {
 	return n * ((size_t)sysconf(_SC_PAGESIZE) / 4096);
+}
+
+static void *volatile stale_sink;
+
+/*
+ * OBM FIX (#62): without canaries, realloc() took any pointer into a page of
+ * small blocks: freed long ago, it came back as live, and the next malloc()
+ * of that size returned it once more.
+ */
+static void
+t_realloc_freed_long_ago(void)
+{
+	char *near[64], *p;
+	int i;
+
+	for (i = 0; i < 64; i++)	/* keep its page in use */
+		CHECK((near[i] = malloc(100)) != NULL);
+	p = near[32];
+	free(p);
+	/*
+	 * No longer among those held back.  Blocks of another size, which
+	 * cannot be the same one again: that hid the error now and then.
+	 */
+	for (i = 0; i < 2000; i++)
+		free(malloc(1000));
+	stale_sink = realloc(p, 100);
+}
+
+static void
+t_realloc_chunk_interior(void)
+{
+	volatile size_t off = 16;
+	char *p = malloc(100);
+
+	CHECK(p != NULL);
+	stale_sink = realloc(p + off, 100);
+}
+
+static void
+t_realloc_zero_interior(void)
+{
+	volatile size_t off = 5;
+	char *p = malloc(0);
+
+	CHECK(p != NULL);
+	stale_sink = realloc(p + off, 0);
+}
+
+/*
+ * OBM FIX (#63): a realloc() that left the block in place overwrote its
+ * canary without a look at it: an overflow before that went unnoticed.
+ */
+static void
+overflow_then_realloc(size_t sz, size_t newsz)
+{
+	volatile char *p = malloc(sz);
+	volatile size_t at = sz;
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	free(realloc((void *)p, newsz));
+}
+
+static void
+t_realloc_canary_chunk(void)
+{
+	overflow_then_realloc(20, 24);
+}
+
+static void
+t_realloc_canary_same_pages(void)
+{
+	overflow_then_realloc(scaled(5000), scaled(5100));
+}
+
+static void
+t_realloc_canary_shrink(void)
+{
+	overflow_then_realloc(scaled(9000), scaled(5000));
+}
+
+/*
+ * OBM FIX (#64): malloc_usable_size() says that all of a small block may be
+ * used, but calloc() cleared only what was asked for: the rest was junk, or
+ * what the last owner had left.
+ */
+static void
+t_calloc_usable_zero(void)
+{
+	static const size_t sizes[] = { 1, 17, 100, 700, 1025, 2000 };
+	size_t i, j, k, n, bad = 0;
+	char *p, *q;
+
+	for (k = 0; k < 2; k++)
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+	for (j = 0; j < 50; j++) {
+		p = malloc(sizes[i]);
+		CHECK(p != NULL);
+		memset(p, 0x5a, malloc_usable_size(p));
+		if (k == 0) {
+			free(p);
+			q = calloc(1, sizes[i]);
+		} else {
+			memset(p, 0, malloc_usable_size(p));
+			q = recallocarray(p, 1, sizes[i] + 1, 1);
+		}
+		CHECK(q != NULL);
+		for (n = 0; n < malloc_usable_size(q); n++)
+			if (q[n] != 0)
+				break;
+		if (n < malloc_usable_size(q))
+			bad++;
+		free(q);
+	}
+	if (bad != 0)
+		fprintf(stderr, "%zu of 600 blocks are not all zero\n", bad);
+	CHECK(bad == 0);
+}
+
+/*
+ * OBM FIX (#65): a realloc() to more than half of a large block's pages keeps
+ * them all, and recorded nothing: an overflow of up to half of the block went
+ * unnoticed, and the old size still counted as the block's.
+ */
+static void
+t_realloc_shrink_recorded(void)
+{
+	size_t was = scaled(40000), is = scaled(25000);
+	char *p = malloc(was);
+
+	CHECK(p != NULL);
+	p = realloc(p, is);
+	CHECK(p != NULL);
+	if (malloc_usable_size(p) != is)
+		fprintf(stderr, "usable size %zu, not %zu\n",
+		    malloc_usable_size(p), is);
+	CHECK(malloc_usable_size(p) == is);
+	/* the block may be resized and freed as any other */
+	p = recallocarray(p, is, is + 100, 1);
+	CHECK(p != NULL && malloc_usable_size(p) >= is + 100);
+	p = realloc(p, was);
+	CHECK(p != NULL);
+	p = realloc(p, is);
+	CHECK(p != NULL);
+	free_sized(p, is);
+}
+
+static void
+t_realloc_shrink_overflow(void)
+{
+	volatile char *p = malloc(scaled(40000));
+	volatile size_t at = scaled(25000);
+
+	CHECK(p != NULL);
+	p = realloc((void *)p, at);
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	free((void *)p);
+}
+
+/*
+ * OBM FIX (#66): recallocarray() copied from a pointer into the middle of a
+ * block before it looked at it, and crashed on the guard page.
+ */
+static void
+t_recallocarray_interior_copy(void)
+{
+	volatile size_t off = scaled(4000);
+	char *p = malloc(scaled(5000));
+
+	CHECK(p != NULL);
+	stale_sink = recallocarray(p + off, scaled(5000), scaled(6000), 1);
+}
+
+/*
+ * OBM FIX (#67): a block of half a page to a page lies at the end of its
+ * page, but for up to 15 bytes, which had no canary.
+ */
+static void
+t_shifted_C(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	char *p;
+
+	/* no overflow: every way to such a block, and on from it */
+	for (sz = pg / 2 + 1; sz < pg; sz += pg / 512 + 1) {
+		p = malloc(sz);
+		CHECK(p != NULL);
+		memset(p, 1, sz);
+		p = realloc(p, pg / 2 + 1 + (sz * 7) % (pg / 2 - 1));
+		CHECK(p != NULL);
+		p = realloc(p, 3 * pg);
+		CHECK(p != NULL);
+		p = realloc(p, sz);
+		CHECK(p != NULL && p[0] == 1);
+		p = realloc(p, 2 * pg);
+		CHECK(p != NULL);
+		free(p);
+		p = calloc(1, sz);
+		CHECK(p != NULL && p[sz - 1] == 0);
+		p = recallocarray(p, sz, pg - 1, 1);
+		CHECK(p != NULL);
+		freezero(p, pg - 1);
+	}
+}
+
+/* ... and the canary of one that was shrunk without an overflow is good */
+static void
+t_realloc_shrink_recorded_C(void)
+{
+	char *p = malloc(scaled(40000));
+
+	CHECK(p != NULL);
+	p = realloc(p, scaled(25000));
+	CHECK(p != NULL);
+	p = realloc(p, scaled(39000));
+	CHECK(p != NULL);
+	p = realloc(p, scaled(24000));
+	CHECK(p != NULL);
+	free(p);
+}
+
+/* recallocarray() that changes nothing looked at no canary either (#63) */
+static void
+overflow_then_recalloc(size_t sz)
+{
+	volatile char *p = malloc(sz);
+	volatile size_t at = sz;
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	stale_sink = recallocarray((void *)p, sz, sz, 1);
+}
+
+static void
+t_recalloc_same_canary(void)
+{
+	overflow_then_recalloc(20);
+}
+
+static void
+t_recalloc_same_canary_large(void)
+{
+	overflow_then_recalloc(scaled(5000));
+}
+
+static void
+t_shifted_overflow(void)
+{
+	volatile size_t at = scaled(3072) - 7;
+	volatile char *p = malloc(at);
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	free((void *)p);
+}
+
+static void
+t_shifted_overflow_realloc(void)
+{
+	volatile size_t at = scaled(3072) - 7;
+	volatile char *p = malloc(at + 500);
+
+	CHECK(p != NULL);
+	p = realloc((void *)p, at);
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	free((void *)p);
+}
+
+/* shifted by 0 bytes (OBM FIX #49) */
+static void
+t_shifted_overflow_last(void)
+{
+	volatile size_t at = (size_t)sysconf(_SC_PAGESIZE) - 3;
+	volatile char *p = malloc(at);
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	free((void *)p);
 }
 
 static void
@@ -4974,11 +7958,39 @@ static volatile int atfork_armed;
  */
 static volatile size_t atfork_page;
 
+static volatile int atfork_raises;	/* fork_handler_forks */
+static void (*volatile atfork_prepare_does)(void);
+static void (*volatile atfork_parent_does)(void);
+static void (*volatile atfork_child_does)(void);
+
+static void
+atfork_prepare(void)
+{
+	if (atfork_prepare_does != NULL)
+		atfork_prepare_does();
+}
+
+static void
+atfork_parent(void)
+{
+	if (atfork_parent_does != NULL)
+		atfork_parent_does();
+}
+
+static void
+atfork_child(void)
+{
+	if (atfork_child_does != NULL)
+		atfork_child_does();
+}
+
 static void
 atfork_alloc(void)
 {
 	void *p;
 
+	if (atfork_raises)
+		raise(SIGUSR1);
 	if (atfork_armed) {
 		free(malloc(100));
 		if (posix_memalign(&p, atfork_page, atfork_page) == 0)
@@ -4998,6 +8010,7 @@ static void
 register_atfork_early(void)
 {
 	pthread_atfork(atfork_alloc, atfork_alloc, atfork_alloc);
+	pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
 }
 
 static void
@@ -5021,6 +8034,1633 @@ t_fork_handlers_allocate(void)
 		CHECK(waitpid(pid, &status, 0) == pid);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
+}
+
+/*
+ * OBM FIX (#68): a signal handler that forks, as one that replaces a dead
+ * worker does, may interrupt fork() itself, between the library's handlers:
+ * the inner fork() waited for the lock that the outer one held.  The early
+ * handlers above run in that very moment, and raise the signal there.  (Where
+ * they do not, static_raw_fork_forks shows that fork() takes no such lock.)
+ */
+static volatile sig_atomic_t forks_in_handler;
+
+static void
+handler_forks(int sig)
+{
+	int saved = errno, status;
+	pid_t pid;
+
+	(void)sig;
+	atfork_raises = 0;		/* not in this fork() too */
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	if (pid > 0 && waitpid(pid, &status, 0) == pid && status == 0)
+		forks_in_handler++;
+	errno = saved;
+}
+
+/*
+ * Whether fork() itself hangs then, without the library: asks
+ * fork_handler_control, which is next to this program or in tests/.
+ */
+static int
+fork_control(char *arg)
+{
+	static const char name[] = "fork_handler_control";
+	const char *slash = strrchr(progpath, '/');
+	char path[1024];
+	int status;
+	pid_t pid;
+
+	snprintf(path, sizeof(path), "%.*s%s",
+	    slash == NULL ? 0 : (int)(slash - progpath) + 1, progpath, name);
+	if (access(path, X_OK) != 0)
+		snprintf(path, sizeof(path), "tests/%s", name);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		unsetenv("LD_PRELOAD");
+		unsetenv("DYLD_INSERT_LIBRARIES");
+		execl(path, path, arg, (char *)NULL);
+		_exit(127);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
+		fprintf(stderr, "cannot run %s\n", path);
+	return status;
+}
+
+static int
+fork_itself_hangs(void)
+{
+	int status = fork_control(NULL);
+
+	return WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM;
+}
+
+static int
+fork_itself_refuses(void)
+{
+	static char arg[] = "direct";
+	int status = fork_control(arg);
+
+	return WIFEXITED(status) && WEXITSTATUS(status) == 3;
+}
+
+#ifdef HAVE_RAW_FORK
+/* a child made past the C library's fork() does not work here at all? */
+static int
+raw_fork_breaks(int again)
+{
+	static char raw[] = "raw", raw_again[] = "raw-again";
+	int status = fork_control(again ? raw_again : raw);
+
+	return WIFEXITED(status) && WEXITSTATUS(status) == 4;
+}
+#define RAW_FORK_BREAKS	"a child made past the C library's fork() breaks here " \
+	"with the system's malloc too"
+#endif
+
+/* Darwin's stops the program: a lock of its own, taken twice */
+static int
+fork_itself_traps(int sig)
+{
+	static char arg[] = "direct";
+	int status = fork_control(NULL);
+
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != sig)
+		status = fork_control(arg);
+	return WIFSIGNALED(status) && WTERMSIG(status) == sig;
+}
+
+static void
+forks_in_handlers(void)
+{
+	struct sigaction sa;
+	sigset_t before, after;
+	int i, sig, status;
+	pid_t pid;
+
+	free(malloc(10));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handler_forks;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	CHECK(sigemptyset(&before) == 0 && sigaddset(&before, SIGUSR2) == 0);
+	CHECK(sigprocmask(SIG_SETMASK, &before, NULL) == 0);
+	for (i = 1; i <= 20; i++) {
+		atfork_raises = 1;
+		pid = fork();
+		CHECK(pid >= 0);
+		CHECK(forks_in_handler >= i);	/* in the child too */
+		/* and the program's signal mask is what it was */
+		CHECK(sigprocmask(SIG_SETMASK, NULL, &after) == 0);
+		for (sig = 1; sig < 32; sig++)
+			CHECK(sig == SIGKILL || sig == SIGSTOP ||
+			    sigismember(&before, sig) ==
+			    sigismember(&after, sig));
+		free(malloc(100));
+		if (pid == 0)
+			_exit(failures != 0);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+}
+
+#define REFUSED_STATUS	80	/* all is well, but the inner fork() failed */
+
+static void
+may_hang(void (*test)(void))
+{
+	int status;
+	pid_t pid;
+
+#if defined(OBM_TEST_NO_EARLY_ATFORK)
+	register_atfork_early();
+#endif
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		test();
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
+	    fork_itself_hangs())
+		skip("fork() while a handler of another fork() runs hangs here "
+		    "with the system's malloc too");
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP &&
+	    fork_itself_traps(SIGTRAP))
+		skip("fork() while a handler of another fork() runs ends the "
+		    "program here with the system's malloc too");
+	/*
+	 * Where the C library refuses the inner fork() (Solaris), going on
+	 * after that is all there is to test.
+	 */
+	if (WIFEXITED(status) && WEXITSTATUS(status) == REFUSED_STATUS &&
+	    fork_itself_refuses())
+		return;
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+t_fork_handler_forks(void)
+{
+	may_hang(forks_in_handlers);
+}
+
+static void forks_in_fork_handlers(void);
+
+static void
+t_fork_in_fork_handler(void)
+{
+	may_hang(forks_in_fork_handlers);
+}
+
+/*
+ * The first version of that fix blocked all signals between the library's
+ * handlers.  A garbage collector stops the other threads with a signal and
+ * waits for their answer: with a thread stopped that held a lock of the C
+ * library, the one in fork() waited for that lock and never answered.  And a
+ * thread that another library's handler started kept all signals blocked, and
+ * what such a handler changed in the mask was undone.
+ */
+static volatile sig_atomic_t masks_seen, masks_wrong;
+
+static void
+looks_at_mask(void)
+{
+	sigset_t now;
+	int sig;
+
+	masks_seen++;
+	if (sigprocmask(SIG_SETMASK, NULL, &now) != 0)
+		masks_wrong++;
+	for (sig = 1; sig < 32; sig++)
+		if (sigismember(&now, sig) != (sig == SIGUSR2))
+			masks_wrong++;
+}
+
+static void
+changes_mask(void)
+{
+	sigset_t more;
+
+	looks_at_mask();
+	(void)sigemptyset(&more);
+	(void)sigaddset(&more, SIGPIPE);
+	(void)sigprocmask(SIG_BLOCK, &more, NULL);
+}
+
+static void
+t_fork_handlers_signals(void)
+{
+	sigset_t mask, now;
+	int status;
+	pid_t pid;
+
+#if defined(OBM_TEST_NO_EARLY_ATFORK)
+	register_atfork_early();
+#endif
+	free(malloc(10));
+	CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR2) == 0);
+	CHECK(sigprocmask(SIG_SETMASK, &mask, NULL) == 0);
+	atfork_prepare_does = atfork_parent_does = looks_at_mask;
+	atfork_child_does = changes_mask;
+	pid = fork();
+	CHECK(pid >= 0);
+	CHECK(masks_seen == 2);
+	if (masks_wrong)
+		fprintf(stderr, "in the %s: %d signals are blocked or open "
+		    "that were not\n", pid == 0 ? "child" : "parent",
+		    (int)masks_wrong);
+	CHECK(masks_wrong == 0);
+	if (pid == 0) {
+		CHECK(sigprocmask(SIG_SETMASK, NULL, &now) == 0);
+		CHECK(sigismember(&now, SIGPIPE) == 1);
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A fork handler that forks itself: it waited for the outer fork()'s lock. */
+static volatile sig_atomic_t inner_forks, inner_refused;
+
+static void
+forks_once(void)
+{
+	int status;
+	pid_t pid;
+
+	atfork_prepare_does = atfork_parent_does = atfork_child_does = NULL;
+	pid = fork();
+	if (pid == 0) {
+		free(malloc(100));
+		_exit(0);
+	}
+	if (pid < 0)
+		inner_refused = 1;
+	if (pid > 0 && waitpid(pid, &status, 0) == pid && status == 0)
+		inner_forks++;
+}
+
+static void
+forks_in_fork_handlers(void)
+{
+	int i, status;
+	pid_t pid;
+
+	free(malloc(10));
+	for (i = 0; i < 3; i++) {
+		inner_forks = 0;
+		atfork_prepare_does = i == 0 ? forks_once : NULL;
+		atfork_parent_does = i == 1 ? forks_once : NULL;
+		atfork_child_does = i == 2 ? forks_once : NULL;
+		pid = fork();
+		CHECK(pid >= 0);
+		free(malloc(100));
+		if (pid == 0)
+			_exit(failures != 0 || (i == 2 && inner_forks != 1 &&
+			    !inner_refused));
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		CHECK(i == 2 || inner_forks == 1 || inner_refused);
+	}
+	if (inner_refused && failures == 0)
+		_exit(REFUSED_STATUS);
+}
+
+/*
+ * OBM FIX (#69): in the child, handlers run in the order they were
+ * registered in.  One that was registered before the library's, and
+ * allocates, waited for ever for a lock whose holder is not in the child.
+ */
+static atomic_int pool_taken;
+
+static void *
+takes_pool_1(void *arg)
+{
+	obm_test_set_thread_pool(1);
+	free(malloc(100));
+	if (arg != NULL)
+		obm_test_lock_init();
+	obm_test_lock_pool();
+	atomic_store(&pool_taken, 1);
+	for (;;)
+		pause();
+	return NULL;
+}
+
+/*
+ * Where the library is a malloc zone (Darwin), libSystem's fork() has it lock
+ * every pool, and waits as long as that takes: no pool may be held for good.
+ */
+static void
+needs_fork_with_busy_pool(void)
+{
+#ifdef MALLOC_PTR_IN_USE_RANGE_TYPE
+	skip("fork() waits for all pools here, and this test holds one");
+#endif
+}
+
+/*
+ * End a test in which that thread still holds pool 1: not through exit(), at
+ * which a fully static program's C++ runtime frees memory and would wait.
+ */
+static void
+leave_pool_taken(int status)
+{
+	fflush(NULL);
+	_exit(status);
+}
+
+static uint32_t early_lost;
+static char *early_block;
+
+static void
+early_child_allocates(void)
+{
+	early_lost = obm_test_lost();
+	obm_test_set_thread_pool(1);
+	early_block = malloc(100);
+	if (early_block != NULL)
+		memset(early_block, 0x3c, 100);
+	/* as a thread that this handler made would be: at work in pool 3 */
+	obm_test_set_thread_pool(3);
+	free(malloc(100));
+	obm_test_mark_busy(1);
+}
+
+static void
+t_static_fork_early_child(void)
+{
+	pthread_t t;
+	pid_t pid;
+	int i, status;
+
+	free(malloc(10));
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, which "
+		    "is how the library notices");
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	atfork_child_does = early_child_allocates;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		/* pool 1 set aside, and pool 3 not, which the second would */
+		if (obm_test_lost() != (uint32_t)1 << 1)
+			fprintf(stderr, "pools set aside: %#x\n",
+			    (unsigned)obm_test_lost());
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		obm_test_mark_busy(0);
+		CHECK(early_block != NULL);
+		for (i = 0; i < 100; i++)
+			CHECK(early_block[i] == 0x3c);
+		free(early_block);
+		for (i = 1; i < 4; i++) {
+			obm_test_set_thread_pool(i);
+			free(malloc(5000));
+		}
+		_exit(failures != 0);
+	}
+	alarm(10);			/* also for a child stuck in fork() */
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+/*
+ * A system may accept the request to zero memory in fork children and not
+ * do it (QEMU's user-mode emulation did).  The library's handler must not
+ * take a child for one that is in order already because of that.
+ */
+static void
+t_static_fork_not_wiped(void)
+{
+	pthread_t t;
+	pid_t pid;
+	int status;
+
+	needs_fork_with_busy_pool();
+	free(malloc(10));
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	obm_test_not_wiped();
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		obm_test_set_thread_pool(1);
+		free(malloc(100));
+		_exit(failures != 0);
+	}
+	alarm(20);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+/*
+ * Two threads that such a handler started, and no allocation before that: only
+ * one of them may put the allocator in order, and the other waits until that
+ * is done.  It took a pool that was then set up anew under it.
+ */
+/*
+ * Wait until *flag is set, but no longer than ms.  By the clock: usleep(2000)
+ * takes 20 ms where the system's clock ticks 100 times a second (NetBSD).
+ */
+static void
+wait_for(atomic_int *flag, long ms)
+{
+	struct timespec t0, t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0)
+		return;
+	while (!atomic_load(flag)) {
+		usleep(2000);
+		if (clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
+		    (t.tv_sec - t0.tv_sec) * 1000L +
+		    (t.tv_nsec - t0.tv_nsec) / 1000000L >= ms)
+			break;
+	}
+}
+
+static atomic_int first_is_in, first_is_done, second_is_done;
+static uint32_t second_lost;
+static const char *first_waits_at;	/* the first thread, in its reset */
+static unsigned int second_pool;
+
+static int sleep_refused;
+
+static void
+first_is_there(void)
+{
+	unsigned long before = obm_test_yields();
+	int i;
+
+	atomic_store(&first_is_in, 1);
+	/* the second would take a moment to get into its pool */
+	wait_for(&second_is_done, 500);
+	/* on a busy machine, each of its yields may take a few milliseconds */
+	for (i = 0; sleep_refused && i < 7000 &&
+	    obm_test_yields() - before <= 100; i++)
+		usleep(1000);
+	atomic_store(&first_is_in, 2);
+}
+
+/*
+ * pthread_create() may allocate in the child, always or (NetBSD) now and then:
+ * then the child is in order before a new thread runs, and there is nothing to
+ * see.  Such a child ends with ALLOCATED_STATUS, and the test tries another.
+ */
+#define ALLOCATED_STATUS	78
+#define NOT_BETWEEN		76	/* fork() came back after the reset */
+#define ALLOCATED_TRIES		20
+#define ALLOCATED	"pthread_create() allocates here, so that the child is " \
+			"in order before another thread runs"
+
+static void *
+first_in_child(void *arg)
+{
+	if (obm_test_lost() != 0)
+		_exit(ALLOCATED_STATUS);
+	obm_test_set_thread_pool(1);
+	obm_test_on_pthread_call(first_waits_at, first_is_there, 0);
+	free(malloc(100));
+	atomic_store(&first_is_done, 1);
+	return arg;
+}
+
+/*
+ * How often the second yields while it waits for the first, about half a
+ * second: a thread that does nothing else never lets one of lower real-time
+ * priority go on.
+ */
+static unsigned long waiting_yields;
+
+static void *
+second_in_child(void *arg)
+{
+	unsigned long before;
+	char *p;
+	int i;
+
+	/*
+	 * It never comes, or was here already, where pthread_create()
+	 * allocated: then the two do not meet.
+	 */
+	wait_for(&first_is_in, 200);
+	if (atomic_load(&first_is_in) != 1)
+		_exit(ALLOCATED_STATUS);
+	obm_test_set_thread_pool(second_pool);
+	before = obm_test_yields();
+	p = malloc(100);
+	waiting_yields = obm_test_yields() - before;
+	if (p != NULL)
+		memset(p, 0x3c, 100);
+	second_lost = obm_test_lost();
+	if (second_pool != 1)		/* the first one uses that */
+		obm_test_mark_busy(1);	/* at work in there */
+	atomic_store(&second_is_done, 1);
+	wait_for(&first_is_done, 5000);	/* it has done all it does */
+	if (second_pool != 1)
+		obm_test_mark_busy(0);
+	for (i = 0; p != NULL && i < 100; i++)
+		if (p[i] != 0x3c)
+			second_lost = ~(uint32_t)0;
+	free(p);
+	return arg;
+}
+
+static void
+early_child_threads(void)
+{
+	pthread_t a, b;
+
+	early_lost = obm_test_lost();
+	if (early_lost != 0)
+		return;
+	alarm(10);
+	if (pthread_create(&a, NULL, first_in_child, NULL) != 0 ||
+	    pthread_create(&b, NULL, second_in_child, NULL) != 0)
+		_exit(3);
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+}
+
+static void *
+lives_a_moment(void *arg)
+{
+	usleep(20000);
+	return arg;
+}
+
+static void
+two_threads_in_new_child(const char *waits_at, unsigned int pool)
+{
+	pthread_t t, some[3];
+	pid_t pid;
+	int i, status, tries = 0;
+
+	first_waits_at = waits_at;
+	second_pool = pool;
+	free(malloc(10));
+	/*
+	 * Three stacks to use again without an allocation: the next thread
+	 * here takes one, and the child's two threads the others.
+	 */
+	for (i = 0; i < 3; i++)
+		CHECK(pthread_create(&some[i], NULL, lives_a_moment, NULL) == 0);
+	for (i = 0; i < 3; i++)
+		CHECK(pthread_join(some[i], NULL) == 0);
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, which "
+		    "is how the library notices");
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	atfork_child_does = early_child_threads;
+again:
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		/* pool 1 alone, and before the second went to work */
+		if (obm_test_lost() != (uint32_t)1 << 1 ||
+		    second_lost != (uint32_t)1 << 1)
+			fprintf(stderr, "pools set aside: %#x, then %#x\n",
+			    (unsigned)second_lost, (unsigned)obm_test_lost());
+		CHECK(second_lost == (uint32_t)1 << 1);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		if (sleep_refused)	/* then it must yield all the time */
+			CHECK(waiting_yields > 100);
+		else
+			CHECK(waiting_yields <= 100);
+		_exit(failures != 0);
+	}
+	alarm(20);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+static void
+t_static_fork_early_threads(void)
+{
+	two_threads_in_new_child("pthread_mutex_init(&obm_mutexes[i].s.m)", 3);
+}
+
+/*
+ * ... also in a sandbox that refuses nanosleep(): the second thread went round
+ * without a pause then, and one of lower real-time priority never went on.
+ */
+static void
+t_static_fork_wait_no_sleep(void)
+{
+	sleep_refused = 1;
+	obm_test_no_sleep();
+	two_threads_in_new_child("pthread_mutex_init(&obm_mutexes[i].s.m)", 3);
+}
+
+/*
+ * ... and the second wants the very pool that is just being set up anew.  It
+ * read the pool's number there, before it looked whether it had to wait: "bad
+ * pool index 0".
+ */
+static void
+t_static_fork_early_pool(void)
+{
+	two_threads_in_new_child("obm_reset_pools", 1);
+}
+
+/*
+ * A thread of the new child that calls fork() while another one puts the
+ * child in order: that one had cleared the marks of the pools that were in
+ * use at the first fork(), and not yet set these up anew.  So the grandchild
+ * took them for good.  The hook runs after the pools' locks are made.
+ */
+static atomic_int reset_goes_on, grandchild_done;
+static int grandchild_status;
+
+static void
+wait_for_grandchild(void)
+{
+	atomic_store(&reset_goes_on, 1);
+	wait_for(&grandchild_done, 2000);
+	atomic_store(&reset_goes_on, 2);
+}
+
+static void *
+forks_meanwhile(void *arg)
+{
+	pid_t pid;
+
+	wait_for(&reset_goes_on, 2000);
+	pid = fork();
+	if (pid == 0) {
+		alarm(10);
+		obm_test_on_pthread_call(NULL, NULL, 0);
+		free(malloc(100));
+		_exit(atomic_load(&reset_goes_on) != 1 ? NOT_BETWEEN :
+		    obm_test_lost() == (uint32_t)1 << 1 ? 0 : 79);
+	}
+	if (pid < 0 || waitpid(pid, &grandchild_status, 0) != pid)
+		grandchild_status = -1;
+	atomic_store(&grandchild_done, 1);
+	return arg;
+}
+
+static pthread_t forking_thread;
+
+/*
+ * Start a thread in the new child, and have f called at that pthread call when
+ * the library's handler puts the child in order.  Not if pthread_create() or
+ * the new thread has allocated and so done that already: allocated_early.
+ */
+static pthread_t handler_thread;
+static int creating;
+static atomic_int allocated_early;
+static const char *then_at;
+static void (*then_do)(void);
+
+static void
+first_reset(void)
+{
+	if (!creating && pthread_equal(pthread_self(), handler_thread))
+		obm_test_on_pthread_call(then_at, then_do, 0);
+	else
+		atomic_store(&allocated_early, 1);
+}
+
+static void
+thread_then_reset(void *(*thread)(void *), const char *at, void (*f)(void))
+{
+	atfork_child_does = NULL;	/* not in a grandchild too */
+	handler_thread = pthread_self();
+	then_at = at;
+	then_do = f;
+	obm_test_on_pthread_call("pthread_sigmask", first_reset, 0);
+	creating = 1;
+	if (pthread_create(&forking_thread, NULL, thread, NULL) != 0)
+		_exit(3);
+	creating = 0;
+	if (atomic_load(&allocated_early))
+		_exit(ALLOCATED_STATUS);
+}
+
+static void
+early_child_forks(void)
+{
+	early_lost = obm_test_lost();
+	if (early_lost != 0)
+		return;
+	alarm(15);
+	thread_then_reset(forks_meanwhile,
+	    "pthread_mutex_init(&arc4random_mtx)", wait_for_grandchild);
+}
+
+static void
+t_static_fork_during_reset(void)
+{
+	pthread_t t, again;
+	uintptr_t a[9];
+	pid_t pid;
+	int status, tries = 0;
+
+	needs_fork_with_busy_pool();
+	free(malloc(10));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	/*
+	 * Two stacks to use again without an allocation: the next thread here
+	 * takes one, and the child's thread the other.
+	 */
+	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	atfork_child_does = early_child_forks;
+again:
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		if (atomic_load(&allocated_early))
+			_exit(ALLOCATED_STATUS);
+		pthread_join(forking_thread, NULL);
+		if (WIFEXITED(grandchild_status) &&
+		    WEXITSTATUS(grandchild_status) == NOT_BETWEEN)
+			_exit(NOT_BETWEEN);
+		if (grandchild_status != 0)
+			fprintf(stderr, "grandchild's status %#x: a pool in "
+			    "use at the first fork() counts as good\n",
+			    (unsigned)grandchild_status);
+		CHECK(grandchild_status == 0);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		_exit(failures != 0);
+	}
+	alarm(50);	/* the child 15 s, fork_itself_hangs() 10 */
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == NOT_BETWEEN) {
+		fprintf(stderr, "no fork() gets in between here: it waits "
+		    "until the first one has ended\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
+	    fork_itself_hangs()) {
+		fprintf(stderr, "fork() while a handler of another fork() runs "
+		    "hangs here with the system's malloc too\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+/*
+ * A signal that reaches the new child while it is put in order: a handler that
+ * allocates, or forks, was stopped with "recursive call", though the program
+ * had interrupted no malloc.  0 and 1: in a child whose memory the kernel has
+ * cleared where it can, 2 and 3: where it promised to and did not; 1 and 3 are
+ * for a handler that forks.
+ */
+static volatile sig_atomic_t usr1_forks, usr1_seen, usr1_too_early;
+
+static void
+allocates_or_forks(int sig)
+{
+	int saved = errno, status;
+	pid_t pid;
+
+	(void)sig;
+	free(malloc(100));
+	if (usr1_forks) {
+		pid = fork();
+		if (pid == 0) {
+			free(malloc(100));
+			_exit(0);
+		}
+		if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+			return;
+	}
+	usr1_seen++;
+	errno = saved;
+}
+
+/*
+ * Does the C library itself hold signals back while the handlers run (Solaris,
+ * illumos)?  Then nothing here depends on what obsdmalloc blocks.
+ */
+static volatile sig_atomic_t libc_defers;
+#define LIBC_DEFERS	"the C library itself holds signals back while fork() " \
+			"runs its handlers here"
+
+/* sig was raised, and its handler has not run although the mask allows it */
+static int
+held_back(int sig, int seen)
+{
+	sigset_t now;
+
+	return !seen && sigprocmask(SIG_SETMASK, NULL, &now) == 0 &&
+	    !sigismember(&now, sig);
+}
+
+static void
+raise_usr1_first(void)
+{
+	raise(SIGUSR1);
+	libc_defers = held_back(SIGUSR1, usr1_seen);
+}
+
+static void
+raise_usr1(void)
+{
+	alarm(10);	/* the handler's fork() may hang: fork_itself_hangs() */
+	raise(SIGUSR1);
+	usr1_too_early = usr1_seen;	/* handled within the reset */
+}
+
+static void
+check_reset_signal(int forks)
+{
+	struct sigaction sa;
+	int how, status;
+	pid_t pid;
+
+	free(malloc(100));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = allocates_or_forks;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	atfork_child_does = raise_usr1_first;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(libc_defers ? 77 : 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		skip(LIBC_DEFERS);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	atfork_child_does = NULL;
+	usr1_forks = forks;
+	for (how = forks; how < 4; how += 2) {
+		if (how >= 2)
+			obm_test_not_wiped();
+		obm_test_on_pthread_call(
+		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr1, 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			sigset_t now;
+
+			alarm(10);
+			free(malloc(100));
+			CHECK(usr1_seen == 1);
+			CHECK(!usr1_too_early);
+			CHECK(sigprocmask(SIG_SETMASK, NULL, &now) == 0);
+			CHECK(sigismember(&now, SIGUSR1) == 0);
+			CHECK(sigismember(&now, SIGTERM) == 0);
+			_exit(failures != 0);
+		}
+		obm_test_on_pthread_call(NULL, NULL, 0);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (usr1_forks && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGALRM && fork_itself_hangs())
+			skip("fork() while a handler of another fork() runs "
+			    "hangs here with the system's malloc too");
+		if (usr1_forks && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGTRAP && fork_itself_traps(SIGTRAP))
+			skip("fork() while a handler of another fork() runs "
+			    "ends the program here with the system's malloc "
+			    "too");
+		if (status != 0)
+			fprintf(stderr, "case %d: child's status %#x\n", how,
+			    (unsigned)status);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+}
+
+static void
+t_static_fork_reset_signal(void)
+{
+	check_reset_signal(0);
+}
+
+/* A test of its own: where fork() itself hangs, the other one still counts. */
+static void
+t_static_fork_reset_signal_forks(void)
+{
+	check_reset_signal(1);
+}
+
+/*
+ * Signals that a fault or a refused system call raises must not wait: the
+ * kernel ends the process at once if they are blocked.  A sandbox may do
+ * system calls for its program in a SIGSYS handler.
+ */
+static volatile sig_atomic_t fault_seen, fault_waited;
+static int fault_sig;
+
+static void
+fault_handler(int sig)
+{
+	(void)sig;
+	fault_seen = 1;
+}
+
+static void
+raise_fault(void)
+{
+	fault_seen = 0;
+	raise(fault_sig);
+	fault_waited = !fault_seen;
+}
+
+/* the same in this program's own fork handler: the C library's doing */
+static void
+raise_fault_first(void)
+{
+	int waited = fault_waited;	/* the library's handler may be first */
+
+	raise_fault();
+	libc_defers = held_back(fault_sig, fault_seen);
+	fault_waited = waited;
+}
+
+static void
+t_static_fork_reset_fault(void)
+{
+	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+#ifdef SIGSYS
+	    SIGSYS,
+#endif
+#ifdef SIGTRAP
+	    SIGTRAP,
+#endif
+	};
+	struct sigaction sa;
+	int how, status;
+	size_t i;
+	pid_t pid;
+
+	free(malloc(100));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fault_handler;
+	atfork_child_does = raise_fault_first;
+	for (how = 0; how < 2; how++) {
+		if (how == 1)
+			obm_test_not_wiped();
+		for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+			fault_sig = sigs[i];
+			CHECK(sigaction(fault_sig, &sa, NULL) == 0);
+			obm_test_on_pthread_call(
+			    "pthread_mutex_init(&obm_mutexes[i].s.m)",
+			    raise_fault, 0);
+			pid = fork();
+			CHECK(pid >= 0);
+			if (pid == 0) {
+				alarm(10);
+				free(malloc(100));
+				_exit(!fault_seen ? 2 : libc_defers ? 77 :
+				    fault_waited);
+			}
+			obm_test_on_pthread_call(NULL, NULL, 0);
+			CHECK(waitpid(pid, &status, 0) == pid);
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+				skip(LIBC_DEFERS);
+			if (status != 0)
+				fprintf(stderr, "signal %d, case %d: child's "
+				    "status %#x\n", fault_sig, how,
+				    (unsigned)status);
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		}
+	}
+}
+
+/* Signals that cannot be blocked in the child: the mask stays as it was. */
+static void
+t_static_fork_mask_fails(void)
+{
+	sigset_t before, after;
+	int status;
+	pid_t pid;
+
+	free(malloc(100));
+	CHECK(sigemptyset(&before) == 0 && sigaddset(&before, SIGUSR2) == 0);
+	CHECK(sigprocmask(SIG_SETMASK, &before, NULL) == 0);
+	obm_test_on_pthread_call("pthread_sigmask", NULL, 1);
+	pid = fork();
+	CHECK(pid >= 0);
+	free(malloc(100));
+	CHECK(sigprocmask(SIG_SETMASK, NULL, &after) == 0);
+	CHECK(sigismember(&after, SIGUSR2) == 1);
+	CHECK(sigismember(&after, SIGUSR1) == 0);
+	if (pid == 0)
+		_exit(failures != 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A child made before the threads library is ready (OBM FIX #10, #21): no
+ * pthread call may be made there either.
+ */
+static void
+t_static_fork_threads_late(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(100));
+	obm_test_threads_late(1);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		free(malloc(100));
+		_exit(0);
+	}
+	obm_test_threads_late(0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * Where nothing was cleared, the library's handler clears the random state
+ * itself.  The word that tells a new child was part of that: a thread that
+ * allocated meanwhile took the child for a new one, and put it in order as
+ * well, under the first one's hands.  The hook runs just after the clearing,
+ * when the first pool is set up anew.
+ */
+static atomic_int other_got_in, second_resets;
+
+static void *
+allocates_meanwhile(void *arg)
+{
+	wait_for(&reset_goes_on, 2000);
+	obm_test_set_thread_pool(3);
+	free(malloc(100));
+	atomic_store(&other_got_in, 1);
+	return arg;
+}
+
+static void
+second_reset(void)
+{
+	atomic_fetch_add(&second_resets, 1);
+}
+
+static void
+gives_others_time(void)
+{
+	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
+	    second_reset, 0);
+	atomic_store(&reset_goes_on, 1);
+	wait_for(&other_got_in, 2000);
+}
+
+static void
+early_child_not_wiped(void)
+{
+	early_lost = obm_test_lost();
+	if (early_lost != 0)
+		return;
+	thread_then_reset(allocates_meanwhile,
+	    "obm_reset_pools", gives_others_time);
+}
+
+static void
+t_static_fork_not_wiped_threads(void)
+{
+	uintptr_t a[9];
+	pthread_t t, again;
+	pid_t pid;
+	int status, tries = 0;
+
+	free(malloc(10));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, and "
+		    "does not say that it can");
+	/* as in static_fork_during_reset */
+	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	obm_test_not_wiped();
+	atfork_child_does = early_child_not_wiped;
+again:
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		if (atomic_load(&allocated_early))
+			_exit(ALLOCATED_STATUS);
+		CHECK(atomic_load(&reset_goes_on));
+		pthread_join(forking_thread, NULL);
+		CHECK(atomic_load(&other_got_in));
+		CHECK(atomic_load(&second_resets) == 0);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		_exit(failures != 0);
+	}
+	alarm(30);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+#ifdef HAVE_RAW_FORK
+/*
+ * ... and so did any allocation in a child made past libc's fork(), and any
+ * fork() there: the thread that held the locks is not in the child.
+ */
+static void
+raw_fork_locked(int fork_first)
+{
+	pthread_t t;
+	pid_t pid, inner;
+	int status;
+
+	free(malloc(10));
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, which "
+		    "is how the library notices");
+	pid = fork();			/* an ordinary one leaves no trace */
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(pthread_create(&t, NULL, takes_pool_1, &pool_taken) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		obm_test_set_thread_pool(1);
+		if (!fork_first) {
+			free(malloc(100));
+			CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		}
+		inner = fork();
+		if (inner == 0) {
+			free(malloc(100));
+			_exit(0);
+		}
+		free(malloc(100));
+		CHECK(inner > 0 && waitpid(inner, &status, 0) == inner);
+		_exit(failures != 0);
+	}
+	alarm(20);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (status != 0 && raw_fork_breaks(0)) {
+		fprintf(stderr, RAW_FORK_BREAKS "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+#endif
+
+#ifdef HAVE_RAW_FORK
+static void
+t_static_raw_fork_locked(void)
+{
+	raw_fork_locked(0);
+}
+
+static void
+t_static_raw_fork_forks(void)
+{
+	raw_fork_locked(1);
+}
+#endif
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A signal that waited until such a child was put in order, and whose handler
+ * makes one more child past libc's fork() and returns in both: that one, new
+ * again, waited for ever for somebody else to put it in order.
+ */
+static volatile pid_t raw_forks_child;
+
+static void
+raw_forks(int sig)
+{
+	(void)sig;
+	raw_forks_child = raw_fork();
+	if (raw_forks_child == 0)
+		alarm(10);
+}
+
+/* not raise(): musl's sends to the thread that made this child, its parent */
+static void
+signal_usr2(void)
+{
+	kill(getpid(), SIGUSR2);
+}
+
+static void
+t_static_raw_fork_again(void)
+{
+	struct sigaction sa;
+	int status;
+	pid_t pid;
+
+	free(malloc(10));
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, which "
+		    "is how the library notices");
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = raw_forks;
+	CHECK(sigaction(SIGUSR2, &sa, NULL) == 0);
+	raw_forks_child = -1;
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		obm_test_on_pthread_call(
+		    "pthread_mutex_init(&obm_mutexes[i].s.m)", signal_usr2, 0);
+		free(malloc(100));
+		if (raw_forks_child == 0) {
+			free(malloc(100));
+			_exit(0);
+		}
+		CHECK(raw_forks_child > 0);
+		CHECK(waitpid(raw_forks_child, &status, 0) == raw_forks_child);
+		if (status != 0)
+			fprintf(stderr, "the child's child: status %#x\n",
+			    (unsigned)status);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (status != 0 && raw_fork_breaks(1))
+		skip(RAW_FORK_BREAKS);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A signal handler that makes such a child while malloc() seeds its pool's
+ * random generator, and returns in both: the child went on to put the parent's
+ * seed into the state that the kernel had cleared, and drew the same random
+ * bytes from then on.
+ */
+static void
+raw_forks_now(void)
+{
+	raw_forks_child = raw_fork();
+}
+
+static void
+t_static_raw_fork_random(void)
+{
+	uint32_t key[10], childs[10];
+	uintptr_t a[9];
+	void *p, *q;
+	int fd[2], status;
+
+	p = malloc(100);
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	CHECK(pipe(fd) == 0);
+	raw_forks_child = -1;
+	obm_test_spoil_random(2);
+	obm_test_on_pthread_call("pthread_mutex_unlock(&arc4random_mtx)",
+	    raw_forks_now, 0);
+	q = malloc(100);
+	if (raw_forks_child == 0)
+		alarm(10);
+	free(p);
+	free(q);
+	obm_test_pool_key(key);
+	if (raw_forks_child == 0)
+		_exit(write(fd[1], key, sizeof(key)) != (ssize_t)sizeof(key));
+	CHECK(raw_forks_child > 0);
+	close(fd[1]);
+	CHECK(read(fd[0], childs, sizeof(childs)) == (ssize_t)sizeof(childs));
+	CHECK(waitpid(raw_forks_child, &status, 0) == raw_forks_child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (memcmp(childs, key, sizeof(key)) == 0)
+		fprintf(stderr, "the child draws with its parent's key\n");
+	CHECK(memcmp(childs, key, sizeof(key)) != 0);
+}
+#endif
+
+/* End as a child did, whose message is on stderr already. */
+static void
+end_as(pid_t pid)
+{
+	int status;
+
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT)
+		abort();
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "the child died of signal %d\n",
+		    WTERMSIG(status));
+	_exit(3);
+}
+
+#ifdef MADV_DONTDUMP
+/*
+ * Where children must keep malloc_conceal()'s memory out of their core files
+ * again, they go through that pool's records in fork(): not if something has
+ * written over them.
+ */
+static volatile uint32_t *conceal_pool;
+
+static void
+spoil_conceal_pool(void)
+{
+	*conceal_pool ^= 1;
+}
+
+static void
+t_static_fork_corrupt_pool(void)
+{
+	pid_t pid;
+
+	CHECK(malloc_conceal(40) != NULL);
+	conceal_pool = obm_test_record(14, NULL);
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    spoil_conceal_pool, 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(0);
+	end_as(pid);
+}
+#endif
+
+/*
+ * OBM FIX (#70): a lock that could not be taken was taken for one that was:
+ * two threads then worked in one pool.  FreeBSD's pthread_mutex_lock()
+ * allocates at a lock's first use, and fails without memory.
+ */
+static void
+t_static_lock_fails(void)
+{
+	free(malloc(100));
+	obm_test_on_pthread_call("pthread_mutex_lock(m)", NULL, 1);
+	free(malloc(100));
+}
+
+static void
+t_static_random_lock_fails(void)
+{
+	uintptr_t a[9];
+	pid_t pid;
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {			/* no pool has random bytes here */
+		obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
+		    NULL, 1);
+		free(malloc(100));
+		_exit(0);
+	}
+	end_as(pid);
+}
+
+static void
+lock_init_fails(const char *call)
+{
+	pid_t pid;
+
+	free(malloc(100));
+	obm_test_on_pthread_call(call, NULL, 1);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(0);
+	obm_test_on_pthread_call(NULL, NULL, 0);
+	end_as(pid);
+}
+
+static void
+t_static_fork_lock_init_fails(void)
+{
+	lock_init_fails("pthread_mutex_init(&obm_mutexes[i].s.m)");
+}
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A child made so in a signal handler that interrupted malloc: its pool is
+ * half-way through a change, and must not be set up anew under it.
+ */
+static void
+t_static_raw_fork_in_malloc(void)
+{
+	pid_t pid;
+
+	free(malloc(100));
+	if (!obm_test_reservoir_wiped()) {
+		fprintf(stderr, "fork() called while malloc was active: cannot "
+		    "be noticed here\n");
+		abort();
+	}
+	obm_test_set_thread_pool(1);
+	obm_test_lock_pool();
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		obm_test_set_thread_pool(2);
+		free(malloc(100));
+		_exit(0);
+	}
+	end_as(pid);
+}
+#endif
+
+/*
+ * An allocation of the thread that is putting a new child in order (a signal
+ * handler's, if signals could not be blocked) is stopped: it would wait for
+ * its own thread, for ever.
+ */
+static void
+allocates(void)
+{
+	free(malloc(100));
+}
+
+static void
+allocates_at_reset(void)
+{
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    allocates, 0);
+}
+
+static void
+t_static_fork_settle_reentry(void)
+{
+	pid_t pid;
+
+	free(malloc(100));
+	if (!obm_test_reservoir_wiped()) {
+		fprintf(stderr, "recursive call: cannot happen here\n");
+		abort();	/* only the fork handler does it, as expected */
+	}
+	obm_test_on_pthread_call("pthread_sigmask", allocates_at_reset, 1);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		free(malloc(100));
+		_exit(0);
+	}
+	obm_test_on_pthread_call(NULL, NULL, 0);
+	end_as(pid);
+}
+
+/*
+ * An error in the random generator must end the program too, not a thread
+ * with a cancellation request pending (cancel_during_error).
+ */
+static void *
+cancelled_bad_random(void *arg)
+{
+	int i;
+
+	free(malloc(1));
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	obm_test_spoil_random(1);
+	for (i = 0; i < 100; i++)
+		spoil_sink = malloc(16);
+	return arg;
+}
+
+static void
+t_static_cancel_in_random(void)
+{
+	pthread_t t;
+
+	free(malloc(1));
+	CHECK(pthread_create(&t, NULL, cancelled_bad_random, NULL) == 0);
+	pthread_join(t, NULL);
+	fprintf(stderr, "the program goes on\n");
+}
+
+static void
+t_static_fork_random_init_fails(void)
+{
+	uintptr_t a[9];
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	lock_init_fails("pthread_mutex_init(&arc4random_mtx)");
+}
+
+/*
+ * OBM FIX (#71): a signal handler that allocates while this thread is in the
+ * process-wide generator, which takes a lock too, waited for that lock for
+ * ever, instead of the "recursive call" of the pools' locks.
+ */
+static unsigned other_pool[2];
+
+static void
+allocates_elsewhere(void)
+{
+	obm_test_set_thread_pool(other_pool[1]);
+	free(malloc(100));		/* needs a seed as well */
+}
+
+static void
+t_static_random_reentry(void)
+{
+	uintptr_t a[9];
+	int i, n, mine;
+	pid_t pid;
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	alarm(20);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(5);
+		/* not this thread's: GNU/Hurd's alarm() allocates */
+		mine = obm_test_thread_pool();
+		for (n = 0, i = 1; n < 2; i++)
+			if (i != mine)
+				other_pool[n++] = i;
+		obm_test_set_thread_pool(other_pool[0]);
+		obm_test_on_pthread_call(
+		    "pthread_mutex_unlock(&arc4random_mtx)",
+		    allocates_elsewhere, 0);
+		free(malloc(100));
+		_exit(0);
+	}
+	end_as(pid);
 }
 
 /*
@@ -5558,6 +10198,57 @@ static const struct test tests[] = {
 	{ "realloc_hint_no_leak", t_realloc_hint_no_leak, OPT("<<<<<<<"),
 	    E_OK, NULL },
 	{ "fork_handlers_allocate", t_fork_handlers_allocate, NULL, E_OK, NULL },
+	{ "fork_handler_forks",	t_fork_handler_forks,	NULL,	E_OK, NULL },
+	{ "fork_in_fork_handler", t_fork_in_fork_handler, NULL,	E_OK, NULL },
+	{ "fork_handlers_signals", t_fork_handlers_signals, NULL, E_OK, NULL },
+	{ "static_fork_early_threads", t_static_fork_early_threads, NULL, E_OK,
+	    NULL },
+	{ "static_fork_wait_no_sleep", t_static_fork_wait_no_sleep, NULL, E_OK,
+	    NULL },
+	{ "static_fork_early_pool", t_static_fork_early_pool, NULL, E_OK,
+	    NULL },
+	{ "static_fork_during_reset", t_static_fork_during_reset, NULL, E_OK,
+	    NULL },
+	{ "static_fork_reset_signal", t_static_fork_reset_signal, NULL, E_OK,
+	    NULL },
+	{ "static_fork_reset_signal_forks", t_static_fork_reset_signal_forks,
+	    NULL, E_OK, NULL },
+	{ "static_fork_reset_fault", t_static_fork_reset_fault, NULL, E_OK,
+	    NULL },
+	{ "static_fork_mask_fails", t_static_fork_mask_fails, NULL, E_OK, NULL },
+	{ "static_fork_threads_late", t_static_fork_threads_late, NULL, E_OK,
+	    NULL },
+	{ "static_fork_not_wiped_threads", t_static_fork_not_wiped_threads,
+	    NULL, E_OK, NULL },
+	{ "static_fork_early_child", t_static_fork_early_child, NULL, E_OK,
+	    NULL },
+	{ "static_fork_not_wiped", t_static_fork_not_wiped, NULL, E_OK, NULL },
+#ifdef HAVE_RAW_FORK
+	{ "static_raw_fork_locked", t_static_raw_fork_locked, NULL, E_OK,
+	    NULL },
+	{ "static_raw_fork_forks", t_static_raw_fork_forks, NULL, E_OK, NULL },
+	{ "static_raw_fork_again", t_static_raw_fork_again, NULL, E_OK, NULL },
+	{ "static_raw_fork_random", t_static_raw_fork_random, NULL, E_OK,
+	    NULL },
+#endif
+	{ "static_lock_fails",	t_static_lock_fails,	NULL,	E_ABORT,
+	    "cannot take a lock" },
+	{ "static_random_lock_fails", t_static_random_lock_fails, NULL,
+	    E_ABORT, "cannot take the random generator's lock" },
+	{ "static_fork_lock_init_fails", t_static_fork_lock_init_fails, NULL,
+	    E_ABORT, "cannot make a lock" },
+#ifdef HAVE_RAW_FORK
+	{ "static_raw_fork_in_malloc", t_static_raw_fork_in_malloc, NULL,
+	    E_ABORT, "fork() called while malloc was active" },
+#endif
+	{ "static_fork_settle_reentry", t_static_fork_settle_reentry, NULL,
+	    E_ABORT, "recursive call" },
+	{ "static_cancel_in_random", t_static_cancel_in_random, NULL, E_ABORT,
+	    "random generator's state modified" },
+	{ "static_fork_random_init_fails", t_static_fork_random_init_fails,
+	    NULL, E_ABORT, "cannot make the random generator's lock" },
+	{ "static_random_reentry", t_static_random_reentry, NULL, E_ABORT,
+	    "recursive call" },
 	{ "random_refills",	t_random_refills,	NULL,	E_OK, NULL },
 	{ "no_false_sharing",	t_no_false_sharing,	NULL,	E_OK, NULL },
 	{ "no_false_sharing_32", t_no_false_sharing,	OPT("++++"), E_OK, NULL },
@@ -5636,6 +10327,15 @@ static const struct test tests[] = {
 	{ "static_guard_fails",	t_static_guard_fails,	OPT("G"), E_OK, NULL },
 	{ "static_guard_fails_all", t_static_guard_fails, OPT("CFGJJU"), E_OK,
 	    NULL },
+	{ "static_release_ways", t_static_release_ways, OPT("jj"), E_OK, NULL },
+	{ "static_release_ways_C", t_static_release_ways, OPT("jjC"),
+	    E_OK, NULL },
+	{ "static_release_ways_CU", t_static_release_ways, OPT("jjCU"),
+	    E_OK, NULL },
+	{ "static_release_ways_CG", t_static_release_ways, OPT("jjCG"),
+	    E_OK, NULL },
+	{ "static_release_ways_CS", t_static_release_ways, OPT("CS"),
+	    E_OK, NULL },
 	{ "static_shrink_guard_fails", t_static_shrink_guard_fails, OPT("CG"),
 	    E_OK, NULL },
 	{ "static_shrink_guard_fails_G", t_static_shrink_guard_fails,
@@ -5669,9 +10369,83 @@ static const struct test tests[] = {
 	{ "static_thread_pool_range", t_static_thread_pool_range, NULL,
 	    E_ABORT, "bad pool index" },
 	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
+	{ "static_fork_random_order", t_static_fork_random_order, NULL, E_OK,
+	    NULL },
 	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
 	    E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
+	{ "static_generator_guarded", t_static_generator_guarded, NULL, E_OK,
+	    NULL },
+	{ "static_no_key_on_stack", t_static_no_key_on_stack, NULL, E_OK,
+	    NULL },
+	{ "static_data_limit",	t_static_data_limit,	NULL,	E_OK, NULL },
+	{ "static_stack_cut",	t_static_stack_cut,	NULL,	E_OK, NULL },
+	{ "static_table_nomem",	t_static_table_nomem,	NULL,	E_OK, NULL },
+	{ "static_chunk_info_nomem", t_static_chunk_info_nomem, NULL, E_OK,
+	    NULL, "GS" },
+	{ "static_fork_reset_nomem", t_static_fork_reset_nomem, NULL, E_OK,
+	    NULL },
+	{ "static_malloc0_lost_memory", t_static_malloc0_lost_memory, NULL,
+	    E_OK, NULL },
+	{ "realloc_freed_long_ago", t_realloc_freed_long_ago, NULL, E_ABORT,
+	    "realloc(): " },
+	{ "realloc_chunk_interior", t_realloc_chunk_interior, NULL, E_ABORT,
+	    "modified chunk-pointer" },
+	{ "realloc_zero_interior", t_realloc_zero_interior, NULL, E_ABORT,
+	    "modified chunk-pointer" },
+	{ "realloc_canary_chunk", t_realloc_canary_chunk, OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "realloc_canary_same_pages", t_realloc_canary_same_pages, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "realloc_canary_shrink", t_realloc_canary_shrink, OPT("CG"), E_ABORT,
+	    "canary corrupted" },
+	{ "calloc_usable_zero",	t_calloc_usable_zero,	NULL,	E_OK, NULL,
+	    "C" },
+	{ "realloc_shrink_recorded", t_realloc_shrink_recorded, NULL, E_OK,
+	    NULL },
+	{ "realloc_shrink_overflow", t_realloc_shrink_overflow, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "recallocarray_interior_copy", t_recallocarray_interior_copy,
+	    OPT("G"), E_ABORT, "bogus pointer" },
+	{ "realloc_shrink_recorded_C", t_realloc_shrink_recorded_C, OPT("C"),
+	    E_OK, NULL },
+	{ "recallocarray_same_canary", t_recalloc_same_canary, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "recallocarray_same_canary_large", t_recalloc_same_canary_large,
+	    OPT("C"), E_ABORT, "canary corrupted" },
+	{ "shifted_C",		t_shifted_C,		OPT("C"), E_OK, NULL },
+	{ "shifted_CGJ",	t_shifted_C,		OPT("CGJ"), E_OK,
+	    NULL },
+	{ "shifted_overflow",	t_shifted_overflow,	OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "shifted_overflow_realloc", t_shifted_overflow_realloc, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "shifted_overflow_last", t_shifted_overflow_last, OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "static_random_spoiled", t_static_random_spoiled, NULL, E_ABORT,
+	    "random state modified" },
+	{ "static_generator_spoiled", t_static_generator_spoiled, NULL,
+	    E_ABORT, "random generator's state modified" },
+#if defined(HAVE_NOT_DUMPED) || defined(HAVE_CORE_FILE)
+	{ "static_secrets_nodump", t_static_secrets_nodump, NULL, E_OK, NULL },
+#endif
+#ifdef HAVE_FORK_NODUMP
+	{ "static_fork_nodump",	t_static_fork_nodump,	NULL,	E_OK, NULL },
+#endif
+#ifdef HAVE_RAW_FORK_NODUMP
+	{ "static_raw_fork_nodump", t_static_raw_fork_nodump, NULL, E_OK,
+	    NULL },
+#endif
+#ifdef MADV_DONTDUMP
+	{ "static_fork_corrupt_pool", t_static_fork_corrupt_pool, NULL,
+	    E_ABORT, "internal struct corrupt" },
+#endif
+	{ "static_setid_env",	t_static_setid_env,	NULL,	E_OK, NULL },
+	{ "static_setid_env_empty", t_static_setid_env_empty, NULL, E_OK, NULL },
+#if !OBM_HAVE_ISSETUGID && OBM_HAVE_GETAUXVAL
+	{ "static_no_at_secure", t_static_no_at_secure, NULL,	E_OK, NULL },
+#endif
+	{ "static_setid_errno",	t_static_setid_errno,	NULL,	E_OK, NULL },
 	{ "library_sealed",	t_library_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },
 	{ "static_fork_no_seal", t_static_fork_no_seal, NULL,	E_OK, NULL },
@@ -5695,8 +10469,43 @@ static const struct test tests[] = {
 	    "bad pool index" },
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
+	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
+	{ "error_long_name",	t_error_long_name,	NULL,	E_OK, NULL },
+	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
+	{ "static_error_without_abort", t_static_error_without_abort, NULL,
+	    E_OK, NULL },
+	{ "static_error_no_sigtimedwait", t_static_error_no_sigtimedwait, NULL,
+	    E_OK, NULL },
+	{ "static_error_asks_little", t_static_error_asks_little, NULL, E_OK,
+	    NULL },
+	{ "static_error_waited_asks", t_static_error_waited_asks, NULL, E_OK,
+	    NULL },
+	{ "static_error_slow_write", t_static_error_slow_write, NULL, E_OK,
+	    NULL },
+	{ "static_error_coarse_clock", t_static_error_coarse_clock, NULL, E_OK,
+	    NULL },
+	{ "static_random_error_ends", t_static_random_error_ends, NULL, E_OK,
+	    NULL },
+	{ "static_no_entropy", t_static_no_entropy, NULL, E_OK, NULL },
+#ifdef HAVE_RAW_FORK
+	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
+	    E_OK, NULL },
+#endif
+#ifdef CLONE_NEWPID
+	{ "error_ends_pid1",	t_error_ends_pid1,	NULL,	E_OK, NULL },
+	{ "static_old_abort_ends_pid1", t_static_old_abort_ends_pid1, NULL,
+	    E_OK, NULL },
+	{ "static_abort_refused_pid1", t_static_abort_refused_pid1, NULL, E_OK,
+	    NULL },
+#endif
+	{ "static_abort_at_once", t_static_abort_at_once, NULL, E_OK, NULL },
+	{ "static_abort_refused", t_static_abort_refused, NULL, E_OK, NULL },
+	{ "static_abort_refused_thread", t_static_abort_refused_thread, NULL,
+	    E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,
 	    "double free" },
+	{ "cancel_during_error_handler", t_cancel_during_error_handler, NULL,
+	    E_OK, NULL },
 	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
 	    "alignment" },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },
@@ -5737,6 +10546,7 @@ has_msg(const char *out, const char *want, pid_t pid)
 static int
 run_one(const char *self, const struct test *t)
 {
+	int out_of_time = 0;
 	int pfd[2], status, ok;
 	char out[8192];
 	size_t len = 0;
@@ -5814,41 +10624,52 @@ run_one(const char *self, const struct test *t)
 	 * dynamic linker's lock, with every signal blocked, so its alarm()
 	 * never fired, hung make test for 71 minutes).  So once the test has
 	 * ended, or the deadline has passed (its own alarm() did not end it),
-	 * the whole group is killed.
+	 * the whole group is killed.  Not even that ends a process whose
+	 * system call crashed in the kernel: half a minute later the next test
+	 * goes on without it.
 	 */
 	{
 		struct pollfd pf;
-		time_t start = time(NULL);
+		time_t start = time(NULL), killed_at = 0;
 		long limit = 30 + (base_opts[0] != '\0' ?
 		    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
-		int reaped = 0, killed = 0;
+		int reaped = 0, killed = 0, eof = 0;
 		char junk[512];
 
 		pf.fd = pfd[0];
 		pf.events = POLLIN;
-		for (;;) {
-			if (poll(&pf, 1, 1000) > 0) {
+		while (!eof || !reaped) {
+			if (eof)
+				usleep(10000);
+			else if (poll(&pf, 1, 1000) > 0) {
 				if (len < sizeof(out) - 1)
 					n = read(pfd[0], out + len,
 					    sizeof(out) - 1 - len);
 				else
 					n = read(pfd[0], junk, sizeof(junk));
 				if (n <= 0)
-					break;		/* EOF */
-				if (len < sizeof(out) - 1)
+					eof = 1;
+				else if (len < sizeof(out) - 1)
 					len += (size_t)n;
 			}
 			if (!reaped && waitpid(pid, &status, WNOHANG) == pid)
 				reaped = 1;
 			if (!killed && (reaped || time(NULL) - start > limit)) {
 				killed = 1;
+				killed_at = time(NULL);
+				out_of_time = !reaped;
 				if (kill(-pid, SIGKILL) == 0 && reaped)
 					printf("%-24s note: killed processes "
 					    "it left behind\n", t->name);
 			}
+			if (killed && time(NULL) - killed_at > 30) {
+				printf("%-24s note: SIGKILL did not end all of it: "
+				    "see the kernel's messages\n", t->name);
+				if (!reaped)
+					status = SIGKILL;
+				break;
+			}
 		}
-		if (!reaped)
-			waitpid(pid, &status, 0);
 	}
 	out[len] = '\0';
 	close(pfd[0]);
@@ -5876,8 +10697,9 @@ run_one(const char *self, const struct test *t)
 	if (!ok) {
 		if (WIFSIGNALED(status))
 			printf("    killed by signal %d%s\n", WTERMSIG(status),
-			    WTERMSIG(status) == SIGALRM ? " (out of time: on a "
-			    "slow or busy machine, run this test alone)" : "");
+			    WTERMSIG(status) == SIGALRM || out_of_time ?
+			    " (out of time: on a slow or busy machine, run "
+			    "this test alone)" : "");
 		else
 			printf("    exit status %d\n", WEXITSTATUS(status));
 		if (len > 0)
@@ -5885,6 +10707,39 @@ run_one(const char *self, const struct test *t)
 			    out);
 	}
 	return ok;
+}
+
+/*
+ * For static_setid_env: start this program again with OBSDMALLOC_OPTIONS in
+ * its environment twice, which then prints them.
+ */
+static int
+print_env_twice(char *argv[])
+{
+	extern char **environ;
+	static char *env[4096];
+	int i, n = 0, twice = 0;
+
+	free(malloc(1));
+	for (i = 0; environ[i] != NULL; i++) {
+		if (n == sizeof(env) / sizeof(env[0]) - 2)
+			return 3;	/* no room: never start this for ever */
+		env[n] = environ[i];
+		if (strncmp(environ[i], "OBSDMALLOC_OPTIONS=", 19) == 0 &&
+		    twice++ == 0)	/* it may be empty by now */
+			env[n] = (char *)"OBSDMALLOC_OPTIONS=cfgujm";
+		n++;
+	}
+	if (twice == 1) {
+		env[n++] = (char *)"OBSDMALLOC_OPTIONS=second";
+		env[n] = NULL;
+		execve(argv[0], argv, env);
+		return 3;
+	}
+	for (i = 0; environ[i] != NULL; i++)
+		if (strncmp(environ[i], "OBSDMALLOC_OPTIONS=", 19) == 0)
+			puts(environ[i]);
+	return 0;
 }
 
 int
@@ -5902,6 +10757,8 @@ main(int argc, char *argv[])
 	if (argc == 2 && strcmp(argv[1], "--options") == 0) {
 		long o[10];
 
+		if (getenv("OBM_TEST_PRINT_ENV") != NULL)
+			return print_env_twice(argv);
 		if (getenv("OBM_TEST_PRINT_OWN") != NULL) {
 			puts(own_data_sealed() ? "sealed" : "open");
 			return 0;
@@ -5920,9 +10777,15 @@ main(int argc, char *argv[])
 	if (argc == 2) {
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
-				/* core dumps from expected aborts are noise */
-				if (strcmp(argv[1], "conceal_nodump") != 0)
-					no_core();	/* it may need one */
+				/*
+				 * Core dumps from expected aborts are noise,
+				 * but these tests may need one.
+				 */
+				if (strcmp(argv[1], "conceal_nodump") != 0 &&
+				    strcmp(argv[1], "static_secrets_nodump") !=
+				    0 && strcmp(argv[1],
+				    "static_raw_fork_nodump") != 0)
+					no_core();
 				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
 				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
 				tests[i].fn();
@@ -5932,6 +10795,8 @@ main(int argc, char *argv[])
 		return 2;
 	}
 
+	/* each result at once, in a log too: a hang shows its test */
+	(void)setvbuf(stdout, NULL, _IOLBF, 0);
 	if (getenv("OBM_TEST_OPTIONS") != NULL)
 		snprintf(base_opts, sizeof(base_opts), "%s",
 		    getenv("OBM_TEST_OPTIONS"));

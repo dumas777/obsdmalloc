@@ -12,8 +12,10 @@ core
 /tests/conf_test
 /tests/pagesize_test
 /tests/spawn_test
+/tests/own_names
 /tests/spawn_control
 /tests/arc4_fork_control
+/tests/fork_handler_control
 /tests/bench
 /tests/cxx_test
 /tests/fuzz_ops
@@ -59,3 +61,4 @@ __pycache__/
 # debug info clang writes beside Mach-O programs (Darwin)
 *.dSYM/
 /tests/entry_marks
+*.noaslr

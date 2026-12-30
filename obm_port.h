@@ -97,6 +97,12 @@
 #ifndef OBM_HAVE_ARC4RANDOM
 #define OBM_HAVE_ARC4RANDOM	0	/* arc4random(3) in the C library */
 #endif
+#ifndef OBM_HAVE_SEND
+#define OBM_HAVE_SEND		0	/* send(2) with MSG_DONTWAIT, in libc */
+#endif
+#ifndef OBM_HAVE_SIGTIMEDWAIT
+#define OBM_HAVE_SIGTIMEDWAIT	0	/* sigtimedwait(2): not Darwin */
+#endif
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
 #endif
@@ -149,10 +155,12 @@
 #include <dlfcn.h>			/* the program's malloc_options */
 #endif
 #endif
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -164,6 +172,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
 #endif
@@ -210,6 +219,16 @@ int main(void)
 	arc4random_buf(&x, sizeof(x));
 	return (int)((x ^ arc4random()) & arc4random_uniform(2));
 }
+#elif defined(OBM_PROBE_SEND)
+int main(void) { return send(2, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0; }
+#elif defined(OBM_PROBE_SIGTIMEDWAIT)
+int main(void)
+{
+	struct timespec none = { 0, 0 };
+	sigset_t set;
+
+	return sigemptyset(&set) == 0 && sigtimedwait(&set, NULL, &none) == -1;
+}
 #elif defined(OBM_PROBE_SBRK)
 int main(void) { return sbrk(0) == (void *)-1; }
 #elif defined(OBM_PROBE_DL_ITERATE_PHDR)
@@ -254,6 +273,22 @@ int main(void) { return 0; }
 #else
 #define OBM_THREADS_LATE	0
 #endif
+#endif
+
+/*
+ * Solaris 11.4's send(2) waits for room in a full local socket, MSG_DONTWAIT or
+ * not (measured; with TCP it does not).  A quirk that no build can see, so by
+ * name, and also decided before the system is forgotten.  Its poll(2) nearly
+ * always says of a socket in part full that there is room; where it does not,
+ * the message is lost.
+ *
+ * Darwin's (measured on PureDarwin 26.5) waits there as well; only a flag that
+ * its headers keep for the kernel helps.  Its poll(2) says that there is room
+ * from 2048 bytes on, and a write() of a message does not wait then.
+ */
+#if defined(__sun) || defined(__APPLE__)
+#undef OBM_HAVE_SEND
+#define OBM_HAVE_SEND		0
 #endif
 
 /*
@@ -374,13 +409,87 @@ extern mach_port_t	mach_task_self_;
  * the first time the thread touches it, which from inside malloc recursed
  * until the stack ran out (the first allocation of every new thread).
  * Its per-thread variables then live in pthread keys: thread-specific
- * data is kept in the thread's own structure, never allocated.  See
- * OBM_THREAD_VAR in obsdmalloc.c.
+ * data is kept in the thread's own structure, never allocated.  Works
+ * elsewhere too (-DOBM_TSD_KEYS=1), to test it.
  */
-#if OBM_MALLOC_ZONE
-#define OBM_TSD_KEYS		1
+#ifndef OBM_TSD_KEYS
+#define OBM_TSD_KEYS		OBM_MALLOC_ZONE
+#endif
+
+/*
+ * Per-thread variables: OBM_THREAD_VAR(type, name) at file scope, read
+ * with obm_tget(name) and written with obm_tset(name, value).  They are
+ * _Thread_local, or one pthread key each where that would allocate
+ * (OBM_TSD_KEYS, above); a key holds a word, so the type must
+ * fit in one.  Keys are made on first use, from whichever thread gets
+ * there first.
+ *
+ * Without a lock: the first use may come while the threads library is
+ * not ready (obm_threads_ready(), OBM FIX #21), when no lock may be taken
+ * (static_self_allocs).  Each racing thread makes a key; the one that
+ * claims the slot (made: 0 -> 1) publishes it (made = 2), the others
+ * delete theirs and wait for that one store.
+ */
+#if OBM_TSD_KEYS
+static __attribute__((__unused__)) void
+obm_tsd_make(pthread_key_t *key, atomic_int *made)
+{
+	static const char msg[] = "obsdmalloc: pthread_key_create failed\n";
+	pthread_key_t k;
+	int expect = 0;
+
+	if (pthread_key_create(&k, NULL) != 0) {
+		/* nothing else can report it: that needs these */
+		(void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+		abort();
+	}
+	if (atomic_compare_exchange_strong_explicit(made, &expect, 1,
+	    memory_order_acq_rel, memory_order_acquire)) {
+		*key = k;
+		atomic_store_explicit(made, 2, memory_order_release);
+		return;
+	}
+	(void)pthread_key_delete(k);
+	while (atomic_load_explicit(made, memory_order_acquire) != 2)
+		sched_yield();
+}
+
+static inline uintptr_t
+obm_tsd_get(pthread_key_t *key, atomic_int *made)
+{
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
+		obm_tsd_make(key, made);
+	return (uintptr_t)pthread_getspecific(*key);
+}
+
+static inline void
+obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
+{
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
+		obm_tsd_make(key, made);
+	(void)pthread_setspecific(*key, (void *)v);
+}
+
+#define OBM_THREAD_VAR(type, name)					\
+	static pthread_key_t name##_key;				\
+	static atomic_int name##_made;					\
+	static inline type						\
+	name##_get(void)						\
+	{								\
+		return (type)obm_tsd_get(&name##_key, &name##_made);	\
+	}								\
+	static inline void						\
+	name##_set(type v)						\
+	{								\
+		obm_tsd_set(&name##_key, &name##_made, (uintptr_t)v);	\
+	}								\
+	_Static_assert(sizeof(type) <= sizeof(uintptr_t), #name)
+#define obm_tget(name)		name##_get()
+#define obm_tset(name, v)	name##_set(v)
 #else
-#define OBM_TSD_KEYS		0
+#define OBM_THREAD_VAR(type, name)	static OBM_TLS type name
+#define obm_tget(name)		(name)
+#define obm_tset(name, v)	((void)((name) = (v)))
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -502,6 +611,20 @@ struct {								\
 /* ------------------------------------------------------------------ */
 
 /*
+ * OBM FIX (#74): MADV_DONTDUMP again in fork children?  Linux' inherit it.
+ * Solaris 11.4's do not (measured), and no header says so: everywhere else
+ * the child marks again what must stay out of core dumps.  Test builds do so
+ * on Linux too.
+ */
+#ifndef OBM_NODUMP_AGAIN
+#if defined(MADV_DONTDUMP) && (!defined(__linux__) || defined(OBM_TEST_HOOKS))
+#define OBM_NODUMP_AGAIN	1
+#else
+#define OBM_NODUMP_AGAIN	0
+#endif
+#endif
+
+/*
  * MAP_CONCEAL marks the pool used by malloc_conceal(): keep it out of
  * core dumps.  The allocator also recognises that pool by a non-zero
  * mmap flag (memory freed there is always cleared), so it must be
@@ -510,7 +633,7 @@ struct {								\
  *   itself does this.
  *   Otherwise OBM_MAP_CONCEAL is a private bit that obm_mmap() strips
  *   before calling mmap(2), and turns into madvise(MADV_DONTDUMP) where
- *   that exists (Linux).  Without either, concealed memory may appear in
+ *   that exists (Linux, Solaris).  Without either, concealed memory may appear in
  *   core dumps.  The bit must differ from every flag the allocator passes.
  */
 #if defined(MAP_CONCEAL)
@@ -629,21 +752,57 @@ OBM_HIDDEN pthread_t	obm_test_pthread_self(void);
  * while the stand-in is still setting the threads library up (aborts).
  * MidnightBSD's libthr starts its setup again on any such call.
  */
-OBM_HIDDEN void		obm_test_pthread_call(const char *);
+OBM_HIDDEN int		obm_test_pthread_call(const char *);
 /* NetBSD's <pthread.h> makes macros of these itself */
+#undef pthread_mutex_init
 #undef pthread_mutex_lock
 #undef pthread_mutex_unlock
 #undef pthread_setcancelstate
+#undef pthread_sigmask
+/* the first three fail with what obm_test_pthread_call() returns, if not 0 */
+#define pthread_sigmask(h, s, o)	\
+	(obm_test_pthread_call("pthread_sigmask") != 0 ? ENOMEM : \
+	    pthread_sigmask(h, s, o))
+#define pthread_mutex_init(m, a)	\
+	(obm_test_pthread_call("pthread_mutex_init(" #m ")") != 0 ? ENOMEM : \
+	    pthread_mutex_init(m, a))
 #define pthread_mutex_lock(m)	\
-	(obm_test_pthread_call("pthread_mutex_lock"), pthread_mutex_lock(m))
+	(obm_test_pthread_call("pthread_mutex_lock(" #m ")") != 0 ? ENOMEM : \
+	    pthread_mutex_lock(m))
 #define pthread_mutex_unlock(m)	\
-	(obm_test_pthread_call("pthread_mutex_unlock"), \
+	((void)obm_test_pthread_call("pthread_mutex_unlock(" #m ")"), \
 	    pthread_mutex_unlock(m))
 #define pthread_setcancelstate(s, o)	\
 	(obm_test_pthread_call("pthread_setcancelstate"), \
 	    pthread_setcancelstate(s, o))
 #define pthread_atfork(p, a, c)	\
 	(obm_test_pthread_call("pthread_atfork"), pthread_atfork(p, a, c))
+/* this fails as it does in a sandbox that refuses it; so does obm_raise() */
+#define kill(p, s)	\
+	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
+#undef sigaction
+#define sigaction(s, a, o)	\
+	(obm_test_pthread_call("sigaction") != 0 ? (errno = EPERM, -1) : \
+	    sigaction(s, a, o))
+#undef sigpending
+#define sigpending(s)	\
+	(obm_test_pthread_call("sigpending") != 0 ? (errno = EPERM, -1) : \
+	    sigpending(s))
+/* refused as well, every time, once obm_test_no_sleep() was called */
+OBM_HIDDEN extern int	obm_sleep_refused;
+#define nanosleep(t, r)	\
+	(obm_sleep_refused ? (errno = EPERM, -1) : nanosleep(t, r))
+/* a clock that goes on by so many ns each time: obm_test_clock(); -1: not */
+OBM_HIDDEN extern long	obm_clock_step;
+OBM_HIDDEN int		obm_test_time(struct timespec *);
+#undef clock_gettime
+#define clock_gettime(c, t)	\
+	(obm_clock_step >= 0 ? obm_test_time(t) : clock_gettime(c, t))
+/* 1: not reached any more; 2: as in glibc before 2.41: obm_test_no_abort() */
+OBM_HIDDEN extern int	obm_abort_exits;
+OBM_HIDDEN void		obm_test_old_abort(void) __attribute__((__noreturn__));
+#define abort()		(obm_abort_exits == 1 ? _exit(9) :	\
+	    obm_abort_exits == 2 ? obm_test_old_abort() : abort())
 #else
 #define OBM_PTHREAD_SELF()	pthread_self()
 #endif
@@ -656,8 +815,17 @@ OBM_HIDDEN void		obm_test_pthread_call(const char *);
  * second thread can exist.  Asking on every lock set obm_in_self around
  * each call, and a signal handler that allocated in that moment took no
  * lock while other threads ran (found by review).
+ *
+ * Not _Thread_local where that allocates (OBM_TSD_KEYS): only the test builds
+ * have it there.  A thread's first look at it was in the fork hooks, with every
+ * pool locked, and waited for itself.  One thread is all there is by then.
  */
-extern OBM_TLS int	obm_in_self OBM_HIDDEN;	/* in pthread_self() */
+#if OBM_TSD_KEYS
+#define OBM_SELF_TLS
+#else
+#define OBM_SELF_TLS		OBM_TLS
+#endif
+extern OBM_SELF_TLS int obm_in_self OBM_HIDDEN;	/* in pthread_self() */
 extern _Atomic int	obm_threads_up OBM_HIDDEN;
 #endif
 
@@ -682,6 +850,79 @@ obm_threads_ready(void)
 	return 1;
 #endif
 }
+
+/*
+ * Before the threads library is ready, open(2), read(2), write(2) and close(2)
+ * are made as system calls: see obm_open().
+ */
+#if OBM_THREADS_LATE && defined(SYS_openat) && defined(SYS_read) && \
+    defined(SYS_write) && defined(SYS_close)
+#define OBM_RAW_IO	(!obm_threads_ready())
+#else
+#define OBM_RAW_IO	0
+#endif
+
+static inline ssize_t
+obm_write(int fd, const void *buf, size_t len)
+{
+#if OBM_THREADS_LATE && defined(SYS_write)
+	if (OBM_RAW_IO)
+		return (ssize_t)syscall(SYS_write, fd, buf, len);
+#endif
+	return write(fd, buf, len);
+}
+
+/* Disable cancellation; returns what to pass to obm_restore_cancel(). */
+static inline int
+obm_disable_cancel(void)
+{
+	int old = -1;
+
+	if (obm_threads_ready())
+		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+	return old;
+}
+
+static inline void
+obm_restore_cancel(int old)
+{
+	if (old != -1)
+		(void)pthread_setcancelstate(old, NULL);
+}
+
+/* what a fault or, in a sandbox, a refused system call raises */
+static const int obm_fault_signals[] = {
+	SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+#ifdef SIGSYS
+	SIGSYS,
+#endif
+#ifdef SIGTRAP
+	SIGTRAP,
+#endif
+};
+#define OBM_FAULT_SIGNALS						\
+	(sizeof(obm_fault_signals) / sizeof(obm_fault_signals[0]))
+
+/*
+ * Every signal but those.  The kernel ends the process at once if one of these
+ * is blocked, and a sandbox may do system calls for its program in a SIGSYS
+ * handler.
+ */
+static inline void
+obm_most_signals(sigset_t *set)
+{
+	size_t i;
+
+	(void)sigfillset(set);
+	for (i = 0; i < OBM_FAULT_SIGNALS; i++)
+		(void)sigdelset(set, obm_fault_signals[i]);
+}
+
+/*
+ * The end of the program after an error, with its message, if there is one.
+ * In obm_random.c, for the same reason as obm_in_self: both files use it.
+ */
+OBM_HIDDEN void	obm_abort(const char *, size_t) __attribute__((__noreturn__));
 
 /*
  * Data that different threads write (each pool's mutex and descriptor)
@@ -771,6 +1012,13 @@ obm_arc4random_uniform(uint32_t upper_bound)
 }
 
 /* libc's arc4random handles fork itself */
+static inline void *
+obm_random_area(size_t *len)
+{
+	*len = 0;
+	return NULL;
+}
+
 static inline void
 obm_random_forked(void)
 {
@@ -781,6 +1029,7 @@ OBM_HIDDEN void		obm_arc4random_buf(void *, size_t);
 OBM_HIDDEN uint32_t	obm_arc4random_uniform(uint32_t);
 /* called from the allocator's fork handler, in the child */
 OBM_HIDDEN void		obm_random_forked(void);
+OBM_HIDDEN void		*obm_random_area(size_t *);
 #endif
 
 #endif /* OBM_PORT_H */

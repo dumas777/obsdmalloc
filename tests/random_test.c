@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "../obm_port.h"
+#include "no_core.h"
 #include "raw_fork.h"
 
 static int failures;
@@ -196,6 +197,49 @@ t_threads(void)
 	result("random_threads", 1);
 }
 
+#if !OBM_SYSTEM_ARC4RANDOM
+/*
+ * OBM FIX (#52): the count of buffered bytes says where to read and clear;
+ * overwritten, it must stop the program, whichever call comes next.
+ */
+static void
+t_count_modified(void)
+{
+	int which, status, ok = 1;
+	pid_t pid;
+
+	for (which = 0; which < 2; which++) {
+		(void)obm_arc4random();
+		pid = fork();
+		if (pid == 0) {
+			size_t *have, len, pg = (size_t)sysconf(_SC_PAGESIZE);
+			char buf[8];
+
+			no_core();
+			(void)obm_arc4random();
+			have = (size_t *)((char *)obm_random_area(&len) + pg);
+			if (*have == 0 || *have > 4096)
+				_exit(3);	/* not the count */
+			*have = (size_t)1 << 20;
+			if (close(2) != 0)
+				_exit(3);
+			if (which == 0)
+				(void)obm_arc4random();
+			else
+				obm_arc4random_buf(buf, sizeof(buf));
+			_exit(0);
+		}
+		if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "call %d: status 0x%x\n", which,
+			    status);
+			ok = 0;
+		}
+	}
+	result("random_count_modified", ok);
+}
+#endif
+
 int
 main(void)
 {
@@ -207,5 +251,8 @@ main(void)
 	t_reseed();
 	t_fork();
 	t_threads();
+#if !OBM_SYSTEM_ARC4RANDOM
+	t_count_modified();
+#endif
 	return failures != 0;
 }
