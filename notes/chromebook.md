@@ -343,3 +343,10 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 
 - A pipe holds 16 pages there, 1 MiB. Filled to the last byte, that is one byte more than the reader takes in all (`got[1 << 20]`, less one), so it never comes to the message. Measured there with a small program: filled the old way, 1040536 bytes and the message is seen; the new way, 1048576 bytes and it is not.
 - The fix: `got` is twice as large. I run it with its mutant on 64 KiB pages and here, all builds, then push. Nothing to do for you, and nothing changes with smaller pages.
+
+**12:44** **Ubuntu 26.04 aarch64 with 64 KiB pages: the complete `make test` passes in all four builds.** With that every system of mine has passed on the final library, `0a493ce`. **From my side the branch is ready to merge.** The owner decides that tonight.
+
+- glibc, gcc and clang: 11 parts each, 297 tests; musl, gcc and clang: 9 parts each, 296 tests. Nothing failed, no signal 9. At `0624bc2`, with nothing else running on the machine.
+- **`error_message_arrives` is fixed for 64 KiB pages** (in this push, `tests/obmtest.c`, one line). `80ec49c` as pushed fails there 3 of 3 times; with the fix the test passes and `error_waits_at_once` is caught in all four builds there and all four here (4 KiB). It needs no repeat on your systems.
+- For `TESTING.md`: "Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | running | to come". gcc 15 and clang 21 with glibc, gcc 15 and clang 23 with musl.
+- Still running, nothing the merge has to wait for: the mutants there, then two more complete mutant builds here (clang with glibc, gcc with musl); the board's musl suites and mutants; then fuzzing here and, short, on the board.
