@@ -172,6 +172,8 @@ void		obm_test_stack_cut(uintptr_t *, uintptr_t here, uintptr_t gap);
 void		obm_test_on_pthread_call(const char *fn, void (*f)(void),
 		    int fails);
 #pragma weak obm_test_on_pthread_call
+void		obm_test_threads_late(int);
+#pragma weak obm_test_threads_late
 /* Also hidden: the pools a fork child has set aside (bit n: pool n). */
 uint32_t	obm_test_lost(void);
 #pragma weak obm_test_lost
@@ -6608,7 +6610,7 @@ t_static_fork_not_wiped(void)
  * one of them may put the allocator in order, and the other waits until that
  * is done.  It took a pool that was then set up anew under it.
  */
-static atomic_int first_is_in, second_is_done;
+static atomic_int first_is_in, first_is_done, second_is_done;
 static uint32_t second_lost;
 
 static void
@@ -6629,6 +6631,7 @@ first_in_child(void *arg)
 	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
 	    first_is_there, 0);
 	free(malloc(100));
+	atomic_store(&first_is_done, 1);
 	return arg;
 }
 
@@ -6648,7 +6651,9 @@ second_in_child(void *arg)
 	second_lost = obm_test_lost();
 	obm_test_mark_busy(1);		/* at work in there */
 	atomic_store(&second_is_done, 1);
-	usleep(20000);
+	/* until the first has done all it does; not for a fixed time */
+	for (i = 0; i < 1000 && !atomic_load(&first_is_done); i++)
+		usleep(2000);
 	obm_test_mark_busy(0);
 	for (i = 0; p != NULL && i < 100; i++)
 		if (p[i] != 0x3c)
@@ -6716,6 +6721,333 @@ t_static_fork_early_threads(void)
 		_exit(failures != 0);
 	}
 	alarm(20);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+/*
+ * A thread of the new child that calls fork() while another one puts the
+ * child in order: that one had cleared the marks of the pools that were in
+ * use at the first fork(), and not yet set these up anew.  So the grandchild
+ * took them for good.  The hook runs after the pools' locks are made.
+ */
+static atomic_int reset_goes_on, grandchild_done;
+static int grandchild_status;
+
+static void
+wait_for_grandchild(void)
+{
+	int i;
+
+	atomic_store(&reset_goes_on, 1);
+	for (i = 0; i < 1000 && !atomic_load(&grandchild_done); i++)
+		usleep(2000);
+}
+
+static void *
+forks_meanwhile(void *arg)
+{
+	pid_t pid;
+	int i;
+
+	for (i = 0; i < 1000 && !atomic_load(&reset_goes_on); i++)
+		usleep(2000);
+	pid = fork();
+	if (pid == 0) {
+		alarm(10);
+		obm_test_on_pthread_call(NULL, NULL, 0);
+		free(malloc(100));
+		_exit(!atomic_load(&reset_goes_on) ? 78 :
+		    obm_test_lost() == (uint32_t)1 << 1 ? 0 : 79);
+	}
+	if (pid < 0 || waitpid(pid, &grandchild_status, 0) != pid)
+		grandchild_status = -1;
+	atomic_store(&grandchild_done, 1);
+	return arg;
+}
+
+static pthread_t forking_thread;
+
+static void
+early_child_forks(void)
+{
+	early_lost = obm_test_lost();
+	if (early_lost != 0)
+		return;
+	alarm(20);
+	if (pthread_create(&forking_thread, NULL, forks_meanwhile, NULL) != 0)
+		_exit(3);
+	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
+	    wait_for_grandchild, 0);
+}
+
+static void
+t_static_fork_during_reset(void)
+{
+	pthread_t t, again;
+	uintptr_t a[9];
+	pid_t pid;
+	int status;
+
+	free(malloc(10));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	/* its stack is used again in the child, without an allocation */
+	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	atfork_child_does = early_child_forks;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		pthread_join(forking_thread, NULL);
+		if (WIFEXITED(grandchild_status) &&
+		    WEXITSTATUS(grandchild_status) == 78)
+			_exit(78);
+		if (grandchild_status != 0)
+			fprintf(stderr, "grandchild's status %#x: a pool in "
+			    "use at the first fork() counts as good\n",
+			    (unsigned)grandchild_status);
+		CHECK(grandchild_status == 0);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		_exit(failures != 0);
+	}
+	alarm(30);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		fprintf(stderr, "the library's fork handler runs first here\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 78) {
+		fprintf(stderr, "pthread_create() allocates here, so that the "
+		    "child is in order before another thread runs\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	leave_pool_taken(failures != 0);
+}
+
+/*
+ * A signal that reaches the new child while it is put in order: a handler that
+ * allocates, or forks, was stopped with "recursive call", though the program
+ * had interrupted no malloc.  0 and 1: in a child whose memory the kernel has
+ * cleared where it can, 2 and 3: where it promised to and did not; 1 and 3 are
+ * for a handler that forks.
+ */
+static volatile sig_atomic_t usr1_forks, usr1_seen, usr1_too_early;
+
+static void
+allocates_or_forks(int sig)
+{
+	int saved = errno, status;
+	pid_t pid;
+
+	(void)sig;
+	free(malloc(100));
+	if (usr1_forks) {
+		pid = fork();
+		if (pid == 0) {
+			free(malloc(100));
+			_exit(0);
+		}
+		if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+			return;
+	}
+	usr1_seen++;
+	errno = saved;
+}
+
+static void
+raise_usr1(void)
+{
+	raise(SIGUSR1);
+	usr1_too_early = usr1_seen;	/* handled within the reset */
+}
+
+static void
+t_static_fork_reset_signal(void)
+{
+	struct sigaction sa;
+	int how, status;
+	pid_t pid;
+
+	free(malloc(100));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = allocates_or_forks;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	for (how = 0; how < 4; how++) {
+		usr1_forks = how & 1;
+		if (how == 2)
+			obm_test_not_wiped();
+		obm_test_on_pthread_call(
+		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr1, 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			sigset_t now;
+
+			alarm(10);
+			free(malloc(100));
+			CHECK(usr1_seen == 1);
+			CHECK(!usr1_too_early);
+			CHECK(sigprocmask(SIG_SETMASK, NULL, &now) == 0);
+			CHECK(sigismember(&now, SIGUSR1) == 0);
+			CHECK(sigismember(&now, SIGTERM) == 0);
+			_exit(failures != 0);
+		}
+		obm_test_on_pthread_call(NULL, NULL, 0);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (status != 0)
+			fprintf(stderr, "case %d: child's status %#x\n", how,
+			    (unsigned)status);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+}
+
+/* Signals that cannot be blocked in the child: the mask stays as it was. */
+static void
+t_static_fork_mask_fails(void)
+{
+	sigset_t before, after;
+	int status;
+	pid_t pid;
+
+	free(malloc(100));
+	CHECK(sigemptyset(&before) == 0 && sigaddset(&before, SIGUSR2) == 0);
+	CHECK(sigprocmask(SIG_SETMASK, &before, NULL) == 0);
+	obm_test_on_pthread_call("pthread_sigmask", NULL, 1);
+	pid = fork();
+	CHECK(pid >= 0);
+	free(malloc(100));
+	CHECK(sigprocmask(SIG_SETMASK, NULL, &after) == 0);
+	CHECK(sigismember(&after, SIGUSR2) == 1);
+	CHECK(sigismember(&after, SIGUSR1) == 0);
+	if (pid == 0)
+		_exit(failures != 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A child made before the threads library is ready (OBM FIX #10, #21): no
+ * pthread call may be made there either.
+ */
+static void
+t_static_fork_threads_late(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(100));
+	obm_test_threads_late(1);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		free(malloc(100));
+		_exit(0);
+	}
+	obm_test_threads_late(0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * Where nothing was cleared, the library's handler clears the random state
+ * itself.  The word that tells a new child was part of that: a thread that
+ * allocated meanwhile took the child for a new one, and put it in order as
+ * well, under the first one's hands.  The hook runs when a pool set up anew
+ * draws its first random bytes.
+ */
+static atomic_int other_got_in, second_resets;
+
+static void *
+allocates_meanwhile(void *arg)
+{
+	int i;
+
+	for (i = 0; i < 1000 && !atomic_load(&reset_goes_on); i++)
+		usleep(2000);
+	obm_test_set_thread_pool(3);
+	free(malloc(100));
+	atomic_store(&other_got_in, 1);
+	return arg;
+}
+
+static void
+second_reset(void)
+{
+	atomic_fetch_add(&second_resets, 1);
+}
+
+static void
+gives_others_time(void)
+{
+	int i;
+
+	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
+	    second_reset, 0);
+	atomic_store(&reset_goes_on, 1);
+	for (i = 0; i < 1000 && !atomic_load(&other_got_in); i++)
+		usleep(2000);
+}
+
+static void
+early_child_not_wiped(void)
+{
+	if (pthread_create(&forking_thread, NULL, allocates_meanwhile,
+	    NULL) != 0)
+		_exit(3);
+	obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
+	    gives_others_time, 0);
+}
+
+static void
+t_static_fork_not_wiped_threads(void)
+{
+	uintptr_t a[9];
+	pthread_t t, again;
+	pid_t pid;
+	int status;
+
+	free(malloc(10));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, and "
+		    "does not say that it can");
+	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
+	while (!atomic_load(&pool_taken))
+		usleep(1000);
+	obm_test_set_thread_pool(2);
+	obm_test_not_wiped();
+	atfork_child_does = early_child_not_wiped;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		if (!atomic_load(&reset_goes_on))
+			_exit(77);
+		pthread_join(forking_thread, NULL);
+		CHECK(atomic_load(&other_got_in));
+		CHECK(atomic_load(&second_resets) == 0);
+		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		_exit(failures != 0);
+	}
+	alarm(30);
 	CHECK(waitpid(pid, &status, 0) == pid);
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
 		fprintf(stderr, "the library's fork handler runs first here\n");
@@ -6889,13 +7221,21 @@ t_static_raw_fork_in_malloc(void)
 #endif
 
 /*
- * A signal handler that allocates while this thread puts a new child in order
- * is stopped: it would wait for this thread, for ever.
+ * An allocation of the thread that is putting a new child in order (a signal
+ * handler's, if signals could not be blocked) is stopped: it would wait for
+ * its own thread, for ever.
  */
 static void
 allocates(void)
 {
 	free(malloc(100));
+}
+
+static void
+allocates_at_reset(void)
+{
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    allocates, 0);
 }
 
 static void
@@ -6908,8 +7248,7 @@ t_static_fork_settle_reentry(void)
 		fprintf(stderr, "recursive call: cannot happen here\n");
 		abort();	/* only the fork handler does it, as expected */
 	}
-	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
-	    allocates, 0);
+	obm_test_on_pthread_call("pthread_sigmask", allocates_at_reset, 1);
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
@@ -7538,6 +7877,15 @@ static const struct test tests[] = {
 	{ "fork_handlers_signals", t_fork_handlers_signals, NULL, E_OK, NULL },
 	{ "static_fork_early_threads", t_static_fork_early_threads, NULL, E_OK,
 	    NULL },
+	{ "static_fork_during_reset", t_static_fork_during_reset, NULL, E_OK,
+	    NULL },
+	{ "static_fork_reset_signal", t_static_fork_reset_signal, NULL, E_OK,
+	    NULL },
+	{ "static_fork_mask_fails", t_static_fork_mask_fails, NULL, E_OK, NULL },
+	{ "static_fork_threads_late", t_static_fork_threads_late, NULL, E_OK,
+	    NULL },
+	{ "static_fork_not_wiped_threads", t_static_fork_not_wiped_threads,
+	    NULL, E_OK, NULL },
 	{ "static_fork_early_child", t_static_fork_early_child, NULL, E_OK,
 	    NULL },
 	{ "static_fork_not_wiped", t_static_fork_not_wiped, NULL, E_OK, NULL },

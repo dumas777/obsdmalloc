@@ -1437,12 +1437,27 @@ obm_pool_fill(struct obm_reservoir *r, void *buf, size_t n)
 		    memory_order_relaxed);
 }
 
-/* In a fork child, from the fork handler: nothing of the parent's. */
+/*
+ * In a fork child, from the fork handler: nothing of the parent's.  Only
+ * *mopts.settled stays: zero there tells other threads that nobody has put
+ * the child in order yet, and one would start on it as well.
+ */
 static void
 obm_reservoirs_forked(void)
 {
-	if (mopts.reservoir != NULL)
-		obm_explicit_bzero(mopts.reservoir, OBM_RESERVOIRS_SIZE);
+	char *p = (char *)mopts.reservoir, *w = (char *)mopts.settled;
+	size_t n;
+
+	if (p == NULL)
+		return;
+	if (w != NULL) {
+		n = (size_t)(w - p);
+		obm_explicit_bzero(p, n);
+		p = w + sizeof(*mopts.settled);
+		n = OBM_RESERVOIRS_SIZE - n - sizeof(*mopts.settled);
+	} else
+		n = OBM_RESERVOIRS_SIZE;
+	obm_explicit_bzero(p, n);
 }
 
 /*
@@ -1660,6 +1675,21 @@ static _Atomic long obm_self_calls;
  */
 OBM_HIDDEN void	obm_test_on_pthread_call(const char *fn, void (*)(void), int);
 
+/*
+ * Test hook (hidden): 1: the threads library is not ready yet, and must not be
+ * used, as in FreeBSD's static programs early on; 0: it is.
+ */
+OBM_HIDDEN void	obm_test_threads_late(int);
+
+static int obm_self_late;
+
+void
+obm_test_threads_late(int late)
+{
+	obm_self_late = late;
+	atomic_store_explicit(&obm_threads_up, !late, memory_order_relaxed);
+}
+
 static const char *volatile obm_call_fn;
 static void (*volatile obm_call_do)(void);
 static volatile int obm_call_fails;
@@ -1675,17 +1705,20 @@ obm_test_on_pthread_call(const char *fn, void (*f)(void), int fails)
 int
 obm_test_pthread_call(const char *fn)
 {
-	if (obm_self_setting_up) {
+	int fails;
+
+	if (obm_self_setting_up || obm_self_late) {
 		obm_errf("%s: %s called while the threads library was being "
 		    "set up\n", obm_progname(), fn);
 		abort();
 	}
 	if (obm_call_fn == NULL || strcmp(obm_call_fn, fn) != 0)
 		return 0;
+	fails = obm_call_fails;
 	obm_call_fn = NULL;
 	if (obm_call_do != NULL)
-		obm_call_do();
-	return obm_call_fails;
+		obm_call_do();		/* may ask for another call */
+	return fails;
 }
 
 /* Test hook (hidden): the pools that a fork child has set aside, as bits. */
@@ -1726,6 +1759,8 @@ obm_test_pthread_self(void)
 	int s = atomic_load_explicit(&obm_self_allocs, memory_order_relaxed);
 
 	atomic_fetch_add_explicit(&obm_self_calls, 1, memory_order_relaxed);
+	if (obm_self_late)
+		return (pthread_t)0;
 	if (s < 0) {
 		s = getenv("OBM_TEST_SELF_ALLOCS") != NULL ? 0 : 2;
 		atomic_store_explicit(&obm_self_allocs, s,
@@ -4633,6 +4668,10 @@ obm_reset_pools(uint32_t lost)
  * Put the allocator in order in a fork child.  zeroed: the kernel has cleared
  * the random state, and *mopts.settled with it.  When that says that all is
  * done, other threads go on, so it comes last.
+ *
+ * Another thread of the child may call fork() meanwhile, and then the
+ * grandchild has to do all this again: until a pool is set up anew, it must
+ * count as busy.  Signals are blocked (obm_block_signals()).
  */
 static void
 obm_child_reset(int zeroed)
@@ -4644,12 +4683,15 @@ obm_child_reset(int zeroed)
 		if (atomic_load_explicit(&obm_mutexes[i].s.busy,
 		    memory_order_acquire))
 			lost |= (uint32_t)1 << i;
-		/* its owner, if any, is not in this process */
+		/*
+		 * Its owner, if any, is not in this process.  Before the
+		 * threads library is ready, nobody has used it (OBM FIX #10).
+		 */
+		if (!obm_threads_ready())
+			continue;
 		r = pthread_mutex_init(&obm_mutexes[i].s.m, NULL);
 		if (r != 0)
 			obm_lock_failed("cannot make a lock", r);
-		atomic_store_explicit(&obm_mutexes[i].s.busy, 0,
-		    memory_order_relaxed);
 	}
 	obm_random_forked();
 	if (!zeroed)
@@ -4662,10 +4704,40 @@ obm_child_reset(int zeroed)
 		obm_reset_pools(lost);
 		obm_lost |= lost;
 	}
+	for (i = 0; i < OBM_MAX_POOLS; i++)
+		if (lost & ((uint32_t)1 << i))
+			atomic_store_explicit(&obm_mutexes[i].s.busy, 0,
+			    memory_order_release);
 	if (mopts.settled != NULL)
 		atomic_store_explicit(mopts.settled,
 		    zeroed ? OBM_SETTLED_CHILD : OBM_SETTLED,
 		    memory_order_release);
+}
+
+/*
+ * No signal handler runs while a thread puts the child in order: one that
+ * allocated would wait for that thread, for ever.  Only there, and only in the
+ * child: that thread waits for no other one, so a signal that has to stop all
+ * threads (garbage collectors) is late, never lost.
+ */
+static int
+obm_block_signals(sigset_t *old)
+{
+	sigset_t all;
+
+	sigfillset(&all);
+	/* before the threads library is ready there is one thread only */
+	return (obm_threads_ready() ? pthread_sigmask(SIG_BLOCK, &all, old) :
+	    sigprocmask(SIG_BLOCK, &all, old)) == 0;
+}
+
+static void
+obm_restore_signals(const sigset_t *old)
+{
+	if (obm_threads_ready())
+		(void)pthread_sigmask(SIG_SETMASK, old, NULL);
+	else
+		(void)sigprocmask(SIG_SETMASK, old, NULL);
 }
 
 /*
@@ -4677,6 +4749,9 @@ obm_child_reset(int zeroed)
 static void
 obm_atfork_child(void)
 {
+	sigset_t old;
+	int blocked;
+
 #ifdef OBM_TEST_HOOKS
 	if (obm_unwiped && mopts.settled != NULL)
 		atomic_store_explicit(mopts.settled, OBM_SETTLED,
@@ -4685,8 +4760,12 @@ obm_atfork_child(void)
 	if (obm_is_new_child())
 		obm_early_child();
 	else if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,
-	    memory_order_relaxed) == OBM_SETTLED)
+	    memory_order_relaxed) == OBM_SETTLED) {
+		blocked = obm_block_signals(&old);
 		obm_child_reset(0);
+		if (blocked)
+			obm_restore_signals(&old);
+	}
 }
 
 /*
@@ -4698,20 +4777,24 @@ OBM_THREAD_VAR(int, obm_settling);
 static void
 obm_early_child(void)
 {
-	int expect = OBM_NEW_CHILD;
+	int expect = OBM_NEW_CHILD, blocked;
+	sigset_t old;
 
 	/* made in a signal handler that interrupted malloc: as in fork() */
 	if (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))
 		wrterror(NULL, "fork() called while malloc was active (from "
 		    "a signal handler?)");
-	/* a signal handler that interrupted this very function */
+	/* never wait for oneself, should signals not have been blocked */
 	if (obm_tget(obm_settling))
 		wrterror(NULL, "recursive call");
+	blocked = obm_block_signals(&old);
 	obm_tset(obm_settling, 1);
 	if (atomic_compare_exchange_strong_explicit(mopts.settled, &expect,
 	    OBM_SETTLING, memory_order_acquire, memory_order_acquire))
 		obm_child_reset(1);
 	obm_tset(obm_settling, 0);
+	if (blocked)
+		obm_restore_signals(&old);
 	while (obm_is_new_child())
 		sched_yield();
 }

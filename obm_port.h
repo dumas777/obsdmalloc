@@ -710,7 +710,11 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 #undef pthread_mutex_lock
 #undef pthread_mutex_unlock
 #undef pthread_setcancelstate
-/* the first two fail with what obm_test_pthread_call() returns, if not 0 */
+#undef pthread_sigmask
+/* the first three fail with what obm_test_pthread_call() returns, if not 0 */
+#define pthread_sigmask(h, s, o)	\
+	(obm_test_pthread_call("pthread_sigmask") != 0 ? ENOMEM : \
+	    pthread_sigmask(h, s, o))
 #define pthread_mutex_init(m, a)	\
 	(obm_test_pthread_call("pthread_mutex_init(" #m ")") != 0 ? ENOMEM : \
 	    pthread_mutex_init(m, a))

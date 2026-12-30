@@ -598,7 +598,9 @@ obm_random_forked(void)
 		obm_explicit_bzero(rs, sizeof(*rs));
 		obm_explicit_bzero(rsx, sizeof(*rsx));
 	}
-	if (pthread_mutex_init(&arc4random_mtx, NULL) != 0)
+	/* before the threads library is ready, nobody has used the lock */
+	if (obm_threads_ready() &&
+	    pthread_mutex_init(&arc4random_mtx, NULL) != 0)
 		RNG_ABORT("cannot make the random generator's lock");
 }
 
