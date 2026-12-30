@@ -1377,8 +1377,9 @@ ZONE_MUTANTS = [
 #   ('unreached', edits, reason)  the mutant again, but aborting where the
 #                   change makes a difference: if its test still passes, the
 #                   changed code never acts here
-#   ('notest', None, reason)      its test is not in this system's suite, or
-#                   says when it runs that it is skipped here, and why
+#   ('notest', function or None, reason)  its test is not in this system's
+#                   suite, or says when it runs that it is skipped here, and
+#                   why; and function(), if there is one, says so too
 #   ('probe', function, reason)   function() says so
 SEAL_WITNESS = [
     ('\tr = syscall(SYS_mseal, p, len, 0);\n',
@@ -1500,7 +1501,10 @@ NORMAL = {
         lambda: pthread_kill_knows_children(),
         'the system signals by thread ID, or pthread_kill() works or says '
         'that it does not in a child that the C library did not make itself'),
-    'fork_takes_init_lock': ('notest', None, 'see its test'),
+    # its test hangs without obsdmalloc too on some systems and is skipped, but
+    # a threads library that refuses to lock twice ends the mutant before that
+    'fork_takes_init_lock': ('notest', lambda: not relock_refused(),
+        'see its test'),
     'fork_early_child_waits': ('notest', None, 'see its test'),
     'fork_early_all_reset': ('notest', None, 'see its test'),
     'fork_early_not_awaited': ('notest', None, 'see its test'),
@@ -2083,7 +2087,7 @@ def normal_here(mutant):
             static = static_program('real', '-obmtest', [], build(
                 'real', path, [], list(extra) + ['-DOBM_TEST_HOOKS']))
         said = [skipped_here(t, static) for t in sorted(mine)]
-        holds = bool(names) and None not in said
+        holds = bool(names) and None not in said and (not arg or arg())
         if holds and said:
             reason = 'its test was skipped here: ' + '; '.join(said)
     else:

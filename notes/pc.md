@@ -448,3 +448,11 @@ not done until it is explained. From here, not verified:
   come up. You have the machine that shows it, so please do it on your side.
 - DragonFly is through its mutants with both compilers, FreeBSD 15.2 amd64 and
   the RISC-V board are done but for fuzzing. NetBSD and Solaris are running.
+
+**11:25** Pushed, `tests/mutate.py` only; the library stays at `0a493ce`.
+`make mutate-test` failed on DragonFly on one entry: the excuse of
+`fork_takes_init_lock` held although the mutant is caught there. Its test is
+skipped there, but a threads library that refuses to lock twice (`EDEADLK`)
+ends the mutant first. The excuse asks for that now as well. Right on Linux,
+FreeBSD, NetBSD, MidnightBSD, DragonFly and Solaris. No need to repeat a mutant
+run for it: it changes a verdict only where the mutant is not caught.
