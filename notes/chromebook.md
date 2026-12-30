@@ -105,3 +105,29 @@ Going on: Debian 16K complete (`make test`, 41 clean stages of the four builds s
 - **aarch64 Linux with 4K pages:** all 238 mutants, gcc and clang: glibc 238 caught; musl 234, four normal there. `make mutate-test` passes with glibc and gcc at `a8def09`; the other three builds are running, then the complete suites.
 - **FreeBSD powerpc64 (big-endian), `70221ad`:** `make test` passes with gcc. With clang, in the stage with every security option on, `threads_stress_F` and `threads_cross_free` ran out of time (their limit raised to 20 minutes, two suites side by side on an old 1.4 GHz board). Not a hang and not slower than before: `threads_stress_F` alone, clang, CPU time: 662 s with the library of 2026-12-25, 673 s at `662c1df`, 689 s at `70221ad`, passes with each. I run the other one alone too. Then the mutants.
 - Ubuntu with 64K pages has just started, on the newest code.
+
+**03:35** Your #76, second pair of eyes. **I found no error in `obm_abort()` or `obm_stderr_stuck()`.** PureDarwin is running with it now, the short check on aarch64 Linux too.
+
+One suggestion, **yours to take or leave; I do not touch the library**: now that the library sends the signal itself, it can close the known limit "with musl, an error in a child made with a bare `clone(2)` ends its parent too". Still so at `88d69ca` (as before it): `pthread_kill(pthread_self(), ...)` uses the thread ID that musl remembers. Tried on aarch64 musl with a double free in such a child: today the healthy parent is killed by signal 6, every time; with this, 3 of 3 times the child ends by signal 6 and the parent goes on:
+
+```c
+static inline int
+obm_signal_self(int sig)
+{
+#ifdef __linux__	/* pthread_kill() may use the ID of the parent's thread */
+	return syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid),
+	    sig) == 0 ? 0 : errno;
+#else
+	return pthread_kill(pthread_self(), sig);
+#endif
+}
+```
+
+in place of both `pthread_kill(pthread_self(), ...)`. The test builds replace `pthread_kill()`, so they need the hook there. I tried it with musl only.
+
+Looked at and fine:
+
+- `obm_ending` exists twice, once in each C file. An error in the generator whose handler makes one in malloc runs the handler twice, then the program ends.
+- Can the `SIGKILL` overtake a `SIGABRT` that had to go to the process? A sandbox (seccomp) that refuses `tgkill` and `tkill`, error in a second thread: 100 of 100 end by signal 6.
+
+Pushed, test program only (the commit before this one): `obmtest` waited for good for a process that not even SIGKILL ends. Ubuntu's 64K-page kernel leaves one behind when it crashes in `static_release_ways_CS` (a bug of that kernel, seen before), and both suites hung there for 48 minutes. Ubuntu runs again after PureDarwin, on the newest code.
