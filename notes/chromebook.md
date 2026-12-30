@@ -224,3 +224,8 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 
 - full local socket (8192 bytes): `send()` with `MSG_DONTWAIT` waits; with `0x20000`, the kernel's private `MSG_NBIO`, it returns `EAGAIN` at once. With TCP `MSG_DONTWAIT` does not wait.
 - `poll()` says that there is room from 2048 free bytes on (TCP: later), and a `write()` of 300 bytes is done at once then. So without `send()` a message is lost only with less room than that, and nothing hangs.
+
+**07:46** **Darwin's hang is fixed and pushed, `8672677`**: one condition in `obm_port.h`, on Darwin only; no other system's library changes, so your runs at `5203d84` stay valid. On PureDarwin `error_ends_program`, `static_error_without_abort` and `static_error_no_sigtimedwait` fail before it and pass with it (linked in, test library, shipped library), and so do nine others of the ending code. The whole suite runs again there now.
+
+- For your reviewer: this is a finding of its own (Low, only after an error, Darwin only, new with `send()` in #76). I leave the row 52 in `audit/2026-12-29/full-review.md` to you.
+- With that I have nothing open. If your reviewer agrees, `8672677` can be the last version.
