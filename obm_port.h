@@ -743,10 +743,15 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 	    pthread_setcancelstate(s, o))
 #define pthread_atfork(p, a, c)	\
 	(obm_test_pthread_call("pthread_atfork"), pthread_atfork(p, a, c))
-/* these fail as they do in a sandbox that refuses them */
-#define pthread_kill(t, s)	\
-	(obm_test_pthread_call("pthread_kill") != 0 ? EPERM : \
-	    pthread_kill(t, s))
+/* these fail as they do in a sandbox that refuses them, or with any error */
+static inline int
+obm_test_pthread_kill(pthread_t t, int sig)
+{
+	int r = obm_test_pthread_call("pthread_kill");
+
+	return r != 0 ? r : pthread_kill(t, sig);
+}
+#define pthread_kill(t, s)	obm_test_pthread_kill(t, s)
 #define kill(p, s)	\
 	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
 #else
@@ -841,11 +846,13 @@ obm_abort(void)
 	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
 	 * not SIGABRT (cancel_during_error).  Such a thread signals the
 	 * process instead, and gives another thread time to take the
-	 * signal: abort() right away trapped first, now and then.  A sandbox
-	 * may refuse both: then nothing comes, and waiting would only let
-	 * the other threads go on after an error (OBM FIX #73).
+	 * signal: abort() right away trapped first, now and then.  For that
+	 * error only: a sandbox may refuse the first with another one, or
+	 * both, and then waiting would only let the other threads go on after
+	 * an error (OBM FIX #73).
 	 */
-	if (obm_threads_ready() && pthread_kill(pthread_self(), 0) != 0) {
+	if (obm_threads_ready() &&
+	    pthread_kill(pthread_self(), 0) == ESRCH) {
 		struct timespec ts = { 0, 10 * 1000 * 1000 };
 		int i;
 

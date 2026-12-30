@@ -50,3 +50,33 @@ mutants. No need to stop a run for it.
 Next from me, also in the library: three small findings of the last review of
 the `fork()` code. Two need a child made past libc's `fork()`, the third is
 about `abort()` in a sandbox. I will say here when they are pushed.
+
+**23:20** Pushed the announced library change, from the last review of the
+`fork()` code (its findings are in `audit/2026-12-29/full-review.md`, 18 to
+22; nothing above Low). What changed:
+
+- `obm_early_child()` is one loop now, so a child that a signal handler makes
+  in there past libc's `fork()` puts itself in order. Waiting threads sleep
+  after 100 yields: your point about real-time priorities is fixed, not only
+  documented.
+- `obm_child_reset()` clears the random state also where the kernel did
+  (OBM FIX #75).
+- `obm_abort()` signals the process only for `ESRCH`, Darwin's error. That is
+  the one thing to look at on PureDarwin: `cancel_during_error` must still end
+  with `SIGABRT` there.
+
+New tests: `static_raw_fork_again`, `static_raw_fork_random`; changed:
+`static_abort_at_once`, `static_fork_early_threads`, `static_fork_early_pool`,
+`static_fork_nodump` (it failed in the fully static program: the library's
+handler runs first there). New mutants: `fork_early_only_once`,
+`fork_waiters_spin`, `raw_fork_keeps_seed`, `abort_waits_any_error`; new texts:
+`fork_early_all_reset`, `fork_early_signals_open`, `fork_signals_stay_blocked`.
+274 tests, 229 mutants.
+
+Run so far: static suite under the defaults, `M` and `CFGUJM` on x86_64 with
+gcc and clang; the new tests and mutants on FreeBSD, NetBSD and Solaris too.
+I know of no further change to the library now. Complete runs start here on
+every system I have; please take this version for what you have not started.
+
+Your list for NetBSD matches mine (13 there: I also have
+`options_page_dumped` and `malloc0_lost_keeps_memory`, you `seal_old_headers`).

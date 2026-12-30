@@ -153,6 +153,8 @@ void		obm_test_pool_key(uint32_t *);
  * Also hidden: overwrite how many random bytes this thread's pool has left:
  * those already drawn (0), or those in its generator (1).
  */
+unsigned long	obm_test_yields(void);
+#pragma weak obm_test_yields
 void		obm_test_spoil_random(int);
 #pragma weak obm_test_spoil_random
 /*
@@ -1336,9 +1338,6 @@ t_recallocarray_after_free(void)
 	free(p);
 	(void)recallocarray(p, 32, 33, 1);
 }
-
-/* what the early fork handler below does in the child */
-static void (*volatile atfork_child_does)(void);
 
 /*
  * Which mappings stay out of core dumps: Linux says so in
@@ -2640,12 +2639,20 @@ t_cancel_during_error(void)
  * A sandbox may refuse to send signals (systemd's SystemCallFilter=~@process
  * with an error number does).  The library then waited a second for a signal
  * that never came, and the program's other threads went on after a detected
- * error.  Three tries: the machine may be busy.
+ * error.  Even if only signals to threads are refused: the signal to the
+ * process ends nothing when its handler returns.  Three tries each: the
+ * machine may be busy.
  */
 static void
 kill_is_refused(void)
 {
-	obm_test_on_pthread_call("kill", NULL, 1);
+	obm_test_on_pthread_call("kill", NULL, EPERM);
+}
+
+static void
+returns_from_signal(int sig)
+{
+	(void)sig;
 }
 
 static void
@@ -2657,14 +2664,24 @@ t_static_abort_at_once(void)
 	pid_t pid;
 	char *p;
 
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 6; i++) {
+		if (i == 3) {
+			CHECK(least < 1000);
+			least = 1e9;
+		}
 		p = malloc(32);
 		CHECK(p != NULL && clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
 		pid = fork();
 		CHECK(pid >= 0);
 		if (pid == 0) {
-			obm_test_on_pthread_call("pthread_kill",
-			    kill_is_refused, 1);
+			/* ESRCH: Darwin, the one case for a signal to all */
+			if (i < 3)
+				obm_test_on_pthread_call("pthread_kill",
+				    kill_is_refused, ESRCH);
+			else
+				obm_test_on_pthread_call("pthread_kill",
+				    NULL, EPERM);
+			signal(SIGABRT, returns_from_signal);
 			free(p);
 			free(p);
 			_exit(1);
@@ -3655,19 +3672,20 @@ t_static_secrets_nodump(void)
 /*
  * Solaris' fork children do not inherit MADV_DONTDUMP: the keys and all memory
  * from malloc_conceal() were in their core files.  Linux' children do, so a
- * fork handler that runs before the library's takes the marks away.
+ * hook takes the marks away when the library starts to put the child in order.
  */
 static struct {
 	char *p;
 	size_t len;
 } unmarked[8];
-static int unmark_errors;
+static int unmark_errors, unmarks;
 
 static void
 unmark_in_child(void)
 {
 	int i;
 
+	unmarks++;
 	for (i = 0; i < 8; i++)
 		/* no allocation here: it would put the child in order */
 		if (unmarked[i].len != 0 && madvise(unmarked[i].p,
@@ -3703,11 +3721,12 @@ t_static_fork_nodump(void)
 		unmarked[n].p = (char *)(a[7] + pg);
 		unmarked[n++].len = pg;
 	}
-	atfork_child_does = unmark_in_child;
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    unmark_in_child, 0);
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
-		CHECK(unmark_errors == 0);
+		CHECK(unmarks == 1 && unmark_errors == 0);
 		for (i = 0; i < (int)n; i++) {
 			if (!not_dumped(unmarked[i].p, unmarked[i].len))
 				fprintf(stderr, "area %d would be in a core "
@@ -6417,6 +6436,7 @@ static volatile size_t atfork_page;
 static volatile int atfork_raises;	/* fork_handler_forks */
 static void (*volatile atfork_prepare_does)(void);
 static void (*volatile atfork_parent_does)(void);
+static void (*volatile atfork_child_does)(void);
 
 static void
 atfork_prepare(void)
@@ -6946,9 +6966,17 @@ first_in_child(void *arg)
 	return arg;
 }
 
+/*
+ * How often the second yields while it waits for the first, about half a
+ * second: a thread that does nothing else never lets one of lower real-time
+ * priority go on.
+ */
+static unsigned long waiting_yields;
+
 static void *
 second_in_child(void *arg)
 {
+	unsigned long before;
 	char *p;
 	int i;
 
@@ -6960,7 +6988,9 @@ second_in_child(void *arg)
 	if (atomic_load(&first_is_in) != 1)
 		_exit(ALLOCATED_STATUS);
 	obm_test_set_thread_pool(second_pool);
+	before = obm_test_yields();
 	p = malloc(100);
+	waiting_yields = obm_test_yields() - before;
 	if (p != NULL)
 		memset(p, 0x3c, 100);
 	second_lost = obm_test_lost();
@@ -7039,6 +7069,7 @@ again:
 			    (unsigned)second_lost, (unsigned)obm_test_lost());
 		CHECK(second_lost == (uint32_t)1 << 1);
 		CHECK(obm_test_lost() == (uint32_t)1 << 1);
+		CHECK(waiting_yields <= 100);
 		_exit(failures != 0);
 	}
 	alarm(20);
@@ -7649,6 +7680,115 @@ static void
 t_static_raw_fork_forks(void)
 {
 	raw_fork_locked(1);
+}
+#endif
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A signal that waited until such a child was put in order, and whose handler
+ * makes one more child past libc's fork() and returns in both: that one, new
+ * again, waited for ever for somebody else to put it in order.
+ */
+static volatile pid_t raw_forks_child;
+
+static void
+raw_forks(int sig)
+{
+	(void)sig;
+	raw_forks_child = raw_fork();
+	if (raw_forks_child == 0)
+		alarm(10);
+}
+
+static void
+raise_usr2(void)
+{
+	raise(SIGUSR2);
+}
+
+static void
+t_static_raw_fork_again(void)
+{
+	struct sigaction sa;
+	int status;
+	pid_t pid;
+
+	free(malloc(10));
+	if (!obm_test_reservoir_wiped())
+		skip("this kernel cannot clear memory in fork children, which "
+		    "is how the library notices");
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = raw_forks;
+	CHECK(sigaction(SIGUSR2, &sa, NULL) == 0);
+	raw_forks_child = -1;
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		obm_test_on_pthread_call(
+		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr2, 0);
+		free(malloc(100));
+		if (raw_forks_child == 0) {
+			free(malloc(100));
+			_exit(0);
+		}
+		CHECK(raw_forks_child > 0);
+		CHECK(waitpid(raw_forks_child, &status, 0) == raw_forks_child);
+		if (status != 0)
+			fprintf(stderr, "the child's child: status %#x\n",
+			    (unsigned)status);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * A signal handler that makes such a child while malloc() seeds its pool's
+ * random generator, and returns in both: the child went on to put the parent's
+ * seed into the state that the kernel had cleared, and drew the same random
+ * bytes from then on.
+ */
+static void
+raw_forks_now(void)
+{
+	raw_forks_child = raw_fork();
+}
+
+static void
+t_static_raw_fork_random(void)
+{
+	uint32_t key[10], childs[10];
+	uintptr_t a[9];
+	void *p, *q;
+	int fd[2], status;
+
+	p = malloc(100);
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	CHECK(pipe(fd) == 0);
+	raw_forks_child = -1;
+	obm_test_spoil_random(2);
+	obm_test_on_pthread_call("pthread_mutex_unlock(&arc4random_mtx)",
+	    raw_forks_now, 0);
+	q = malloc(100);
+	if (raw_forks_child == 0)
+		alarm(10);
+	free(p);
+	free(q);
+	obm_test_pool_key(key);
+	if (raw_forks_child == 0)
+		_exit(write(fd[1], key, sizeof(key)) != (ssize_t)sizeof(key));
+	CHECK(raw_forks_child > 0);
+	close(fd[1]);
+	CHECK(read(fd[0], childs, sizeof(childs)) == (ssize_t)sizeof(childs));
+	CHECK(waitpid(raw_forks_child, &status, 0) == raw_forks_child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (memcmp(childs, key, sizeof(key)) == 0)
+		fprintf(stderr, "the child draws with its parent's key\n");
+	CHECK(memcmp(childs, key, sizeof(key)) != 0);
 }
 #endif
 
@@ -8429,6 +8569,9 @@ static const struct test tests[] = {
 	{ "static_raw_fork_locked", t_static_raw_fork_locked, NULL, E_OK,
 	    NULL },
 	{ "static_raw_fork_forks", t_static_raw_fork_forks, NULL, E_OK, NULL },
+	{ "static_raw_fork_again", t_static_raw_fork_again, NULL, E_OK, NULL },
+	{ "static_raw_fork_random", t_static_raw_fork_random, NULL, E_OK,
+	    NULL },
 #endif
 	{ "static_lock_fails",	t_static_lock_fails,	NULL,	E_ABORT,
 	    "cannot take a lock" },

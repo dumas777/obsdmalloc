@@ -1456,7 +1456,7 @@ obm_pool_fill(struct obm_reservoir *r, void *buf, size_t n)
 }
 
 /*
- * In a fork child, from the fork handler: nothing of the parent's.  Only
+ * In a fork child: nothing of the parent's.  Only
  * *mopts.settled stays: zero there tells other threads that nobody has put
  * the child in order yet, and one would start on it as well.
  */
@@ -1869,7 +1869,7 @@ obm_test_pool_key(uint32_t *out)
 /*
  * Test hook (hidden): overwrite how many random bytes this thread's pool has
  * left, as corruption might: those already drawn (0), or those in its
- * generator (1).
+ * generator (1).  2: none, and the generator needs a new seed.
  */
 OBM_HIDDEN void	obm_test_spoil_random(int);
 
@@ -1880,6 +1880,10 @@ obm_test_spoil_random(int which)
 
 	if (which == 0) {
 		r->left = sizeof(r->rbytes) + 1;
+	} else if (which == 2) {
+		r->left = 0;
+		r->rng.have = 0;
+		r->rng.count = 0;
 	} else {
 		r->left = 0;
 		r->rng.have = sizeof(r->rng.buf) + 1;
@@ -4616,10 +4620,26 @@ OBM_THREAD_VAR(int, obm_initialising);
  */
 #define OBM_FORK_WAIT_NS	2000000L
 
-/* one step of fork()'s wait for busy pools */
+#ifdef OBM_TEST_HOOKS
+/* Test hook (hidden): how often the library has yielded the CPU. */
+OBM_HIDDEN unsigned long	obm_test_yields(void);
+
+static atomic_ulong obm_yields;
+
+unsigned long
+obm_test_yields(void)
+{
+	return atomic_load(&obm_yields);
+}
+#endif
+
+/* one step of a wait: for busy pools in fork(), or for a new child's reset */
 static void
 obm_fork_yield(void)
 {
+#ifdef OBM_TEST_HOOKS
+	atomic_fetch_add(&obm_yields, 1);
+#endif
 	sched_yield();
 #ifdef OBM_TEST_HOOKS
 	if (obm_slow_yield_ms != 0) {
@@ -4754,8 +4774,12 @@ obm_child_reset(int zeroed)
 			obm_lock_failed("cannot make a lock", r);
 	}
 	obm_random_forked();
-	if (!zeroed)
-		obm_reservoirs_forked();
+	/*
+	 * OBM FIX (#75): even if the kernel has cleared it.  A signal handler
+	 * may have made this child in the middle of malloc() and returned into
+	 * it, which then put its parent's seed there again.
+	 */
+	obm_reservoirs_forked();
 	obm_seal_off = 1;		/* see obm_seal() */
 	/* a new placement window: not the parent's (option M) */
 	atomic_store_explicit(&obm_rwin, 0, memory_order_relaxed);
@@ -4850,15 +4874,40 @@ obm_atfork_child(void)
 }
 
 /*
+ * Wait for another thread to put a new child in order.  That is over in a
+ * moment; if not, sleep, so that a thread of lower real-time priority gets the
+ * CPU too.
+ */
+static void
+obm_wait_for_reset(unsigned int *rounds)
+{
+	struct timespec ts = { 0, 1000 * 1000 };
+	int cancel;
+
+	if (*rounds < 100) {
+		(*rounds)++;
+		obm_fork_yield();
+		return;
+	}
+	cancel = obm_disable_cancel();	/* malloc() is no cancellation point */
+	(void)nanosleep(&ts, NULL);
+	obm_restore_cancel(cancel);
+}
+
+/*
  * The first use of a pool in a fork child whose *mopts.settled is zero.  One
- * thread puts the allocator in order; others that come meanwhile wait.
+ * thread puts the allocator in order; others that come meanwhile wait.  All in
+ * a loop: a signal handler that runs here may make a child of this child past
+ * libc's fork(), and return in it.  That one is new again, with nobody else to
+ * do the work.
  */
 OBM_THREAD_VAR(int, obm_settling);
 
 static void
 obm_early_child(void)
 {
-	int expect = OBM_NEW_CHILD, blocked;
+	int saved_errno = errno, expect, blocked;
+	unsigned int rounds = 0;
 	sigset_t old;
 
 	/* made in a signal handler that interrupted malloc: as in fork() */
@@ -4868,16 +4917,24 @@ obm_early_child(void)
 	/* never wait for oneself, should signals not have been blocked */
 	if (obm_tget(obm_settling))
 		wrterror(NULL, "recursive call");
-	blocked = obm_block_signals(&old);
-	obm_tset(obm_settling, 1);
-	if (atomic_compare_exchange_strong_explicit(mopts.settled, &expect,
-	    OBM_SETTLING, memory_order_acquire, memory_order_acquire))
-		obm_child_reset(1);
-	obm_tset(obm_settling, 0);
-	if (blocked)
-		obm_restore_signals(&old);
-	while (obm_is_new_child())
-		sched_yield();
+	do {
+		if (atomic_load_explicit(mopts.settled, memory_order_acquire) !=
+		    OBM_NEW_CHILD) {
+			obm_wait_for_reset(&rounds);
+			continue;
+		}
+		expect = OBM_NEW_CHILD;
+		blocked = obm_block_signals(&old);
+		obm_tset(obm_settling, 1);
+		if (atomic_compare_exchange_strong_explicit(mopts.settled,
+		    &expect, OBM_SETTLING, memory_order_acquire,
+		    memory_order_acquire))
+			obm_child_reset(1);
+		obm_tset(obm_settling, 0);
+		if (blocked)
+			obm_restore_signals(&old);
+	} while (obm_is_new_child());
+	errno = saved_errno;
 }
 
 /*

@@ -86,7 +86,21 @@ Another flaw turned up in the evening, because a test's reason for being skipped
 |---|---|---|---|
 | 17 | Low | On Solaris, all that the library keeps out of core dumps was in the core file of a `fork()` child: memory from `malloc_conceal()`, the random state, the canaries' key. That system does not pass on to a child what `madvise(MADV_DONTDUMP)` asked for. In v0.1.0 too. | OBM 74: the child asks again. Shown with a small program without obsdmalloc on Solaris 11.4; Linux and FreeBSD do pass it on |
 
-It also listed four limits that remain. A child made past the C library's `fork()` in a signal handler that then returns into malloc can hang (see "Residual risks" in SECURITY.md). So can a child of a `fork()` that comes while another thread is still setting the allocator up, which needs a thread that exists before the first allocation. On Darwin, a signal handler that allocates can hang in the few instructions between the release of the fork lock's mark and the new code (by reading only, not tried there). And a kernel that cleared memory at one `fork()` and not at the next would not be noticed; none is known.
+### The last look at it
+
+Another new instance then reviewed the finished `fork()` code: what each thread can see of a child that is not in order yet, with 56,700 forks under signals, threads and other libraries' handlers at once, with every pool's records closed until they were set up anew, and with all that the review of [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc)'s version had found. No way to use a pool before it is in order, and nothing critical, high or medium. Five small things:
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 18 | Low | A signal that waited until a new child was put in order, and whose handler makes another child past the C library's `fork()` and returns in it: that one waited for ever, 3 times in 6,000. Not in v0.1.0. | It does the work itself, test `static_raw_fork_again` |
+| 19 | Low | Such a child, made while malloc took a new seed, could draw the same random bytes as its parent. In v0.1.0 too, by reading. | OBM 75, test `static_raw_fork_random` |
+| 20 | Low | The fix OBM 73 did not cover a sandbox that refuses signals to threads only, if the program catches, ignores or blocks `SIGABRT`. | OBM 73 extended, test `static_abort_at_once` |
+| 21 | Informational | A child made with a bare `clone(2)` needs one more system call at its first allocation, which a sandbox may not allow. | Documented |
+| 22 | Informational | With musl, an error in a child made with a bare `clone(2)` ends the parent too, as any `abort()` there does. In v0.1.0 too. | Documented |
+
+It also noted that threads which wait for a new child to be put in order only yielded the CPU. With a higher real-time priority than the thread that does the work, on the same CPU, they would never have let it go on. They now sleep after a moment.
+
+The review before this one also listed four limits that remain. A child made past the C library's `fork()` in a signal handler that then returns into malloc can hang (see "Residual risks" in SECURITY.md). So can a child of a `fork()` that comes while another thread is still setting the allocator up, which needs a thread that exists before the first allocation. On Darwin, a signal handler that allocates can hang in the few instructions between the release of the fork lock's mark and the new code (by reading only, not tried there). And a kernel that cleared memory at one `fork()` and not at the next would not be noticed; none is known.
 
 ## Limits of this review
 
