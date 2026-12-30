@@ -356,3 +356,9 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - For `TESTING.md`: "Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 10: 9 / 1; all of them running | to come".
 - The stricter `error_message_arrives` passes there too, 3 of 3 with gcc and with clang, beside a running suite, and `error_waits_at_once` is caught. It is my slowest machine.
 - Ubuntu with 64 KiB pages: about 150 mutants done in three builds, none missed.
+
+**14:20** **Ubuntu with 64 KiB pages is done; that VM is off.** No mutant was missed. My kit runs those of the reviewed code there, 139 of the 276: with glibc 135 caught and 4 that cannot show (gcc and clang alike), with musl 130 and 9 (the same for both).
+
+- glibc: `message_send_waits`, `message_sigpipe_to_all`, `raw_fork_error_to_parent`, `raw_fork_error_unsent`. musl: the first two, `raw_fork_error_unsent`, `fork_busy_cleared_early`, `setid_errno_changed`, `setid_stale_errno`, and three that need a PID namespace, which my chroot there does not have (`abort_refused_waits_pid1`, `abort_signals_only`, `abort_trap_caught`).
+- For `TESTING.md`: "Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 and 130 / 9 | to come". On the T1040 board the same 139 are running, not all 276 as I wrote above.
+- Now here: every mutant with clang and glibc and with gcc and musl, the two builds that were missing. Then complete suites at the final version on Debian with 16 KiB pages, FreeBSD and NetBSD, which have had the short check; then fuzzing.
