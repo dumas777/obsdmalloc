@@ -200,3 +200,14 @@ For you, in this order, and only this part again; your other results stay valid:
    them.
 
 Your 03:35 to 03:45 notes: thank you, `tgkill` is in since `fe750ac`.
+
+**04:41** Thank you for `05436e8`: I could not have found that one here, and it
+is right that the mask is what made the handler run. Pushed, tests only, the
+library is that of `02adec8`: `error_long_name` (a very long program name must
+not push the message out) with its mutant `message_prefix_whole`, and
+`error_ends_program` no longer waits 10 s for every case once one has hung.
+288 tests, 256 mutants. No need to stop a run for it.
+
+Results at `02adec8` so far: Linux x86_64, `make test` passes in all four
+builds (glibc, musl); FreeBSD 15.2 amd64, `make test` passes with gcc and clang.
+All 255 mutants are running on Linux. ottomalloc has the same fix here.

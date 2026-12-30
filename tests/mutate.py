@@ -790,6 +790,11 @@ MUTANTS = [
        '\t\t\t(void)!obm_write(STDERR_FILENO, msg, 5);\n'
        '\t\t\t(void)!obm_write(STDERR_FILENO, msg + 5, len - 5);\n'
        '\t\t\treturn;')], 'static:error_message_arrives', []),
+    # a long program name leaves no room for what is wrong
+    ('message_prefix_whole', 'obsdmalloc.c',
+     [('\t\tlen = obm_fmt(buf, sizeof(buf) / 2, "%s(%d) in %s(): ",\n',
+       '\t\tlen = obm_fmt(buf, sizeof(buf) - 1, "%s(%d) in %s(): ",\n')],
+     'static:error_long_name', []),
     ('message_to_socket_lost', 'obm_port.h',
      [('#if OBM_HAVE_SEND\n', '#if 0\n')],
      'static:error_message_arrives', []),

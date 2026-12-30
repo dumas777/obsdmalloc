@@ -2938,7 +2938,7 @@ error_in(enum error_in where)
 static void
 errors_end_program(int no_abort, unsigned int cases)
 {
-	int bad = 0, i, status, tries;
+	int bad = 0, i, status, tries, most = 1000;
 	pid_t pid, ended;
 	char x[4];
 
@@ -2954,7 +2954,7 @@ errors_end_program(int no_abort, unsigned int cases)
 				obm_test_no_abort();
 			error_in((enum error_in)i);
 		}
-		for (tries = ended = 0; tries < 1000 && ended == 0; tries++) {
+		for (tries = ended = 0; tries < most && ended == 0; tries++) {
 			ended = waitpid(pid, &status, WNOHANG);
 			if (ended == 0)
 				usleep(10000);
@@ -2965,6 +2965,7 @@ errors_end_program(int no_abort, unsigned int cases)
 			fprintf(stderr, "an error in %s does not end it\n",
 			    error_in_name[i]);
 			bad++;
+			most = 100;	/* it has failed: be quick now */
 		} else if (i == IN_FORK_CAUGHT && WIFSIGNALED(status) &&
 		    WTERMSIG(status) == SIGKILL) {
 			;	/* the last step where fork() blocks SIGABRT */
@@ -3110,6 +3111,41 @@ t_error_message_arrives(void)
 	}
 	usleep(50000);		/* signals_all_the_time() ends */
 	CHECK(!bad);
+}
+
+/* A very long program name leaves room for the message itself. */
+static void
+t_error_long_name(void)
+{
+	static char name[2000];
+	char out[1024];
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], status;
+	pid_t pid;
+
+	memset(name, 'n', sizeof(name) - 1);
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execl(progpath, name, "double_free_default", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	while (n < sizeof(out) - 1 &&
+	    (r = read(fds[0], out + n, sizeof(out) - 1 - n)) > 0)
+		n += (size_t)r;
+	out[n] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	fprintf(stderr, "it ended with status %#x and said: %s\n",
+	    (unsigned)status, out);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	CHECK(strstr(out, "double free") != NULL);
 }
 
 static void
@@ -9661,6 +9697,7 @@ static const struct test tests[] = {
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
 	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
+	{ "error_long_name",	t_error_long_name,	NULL,	E_OK, NULL },
 	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
 	{ "static_error_without_abort", t_static_error_without_abort, NULL,
 	    E_OK, NULL },
