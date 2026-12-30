@@ -9454,42 +9454,52 @@ run_one(const char *self, const struct test *t)
 	 * dynamic linker's lock, with every signal blocked, so its alarm()
 	 * never fired, hung make test for 71 minutes).  So once the test has
 	 * ended, or the deadline has passed (its own alarm() did not end it),
-	 * the whole group is killed.
+	 * the whole group is killed.  Not even that ends a process whose
+	 * system call crashed in the kernel: half a minute later the next test
+	 * goes on without it.
 	 */
 	{
 		struct pollfd pf;
-		time_t start = time(NULL);
+		time_t start = time(NULL), killed_at = 0;
 		long limit = 30 + (base_opts[0] != '\0' ?
 		    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
-		int reaped = 0, killed = 0;
+		int reaped = 0, killed = 0, eof = 0;
 		char junk[512];
 
 		pf.fd = pfd[0];
 		pf.events = POLLIN;
-		for (;;) {
-			if (poll(&pf, 1, 1000) > 0) {
+		while (!eof || !reaped) {
+			if (eof)
+				usleep(10000);
+			else if (poll(&pf, 1, 1000) > 0) {
 				if (len < sizeof(out) - 1)
 					n = read(pfd[0], out + len,
 					    sizeof(out) - 1 - len);
 				else
 					n = read(pfd[0], junk, sizeof(junk));
 				if (n <= 0)
-					break;		/* EOF */
-				if (len < sizeof(out) - 1)
+					eof = 1;
+				else if (len < sizeof(out) - 1)
 					len += (size_t)n;
 			}
 			if (!reaped && waitpid(pid, &status, WNOHANG) == pid)
 				reaped = 1;
 			if (!killed && (reaped || time(NULL) - start > limit)) {
 				killed = 1;
+				killed_at = time(NULL);
 				out_of_time = !reaped;
 				if (kill(-pid, SIGKILL) == 0 && reaped)
 					printf("%-24s note: killed processes "
 					    "it left behind\n", t->name);
 			}
+			if (killed && time(NULL) - killed_at > 30) {
+				printf("%-24s note: SIGKILL did not end all of it: "
+				    "see the kernel's messages\n", t->name);
+				if (!reaped)
+					status = SIGKILL;
+				break;
+			}
 		}
-		if (!reaped)
-			waitpid(pid, &status, 0);
 	}
 	out[len] = '\0';
 	close(pfd[0]);
