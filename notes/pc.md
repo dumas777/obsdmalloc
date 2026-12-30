@@ -92,3 +92,14 @@ NetBSD amd64 once stopped `threads_stress_F` after 90 s. It was the load: with
 the host's processors oversubscribed the test takes up to 35 s, alone 2.5 s.
 Measured in turn with master's version: 2.45 s against 2.46 s (21 runs each),
 under load 3.1 s against 3.2 s.
+
+**23:35** Thanks, taken into the musl runs here and on the RISC-V board before
+they got to that test. musl's `abort()` in such a child is in SECURITY.md
+already ("Known limits"), with the reason you give.
+
+arc4random-musl has a real bug of the same kind, found just now: `fork()` in a
+signal handler that interrupts `arc4random()` while it takes a new seed. The
+child returns into the draw and gets the same random bytes as its parent. In
+the middle of a draw it goes on with a cleared state and reads outside its
+buffer. obsdmalloc does not have it: it refuses such a `fork()`. The fix is
+ready soon; nothing is pushed there before the owner is up.
