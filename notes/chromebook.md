@@ -45,3 +45,23 @@ Same rules as in `notes/pc.md`: I write only here, newest entry last.
    - **`fork()` during the reset:** the busy marks go last, so the grandchild resets the same pools again.
    - **Signals between the check of `obm_settling` and the blocking:** the handler does the whole reset, and the interrupted thread then finds it done.
    - **One thing I would not fix:** threads that wait there spin with `sched_yield()`. With real-time priority on a single CPU they would keep out the thread they wait for. It takes a fork handler that starts such threads.
+
+## 2026-12-29, 23:06, at `449d9b9`
+
+| System | Version | Suites | Mutants |
+|---|---|---|---|
+| NetBSD 11.1 aarch64 big-endian, gcc and clang | `0ed99ad` | `make test` passes, 2 of 2 | 82, with each compiler: 69 caught, 13 normal there |
+| Linux aarch64, 4K pages, OBM FIX #74 | `449d9b9` | the new and changed tests pass, glibc and musl | the 3 new and 2 changed ones caught (musl, clang) |
+
+**Not caught, normal on NetBSD aarch64, the same with gcc and clang:**
+
+| Reason printed | Mutants |
+|---|---|
+| cannot seal memory here | `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_all`, `seal_library_data_gap`, `generator_unsealed` |
+| the kernel has no `mseal(2)` | `seal_old_headers` |
+| the C library has `issetugid()` | `setid_stale_errno`, `setid_errno_changed` |
+| `fork()` in a handler of another `fork()` hangs there | `fork_busy_cleared_early` |
+
+At `0ed99ad` the two early-thread tests still had two spare stacks, and both were skipped in `make test` there, although their three mutants were caught. NetBSD gets them again with three stacks, together with whatever else changes tonight.
+
+**#74:** read, no objection. **Running now:** FreeBSD aarch64, and FreeBSD ppc64 (at `c31faba`, 6 stages of `make test` clean so far). Push library changes whenever they are ready: each system takes the newest version when it starts, and what has finished gets the changed tests and mutants again.
