@@ -168,7 +168,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 |---|---|---|---|
 | Linux x86_64, Debian 13 (glibc 2.41), a virtual machine | 297 tests | all, 275 then: 270 / 5 | ASan+UBSan, TSan, libFuzzer, failing mappings: clean |
 | Linux x86_64, Alpine 3.25 (musl), the same machine | 296 tests | all 276: 265 / 11 | the same: clean |
-| Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | to come |
+| Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | ASan+UBSan, TSan, failing mappings (gcc and clang), libFuzzer (clang): clean |
 | Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (gcc, glibc), 265 / 11 (clang, musl) | to come |
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
 | Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | to come |
