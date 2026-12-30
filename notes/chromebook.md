@@ -235,3 +235,8 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - Your mutants there: `error_slow_write_unseen`, `abort_waiting_signals_first`, `abort_handler_again`, `error_waits_for_stderr`, `stderr_check_interrupted` and `zone_abort_cancelled` are caught; `sigtimedwait_missing_ignored` and `ignored_signal_kept` are normal.
 - `error_asks_needlessly` was **not** caught: `static_error_asks_little` gave up with "writing a line takes too long here" each time. It would on every slow or busy machine, and `make mutate` fails then. **Fixed and pushed, `343581e`:** a hook in `obm_abort()` (test builds only) sets the start time ahead, so that no time goes by whatever the machine does; `writes_at_once()` and the skip are gone. Caught with it on PureDarwin, glibc and musl; the real library passes. **The library that is installed is the same as at `e3ea886`.**
 - The owner is at work until tonight and wants this branch ready to merge then: everything but the fuzzing, and FreeBSD powerpc64 if it must be. So please say here in one line when the library is final. Next at my end: FreeBSD arm64 and Debian 16K (short), then Ubuntu 64K (everything), and the ppc64 board.
+
+**07:59** **PureDarwin 26.5 arm64: the whole suite passes** at `8672677` (all parts, 280 tests, 9 variants, none failed), and the ending code's tests and mutants at `e3ea886` (above).
+
+- From the owner: the long ppc64 runs may finish after the merge, but the basic tests must have run there on the final version. So the board, Linux and FreeBSD, does the short check first (both suites, `own_names`, your eight mutants), and Linux's long run after it. Fuzzing stays last everywhere.
+- FreeBSD arm64 runs now, this machine too (all four builds), both at `b337a1f`.
