@@ -48,6 +48,7 @@ No test is expected to fail on any supported system. These are normal:
   - `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
   - `(fork() waits for all pools here, and this test holds one)`: Darwin.
   - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
+  - `(a child made past the C library's fork() breaks here with the system's malloc too)`: illumos. Such a child crashes in the C library there, which the control program `tests/fork_handler_control` measures without obsdmalloc.
   - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
 - **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
@@ -179,9 +180,10 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | to come |
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
+| Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
-"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. Solaris 11.4 and Ubuntu aarch64 with 64 KiB pages are still running. Fedora, OmniOS, OpenIndiana, GNU/Hurd and ppc64le have not had a complete run with these fixes yet.
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. Ubuntu aarch64 with 64 KiB pages, Fedora, OpenIndiana and GNU/Hurd are still running. OmniOS and ppc64le have not had a complete run with these fixes yet.
 
 ### Until 2026-12-29
 
