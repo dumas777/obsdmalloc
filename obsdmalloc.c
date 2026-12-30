@@ -3434,14 +3434,6 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	}
 
 	REALSIZE(sz, r);
-	if (pool->mmap_flag) {
-		clear = 1;
-		if (!check) {
-			argsz = sz;
-			if (sz > MALLOC_MAXCHUNK)
-				argsz -= mopts.malloc_guard;
-		}
-	}
 	if (check) {
 		if (sz <= MALLOC_MAXCHUNK) {
 			if (mopts.chunk_canaries && sz > 0) {
@@ -3464,6 +3456,13 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			wrterror(pool, "recorded size %zu < %zu",
 			    REQSIZE(r, sz), argsz);
 		}
+	}
+	if (pool->mmap_flag) {
+		/* OBM FIX (#50): all of it, also if freezero() was told less */
+		clear = 1;
+		argsz = sz;
+		if (sz > MALLOC_MAXCHUNK)
+			argsz -= mopts.malloc_guard;
 	}
 	if (sz > MALLOC_MAXCHUNK) {
 		if (!MALLOC_MOVE_COND(sz)) {
@@ -3796,7 +3795,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					memset((char *)p + newsz, SOME_JUNK,
 					    rnewsz - mopts.malloc_guard -
 					    newsz);
-				if (mopts.chunk_canaries)
+				/*
+				 * OBM FIX (#49): not where the block
+				 * counts as moved, if by 0 bytes: free()
+				 * looks for no canary there, so it never
+				 * hid this one
+				 */
+				if (mopts.chunk_canaries &&
+				    !MALLOC_MOVE_COND(gnewsz))
 					fill_canary(p, newsz, PAGEROUND(newsz));
 			}
 			ret = p;

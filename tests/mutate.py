@@ -371,6 +371,11 @@ MUTANTS = [
     ('shrink_failure_recalloc', 'obsdmalloc.c',
      [('\t\tif (r->req != oldsize + 1 &&\n\t\t    sz', '\t\tif (sz')],
      'static:static_shrink_guard_fails_G', []),
+    # the big cache still offers a block it dropped, and has unmapped
+    ('evicted_block_stays', 'obsdmalloc.c',
+     [('\t\t\td->bigcache[i].page = NULL;\n\t\t\td->bigcache[i].psize = 0;\n'
+       '\t\t}\n\t\t\n', '\t\t}\n\t\t\n')],
+     'static:static_close_fails_evicts', []),
     ('munmap_failure_aborts', 'obsdmalloc.c',
      [('\tif (errno != ENOMEM)\n\t\twrterror(d, "munmap %p", p);',
        '\twrterror(d, "munmap %p", p);')],
@@ -634,6 +639,17 @@ MUTANTS = [
     ('chunk_grow_shows_canary', 'obsdmalloc.c',
      [('\t\t\thide_canary(p, datasz, B2SIZE(info->bucket));\n', '')],
      'runner:realloc_no_canary_leak', []),
+    # a canary where free() looks for none, and so never hides it (#49)
+    ('large_same_pages_adds_canary', 'obsdmalloc.c',
+     [('if (mopts.chunk_canaries &&\n\t\t\t\t    !MALLOC_MOVE_COND(gnewsz))',
+       'if (mopts.chunk_canaries)')],
+     'runner:realloc_page_no_canary', []),
+    # freezero() of a part of a malloc_conceal() block clears just that (#50)
+    ('conceal_part_cleared', 'obsdmalloc.c',
+     [('\t\tclear = 1;\n\t\targsz = sz;\n\t\tif (sz > MALLOC_MAXCHUNK)\n',
+       '\t\tclear = 1;\n\t\tif (!check)\n\t\t\targsz = sz;\n'
+       '\t\tif (!check && sz > MALLOC_MAXCHUNK)\n')],
+     'static:static_munmap_fails', []),
     # covered by the tests found while porting to ottomalloc
     ('recalloc_same_page_start', 'obsdmalloc.c',
      [('\t\t\twrterror(pool, "bogus pointer %p", p);\n\t\tnewptr = p;',

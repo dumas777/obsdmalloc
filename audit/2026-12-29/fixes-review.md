@@ -52,3 +52,8 @@ Testing on Solaris and illumos found two more problems, both fixed and listed in
 
 - **OBM 47:** the order of the two `madvise()` calls in OBM 42 wrote the pages to swap there instead of dropping them.
 - **OBM 48:** in programs with threads on illumos, the library did not use the thread's own `errno`. This is older than the reviewed fixes. The review looked at the code, not at what each system's headers make of it.
+
+Porting these fixes to [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc) brought another review, by another independent instance of the same model. It found no memory corruption, no use of lost pages and no block without its guard page, but two gaps in the fixes above, both in code that comes from OpenBSD:
+
+- **OBM 49:** OBM 40 and 43 missed one place where a canary stayed readable: a block that `realloc()` had resized to just under a page.
+- **OBM 50:** where `munmap()` is refused (OBM 38), `freezero()` of a part of a `malloc_conceal()` block left the rest of it readable.

@@ -3848,7 +3848,40 @@ t_static_close_fails_fresh(void)
 }
 
 /*
- * ... and a cached block that could not be opened again was returned
+ * OBM FIX (#38): with option U, a block that cannot be closed does not go to
+ * the cache, but by then the big cache may have dropped another to make room.
+ * That one's slot must be empty: its memory is unmapped, and may be
+ * anybody's by now.
+ * (Without junk, which would write all 40 pages of every block.)
+ */
+static void
+t_static_close_fails_evicts(void)
+{
+	size_t sz = 40 * (size_t)sysconf(_SC_PAGESIZE);
+	static void *p[600];
+	int i;
+
+	for (i = 0; i < 600; i++)
+		CHECK((p[i] = malloc(sz)) != NULL);
+	for (i = 0; i < 300; i++)
+		free(p[i]);			/* fills the cache */
+	obm_test_nomem(-1, 1);
+	for (; i < 600; i++)
+		free(p[i]);
+	obm_test_nomem(-1, 0);
+	for (i = 0; i < 600; i++) {
+		p[i] = malloc(sz);
+		if (p[i] == NULL)
+			fprintf(stderr, "no memory for block %d\n", i);
+		CHECK(p[i] != NULL);
+		memset(p[i], i, 100);
+	}
+	for (i = 0; i < 600; i++)
+		CHECK(*(unsigned char *)p[i] == (unsigned char)i);
+}
+
+/*
+ * OBM FIX (#36): a cached block that could not be opened again was returned
  * closed.  It must be NULL, and the block must still be good afterwards.
  */
 static void
@@ -4062,7 +4095,7 @@ t_static_munmap_fails(void)
 	static void *small[3000];
 	void *q = NULL;
 	pid_t child;
-	int r, fd[2];
+	int r, k, fd[2];
 	char c;
 
 	for (i = 0; i < n; i++)
@@ -4092,24 +4125,32 @@ t_static_munmap_fails(void)
 	 * itself (Linux: if locked; Solaris, which lets only root lock
 	 * memory: if shared).
 	 */
-	p = malloc_conceal(3 * pg);
-	CHECK(p != NULL);
-	(void)mlock(p, 1);
-	memset(p, 0x5a, 3 * pg);
-	CHECK(pipe(fd) == 0);
-	child = fork();
-	CHECK(child != -1);
-	if (child == 0) {
-		/* until the parent is done, or gone */
+	for (k = 0; k < 2; k++) {
+		p = malloc_conceal(3 * pg);
+		CHECK(p != NULL);
+		(void)mlock(p, 1);
+		memset(p, 0x5a, 3 * pg);
+		CHECK(pipe(fd) == 0);
+		child = fork();
+		CHECK(child != -1);
+		if (child == 0) {
+			/* until the parent is done, or gone */
+			close(fd[1]);
+			_exit(read(fd[0], &c, 1) == 0 ? 0 : 1);
+		}
+		close(fd[0]);
+		/* all of the block, even if told to clear less: OBM FIX (#50) */
+		freezero(p, k == 0 ? 3 * pg : 10);
+		for (i = 0; i < 3 * pg; i++)
+			if (((volatile unsigned char *)p)[i] != 0)
+				break;
+		if (i < 3 * pg)
+			fprintf(stderr, "byte %zu is still there after "
+			    "freezero(p, %zu)\n", i, k == 0 ? 3 * pg : 10);
+		CHECK(i == 3 * pg);
 		close(fd[1]);
-		_exit(read(fd[0], &c, 1) == 0 ? 0 : 1);
+		CHECK(waitpid(child, &r, 0) == child && r == 0);
 	}
-	close(fd[0]);
-	freezero(p, 3 * pg);
-	for (i = 0; i < 3 * pg; i++)
-		CHECK(((volatile unsigned char *)p)[i] == 0);
-	close(fd[1]);
-	CHECK(waitpid(child, &r, 0) == child && r == 0);
 	obm_test_nomem(-1, 0);
 	for (i = 0; i < n; i++) {
 		CHECK((small[i] = malloc(2000)) != NULL);
@@ -4448,6 +4489,36 @@ static void
 t_free_hides_canary_large(void)
 {
 	canary_gone((size_t)sysconf(_SC_PAGESIZE) + 900);
+}
+
+/*
+ * OBM FIX (#49): a block resized to just under a page starts where its page does, but
+ * free() takes it for one that is shifted to the page's end, which has no
+ * canary.  realloc() wrote one all the same: free() neither checked it nor
+ * removed it, and the next owner could read it.  What lies behind such a
+ * block must be all the same: junk, or the program's own old bytes.
+ */
+static void
+t_realloc_page_no_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, other;
+	size_t from[3] = { pg, pg / 4 * 3, pg - 1 };
+	unsigned char *p;
+
+	for (i = 0; i < 3; i++) {
+		p = malloc(from[i]);
+		CHECK(p != NULL);
+		memset(p, 0x11, from[i]);
+		p = realloc(p, sz);
+		CHECK(p != NULL && p[0] == 0x11 && p[pg / 4 * 3 - 1] == 0x11);
+		for (other = 0, j = sz + 1; j < pg; j++)
+			other += p[j] != p[sz];
+		if (other > 1)
+			fprintf(stderr, "a canary behind a block of %zu bytes "
+			    "that had %zu\n", sz, from[i]);
+		CHECK(other <= 1);
+		free(p);
+	}
 }
 
 /*
@@ -5559,6 +5630,8 @@ static const struct test tests[] = {
 	{ "static_close_fails",	t_static_close_fails,	OPT("U"), E_SEGV, NULL },
 	{ "static_close_fails_fresh", t_static_close_fails_fresh, OPT("U"),
 	    E_OK, NULL },
+	{ "static_close_fails_evicts", t_static_close_fails_evicts, OPT("jjU"),
+	    E_OK, NULL },
 	{ "static_open_fails",	t_static_open_fails,	OPT("U"), E_OK, NULL },
 	{ "static_guard_fails",	t_static_guard_fails,	OPT("G"), E_OK, NULL },
 	{ "static_guard_fails_all", t_static_guard_fails, OPT("CFGJJU"), E_OK,
@@ -5583,6 +5656,8 @@ static const struct test tests[] = {
 	    E_OK, NULL, "S<" },
 	{ "free_hides_canary",	t_free_hides_canary,	OPT("C"), E_OK, NULL },
 	{ "free_hides_canary_large", t_free_hides_canary_large, OPT("C"),
+	    E_OK, NULL },
+	{ "realloc_page_no_canary", t_realloc_page_no_canary, OPT("C"),
 	    E_OK, NULL },
 	{ "static_findpool_last", t_static_findpool_last, NULL, E_OK, NULL },
 	{ "static_table_half_full", t_static_table_half_full, NULL, E_OK,
