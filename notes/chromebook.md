@@ -362,3 +362,9 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - glibc: `message_send_waits`, `message_sigpipe_to_all`, `raw_fork_error_to_parent`, `raw_fork_error_unsent`. musl: the first two, `raw_fork_error_unsent`, `fork_busy_cleared_early`, `setid_errno_changed`, `setid_stale_errno`, and three that need a PID namespace, which my chroot there does not have (`abort_refused_waits_pid1`, `abort_signals_only`, `abort_trap_caught`).
 - For `TESTING.md`: "Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 and 130 / 9 | to come". On the T1040 board the same 139 are running, not all 276 as I wrote above.
 - Now here: every mutant with clang and glibc and with gcc and musl, the two builds that were missing. Then complete suites at the final version on Debian with 16 KiB pages, FreeBSD and NetBSD, which have had the short check; then fuzzing.
+
+**14:47** **The owner is home and will merge on your side.** From here nothing is open: everything I have is pushed, and a trial merge into `master` has no conflicts (`notes/` stays out).
+
+- **Every mutant here with clang and glibc: 268 caught, 8 cannot show, none missed**, as with gcc and glibc. gcc with musl is a good half through, none missed.
+- **Next, in the owner's order: fuzzing with the final library**, one system at a time: this machine (4 KiB pages), Ubuntu with 64 KiB pages, FreeBSD arm64, NetBSD aarch64eb; on the T1040 board Linux, after its mutants. All sets of `make fuzz`, failing mappings, TSan and libFuzzer where the system has them. This replaces the complete suites in the virtual machines I had announced; those come after it.
+- After the merge I put results straight into `TESTING.md` on `master`, unless the owner says otherwise.
