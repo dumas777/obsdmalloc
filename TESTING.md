@@ -83,9 +83,9 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | Linux before 6.10, or a sandbox or container that refuses `mseal` | the nine sealing mutants, `seal_old_headers` |
 | Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap`, and with musl those of the first line |
 | FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
-| MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| MidnightBSD | the same as on FreeBSD |
 | NetBSD | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
-| DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants |
 | Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion`, `generator_nodump_not_again`, the three set-ID mutants, nearly all early-fork mutants |
 | illumos | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `recursion` |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants, `fork_takes_init_lock`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
@@ -93,7 +93,7 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
-Fifteen mutants and three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd) had their last complete run before that. Expect about the same there as on their nearest relative:
+The table does not repeat the mutants of this list, most of which only one or two systems can catch. They and the three groups at its end are new since 2026-12-29. illumos and GNU/Hurd had their last complete run before that: expect about the same there as on their nearest relative.
 
 - `raw_fork_error_to_parent` shows only where the C library's `pthread_kill()` takes a thread ID that it remembers, also in a child made by a bare `clone(2)`: with musl.
 - `raw_fork_error_unsent` is its counterpart, and shows only where `pthread_kill()` does nothing in such a child and reports success: FreeBSD.
@@ -159,7 +159,33 @@ gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That
 
 ## Where it has been tested
 
-The newest complete run on each system, with gcc and clang each; "everything" is the full suites, mutation testing and all the fuzzers. Older runs, with times and counts, are in [CLAUDE.md](CLAUDE.md), under "Testing".
+### 2026-12-30: with all fixes of the review
+
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each, no long ones.
+
+| System | Suites | Mutants | Fuzzing |
+|---|---|---|---|
+| Linux x86_64, Debian 13 (glibc 2.41), a virtual machine | 297 tests | all, 275 then: 270 / 5 | ASan+UBSan, TSan, libFuzzer, failing mappings: clean |
+| Linux x86_64, Alpine 3.25 (musl), the same machine | 296 tests | all 276: 265 / 11 | the same: clean |
+| Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (gcc, glibc), 265 / 11 (clang, musl) | to come |
+| Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
+| Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
+| Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | short check; complete earlier that day | 41: 36 / 5 | running |
+| Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | short check | 10: 9 / 1 | to come |
+| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | to come |
+| FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
+| FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
+| MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
+| NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | to come |
+| NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
+| DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
+| Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
+
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. Solaris 11.4 and Ubuntu aarch64 with 64 KiB pages are still running. Fedora, OmniOS, OpenIndiana, GNU/Hurd and ppc64le have not had a complete run with these fixes yet.
+
+### Until 2026-12-29
+
+The newest complete run on each system until then, with gcc and clang each; "everything" is the full suites, mutation testing and all the fuzzers. Older runs, with times and counts, are in [CLAUDE.md](CLAUDE.md), under "Testing".
 
 | System | As of | Compilers | What ran |
 |---|---|---|---|
