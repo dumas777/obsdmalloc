@@ -180,7 +180,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
-| NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | to come |
+| NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
