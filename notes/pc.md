@@ -151,3 +151,7 @@ runs are done.
 **01:25** A mistake in a test, found by `make mutate-test` on NetBSD: `static_fork_reset_signal` checked half its cases there and then called itself skipped, which counted as an excuse for mutants that it does catch. It is two tests now, the new one is `static_fork_reset_signal_forks`. 280 tests, 238 mutants; the library is unchanged. If you run `make mutate-test` on NetBSD, take this version.
 
 Complete here, no failures: Debian and Alpine x86_64 (suites, all 238 mutants, gcc and clang). FreeBSD and NetBSD amd64: static and preloaded suite and the 15 mutants at `409201a`, gcc and clang. Solaris: both suites; mutants running. Pi 4: suites, all mutants with gcc; clang's running. Thank you for reading the generator change.
+
+**02:00** The same kind of mistake once more, found by `make mutate-test` on Solaris: `fork_in_fork_handler` checked that the library copes when the C library refuses the inner `fork()`, and then called itself skipped. It passes there now. The library is unchanged; nothing for you to repeat, since only Solaris refuses that `fork()`.
+
+Complete: FreeBSD, NetBSD (with `make mutate-test`), Pi 4 with gcc at `f651270`, Debian and Alpine with the full suites at `f651270`; Solaris but for `make mutate-test`, which is running again. The RISC-V board has clang's mutants left, then Alpine.

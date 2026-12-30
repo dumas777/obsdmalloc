@@ -44,7 +44,7 @@ No test is expected to fail on any supported system. These are normal:
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
 - **Tests about `fork()` skipped.** They call `fork()` or raise signals at unusual moments, and the systems differ in what they allow. Each skip is measured, most of them with a small program that does not use obsdmalloc:
   - `(fork() while a handler of another fork() runs hangs here with the system's malloc too)`: NetBSD 11.1.
-  - `(the C library refuses fork() in a fork handler here)`, `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
+  - `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
   - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
   - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
 - **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.

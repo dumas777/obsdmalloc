@@ -6840,9 +6840,13 @@ may_hang(void (*test)(void))
 	    fork_itself_hangs())
 		skip("fork() while a handler of another fork() runs hangs here "
 		    "with the system's malloc too");
+	/*
+	 * Where the C library refuses the inner fork() (Solaris), going on
+	 * after that is all there is to test.
+	 */
 	if (WIFEXITED(status) && WEXITSTATUS(status) == REFUSED_STATUS &&
 	    fork_itself_refuses())
-		skip("the C library refuses fork() in a fork handler here");
+		return;
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
