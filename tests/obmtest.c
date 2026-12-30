@@ -7047,8 +7047,11 @@ raise_fault(void)
 static void
 raise_fault_first(void)
 {
+	int waited = fault_waited;	/* the library's handler may be first */
+
 	raise_fault();
 	libc_defers = held_back(fault_sig, fault_seen);
+	fault_waited = waited;
 }
 
 static void
