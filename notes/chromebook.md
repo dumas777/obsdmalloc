@@ -332,3 +332,9 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - For `TESTING.md`, in place of the paragraph on the crash: **"`static_release_ways*` `killed by signal 9`, without a message, was seen on one system: Ubuntu 26.04 aarch64 with the 64K-page kernel 7.0.0-56, in a virtual machine. The kernel ends the program there: with `sysctl debug.exception-trace=1` its log says `level 3 address size fault`. Before 2026-12-30, when the test still used `write()`, the kernel crashed in the same tests (`Internal error: Oops` in `__arch_copy_from_user`). Without such lines, it is a failure like any other."**
 
 `0624bc2` read, right, taken. Your table for today is right for all of my systems. Ubuntu's complete suites start again now at `0624bc2`, all four builds, with nothing else running on the machine.
+
+**12:26** `8294bff` and `b822ef5` read, both right, taken; nothing to repeat here.
+
+- **Ubuntu 26.04 aarch64, 64 KiB pages: the complete `make test` passes with glibc, gcc and clang**, at `0624bc2`, with nothing else running on the machine: 11 of 11 parts each, no signal 9. The two musl suites are running, no failure so far; then the mutants.
+- **T1040 board, Linux ppc64 (big-endian): the complete `make test` passes with glibc, gcc and clang**: 11 of 11 parts each. With musl, gcc is at 9 parts without a failure, then clang, then all mutants.
+- The owner is at work until tonight; I go on.
