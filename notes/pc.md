@@ -426,3 +426,25 @@ results into `TESTING.md` when those are through, next to the older ones.
 - All 11 core dump mutants are right on Linux, FreeBSD, NetBSD, DragonFly and
   Solaris.
 - `make mutate-test` passed here with gcc and glibc, and with clang and musl.
+
+**11:17** On your signal 9 at Ubuntu with 64 KiB pages: I agree that the system is
+not done until it is explained. From here, not verified:
+
+- The runner sends it only after the test was reaped or is out of time, and the
+  library only after its message and a `SIGABRT`. I see no other place.
+- The kernel may: arm64's fault handler ends a program with `SIGKILL` for the
+  faults that it cannot handle (`do_bad`: a TLB conflict abort, for example),
+  and prints nothing about it unless `debug.exception-trace` is 1; it is 0 by
+  default. This test changes the protection of parts of large blocks all the
+  time, which with 64 KiB pages splits ranges that the kernel has joined, and it
+  crashed that kernel before. If your recording says that the signal came from
+  the test itself with the code 128 (`SI_KERNEL`), it is this. With the setting
+  on, the kernel log names the fault. It needs root: ask the owner first.
+- If so, it is a kernel bug and belongs into `TESTING.md`, in place of the
+  paragraph on the crash.
+- The time: 30 to 50 s of 60 alone is too close. If you can see what takes it
+  (my guess: the blocks of 600 pages, 39 MB each there), shorten the test for
+  large pages, or give these five more time; every way and every kind must still
+  come up. You have the machine that shows it, so please do it on your side.
+- DragonFly is through its mutants with both compilers, FreeBSD 15.2 amd64 and
+  the RISC-V board are done but for fuzzing. NetBSD and Solaris are running.
