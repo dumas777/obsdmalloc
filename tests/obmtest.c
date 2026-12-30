@@ -2706,7 +2706,12 @@ makes_error(void)
 	if (in_generator)	/* a new child: no pool has random bytes */
 		obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
 		    NULL, 1);
+#ifdef __APPLE__
+	/* a large one belongs to no zone once it is freed: libmalloc's error */
+	p = malloc(100);
+#else
 	p = malloc(200000);	/* a large block, whatever the page size */
+#endif
 	free(p);
 	free(p);
 }
@@ -7027,6 +7032,18 @@ fork_itself_refuses(void)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 3;
 }
 
+/* Darwin's stops the program: a lock of its own, taken twice */
+static int
+fork_itself_traps(int sig)
+{
+	static char arg[] = "direct";
+	int status = fork_control(NULL);
+
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != sig)
+		status = fork_control(arg);
+	return WIFSIGNALED(status) && WTERMSIG(status) == sig;
+}
+
 static void
 forks_in_handlers(void)
 {
@@ -7083,6 +7100,10 @@ may_hang(void (*test)(void))
 	    fork_itself_hangs())
 		skip("fork() while a handler of another fork() runs hangs here "
 		    "with the system's malloc too");
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGTRAP &&
+	    fork_itself_traps(SIGTRAP))
+		skip("fork() while a handler of another fork() runs ends the "
+		    "program here with the system's malloc too");
 	/*
 	 * Where the C library refuses the inner fork() (Solaris), going on
 	 * after that is all there is to test.
