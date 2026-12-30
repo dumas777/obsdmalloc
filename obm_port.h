@@ -776,6 +776,14 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 /* this fails as it does in a sandbox that refuses it; so does obm_raise() */
 #define kill(p, s)	\
 	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
+#undef sigaction
+#define sigaction(s, a, o)	\
+	(obm_test_pthread_call("sigaction") != 0 ? (errno = EPERM, -1) : \
+	    sigaction(s, a, o))
+#undef sigpending
+#define sigpending(s)	\
+	(obm_test_pthread_call("sigpending") != 0 ? (errno = EPERM, -1) : \
+	    sigpending(s))
 /* refused as well, every time, once obm_test_no_sleep() was called */
 OBM_HIDDEN extern int	obm_sleep_refused;
 #define nanosleep(t, r)	\

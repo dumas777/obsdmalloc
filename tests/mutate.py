@@ -732,10 +732,11 @@ MUTANTS = [
        '"sigtimedwait") != 0)\n\t\t\treturn;\n')],
      'static:static_error_no_sigtimedwait', []),
     ('message_sigpipe_to_all', 'obm_random.c',
-     [('\t\tif (r > 0 && (p.revents & POLLHUP) != 0)\n\t\t\treturn;\n', '')],
+     [('\t\tif (r > 0 && (p.revents & POLLHUP) != 0)\n\t\t\treturn i > 0;\n',
+       '')],
      'static:error_ends_program', []),
     ('message_waits_poll_error', 'obm_random.c',
-     [('\t\t\tif (r > 0 && errno != ENOTSOCK)\n\t\t\t\treturn;\n', '')],
+     [('\t\t\tif (r > 0 && errno != ENOTSOCK)\n\t\t\t\treturn 1;\n', '')],
      'static:error_ends_program', []),
     ('message_send_waits', 'obm_random.c',
      [('(MSG_DONTWAIT | MSG_NBIO | MSG_NOSIGNAL)',
@@ -747,10 +748,11 @@ MUTANTS = [
        '\tabort();\n\tif (!again && obm_handler_may_run(&old)) {\n')],
      'static:static_error_without_abort', []),
     ('abort_handler_kept', 'obm_random.c',
-     [('\t(void)sigaction(SIGABRT, &dfl, NULL);\n', '')],
+     [('last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;',
+       'last = getpid() != 1;')],
      'static:static_error_without_abort', []),
     ('abort_blocked', 'obm_random.c',
-     [('\tobm_send_abort(&set, 1);\n', '\tobm_send_abort(NULL, 1);\n')],
+     [('\tobm_send_abort(&set, last);\n', '\tobm_send_abort(NULL, last);\n')],
      'static:static_error_without_abort', []),
     # called again, a crash handler waits for a lock that it has itself
     ('abort_opened_for_handler', 'obm_random.c',
@@ -771,7 +773,33 @@ MUTANTS = [
       ('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
     # another signal's handler runs first, and jumps out
     ('abort_waiting_signals_first', 'obm_random.c',
-     [('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
+     [('\t\tif (late)\n\t\t\tobm_forget_signals();\n', '')],
+     'static:error_ends_program', []),
+    # the SIGPIPE of the message's write()
+    ('message_sigpipe_waits', 'obm_random.c',
+     [('\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 ||\n'
+       '\t\t\t    i > 0;\n',
+       '\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 && i > 0;\n')],
+     'static:error_ends_program', []),
+    # a sandbox may end the thread for it
+    ('error_asks_needlessly', 'obm_random.c',
+     [('\t\tif (late)\n', '\t\tif (1)\n')],
+     'static:static_error_asks_little', []),
+    ('error_waits_at_once', 'obm_random.c',
+     [('i == 0 ? 0 : 10);', '10);'), ('i <= 10; i++) {\t/* a', 'i < 1; i++) {\t/* a')],
+     'static:error_message_arrives', []),
+    # the handler runs for somebody else's SIGABRT and for the library's
+    ('abort_from_outside_kept', 'obm_random.c',
+     [('\t\t(void)sigaddset(&waiting, SIGABRT);',
+       '\t\t(void)sigdelset(&waiting, SIGABRT);')],
+     'static:error_ends_program', []),
+    # the other threads go on for a second, and nothing comes of it
+    ('abort_refused_waits_pid1', 'obm_random.c',
+     [(' && getpid() != 1;', ';')], 'static:static_abort_refused_pid1', []),
+    ('abort_refused_waits_action', 'obm_random.c',
+     [('last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;',
+       'last = (sigaction(SIGABRT, &dfl, NULL), getpid() != 1);')],
+     'static:static_abort_at_once', []),
     ('error_leaves_signals_open', 'obm_random.c',
      [('\tblocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;\n',
        '\tblocked = 0;\n')],
@@ -799,25 +827,25 @@ MUTANTS = [
      'static:raw_fork_error_spares_parent', []),
     # an error in the program's SIGABRT handler: until the stack runs out
     ('abort_handler_again', 'obm_random.c',
-     [('\tint blocked, again = obm_tget(obm_ending);\n',
-       '\tint blocked, again = 0;\n')], 'static:error_ends_program', []),
+     [('late = 0, again = obm_tget(obm_ending);\n',
+       'late = 0, again = 0;\n')], 'static:error_ends_program', []),
     # as if each file had a flag of its own
     ('abort_handler_again_random', 'obm_random.c',
      [('\tobm_tset(obm_ending, 1);\n',
        '\tif (strstr(msg, "random") == NULL)\n\t\tobm_tset(obm_ending, 1);\n')],
      'static:static_random_error_ends', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
     ('error_waits_for_stderr', 'obm_random.c',
-     [('\t\tobm_error_message(msg, len);\n',
+     [('\t\tlate = obm_error_message(msg, len);\n',
        '\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n')],
      'static:error_ends_program', []),
     ('stderr_check_interrupted', 'obm_random.c',
-     [('\t\tif (r > 0 || (r == -1 && errno != EINTR)) {\n',
-       '\t\tif (r != 0) {\n')], 'static:static_error_without_abort', []),
+     [('\t\tif (r > 0 || (r == -1 && errno != EINTR))\n',
+       '\t\tif (r != 0)\n')], 'static:static_error_without_abort', []),
     ('message_in_pieces', 'obm_random.c',
-     [('\t\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n\t\t\treturn;',
-       '\t\t\t(void)!obm_write(STDERR_FILENO, msg, 5);\n'
-       '\t\t\t(void)!obm_write(STDERR_FILENO, msg + 5, len - 5);\n'
-       '\t\t\treturn;')], 'static:error_message_arrives', []),
+     [('\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 ||\n',
+       '\t\t\treturn obm_write(STDERR_FILENO, msg, 5) == -1 ||\n'
+       '\t\t\t    obm_write(STDERR_FILENO, msg + 5, len - 5) == -1 ||\n')],
+     'static:error_message_arrives', []),
     ('message_to_socket_lost', 'obm_random.c',
      [('\t\tif (obm_send_now(STDERR_FILENO, msg, len) > 0)\n', '\t\tif (0)\n')],
      'static:error_message_arrives', []),
@@ -1413,6 +1441,12 @@ NORMAL = {
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to trust'),
     'abort_signals_only': ('notest', None, 'see its test'),
+    'abort_refused_waits_pid1': ('notest', None, 'see its test'),
+    'abort_from_outside_kept': ('probe', lambda: takes_no_signals(),
+        'a signal that waits cannot be taken here, only ignored'),
+    'message_sigpipe_waits': ('probe', lambda: pipe_hangs_up(),
+        'poll() here says of a pipe that nobody reads, and the message is not '
+        'written'),
     'abort_trap_caught': ('notest', None, 'see its test'),
     'message_prefix_whole': ('notest', None, 'see its test'),
     'message_in_pieces': ('probe', lambda: no_packet_pipes(),
@@ -1847,6 +1881,36 @@ def no_sigtimedwait():
     return probe('probe_sigtimedwait', '#include "%s/obm_port.h"\n'
                  'int main(void) { return OBM_HAVE_SIGTIMEDWAIT; }\n'
                  % REPO) == 0
+
+
+def takes_no_signals():
+    return no_sigtimedwait() or probe('probe_takes', """
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+int main(void) {
+	struct timespec none = { 0, 0 };
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);		/* Solaris refuses an empty set */
+	return sigtimedwait(&s, 0, &none) == -1 && errno == EAGAIN;
+}
+""") == 0
+
+
+def pipe_hangs_up():
+    return probe('probe_hangup', """
+#include <poll.h>
+#include <unistd.h>
+int main(void) {
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2];
+	if (pipe(fds) != 0 || close(fds[0]) != 0)
+		return 2;
+	p.fd = fds[1];
+	return poll(&p, 1, 0) != 1 || (p.revents & POLLHUP) == 0;
+}
+""") == 0
 
 
 def no_poll_error():

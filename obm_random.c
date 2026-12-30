@@ -110,32 +110,36 @@ obm_send_now(int fd, const char *msg, size_t len)
  * write()'s SIGPIPE is for the whole process on NetBSD, and ended the program in
  * another thread.  POLLERR without POLLOUT may also be a full socket with
  * something in its error queue: a write() would wait.
+ *
+ * Returns 1 if signals may have arrived meanwhile: it waited, or the write()
+ * failed (SIGPIPE).
  */
-static void
+static int
 obm_error_message(const char *msg, size_t len)
 {
 	struct pollfd p = { STDERR_FILENO, POLLOUT, 0 };
 	int i, r;
 
-	for (i = 0; i < 10; i++) {	/* a signal may end a step early */
-		r = obm_poll(&p, 10);
+	for (i = 0; i <= 10; i++) {	/* a signal may end a step early */
+		r = obm_poll(&p, i == 0 ? 0 : 10);
 		if (r > 0 && (p.revents & POLLHUP) != 0)
-			return;
+			return i > 0;
 #if OBM_HAVE_SEND
 		/* a socket in part full: Linux says so from a quarter on */
 		if (r == 0 || (r > 0 &&
 		    (p.revents & (POLLOUT | POLLNVAL)) == 0)) {
 			if (obm_send_now(STDERR_FILENO, msg, len) > 0)
-				return;
+				return i > 0;
 			if (r > 0 && errno != ENOTSOCK)
-				return;
+				return 1;
 		}
 #endif
-		if (r > 0 || (r == -1 && errno != EINTR)) {
-			(void)!obm_write(STDERR_FILENO, msg, len);
-			return;		/* poll() may not be able to say */
-		}
+		/* poll() may not be able to say */
+		if (r > 0 || (r == -1 && errno != EINTR))
+			return obm_write(STDERR_FILENO, msg, len) == -1 ||
+			    i > 0;
 	}
+	return 1;
 }
 
 /*
@@ -179,7 +183,8 @@ obm_raise(int sig)
  * But it does if this is the last SIGABRT, with the default action (last != 0),
  * and it was sent: the program is ending then, as soon as the thread that the
  * system chose gets to run.  SIGKILL came first, and there was no core file, as
- * if somebody had killed the program.
+ * if somebody had killed the program.  Not where that signal cannot end it: the
+ * default action was refused, too, or this is process 1 of a container.
  */
 static void
 obm_send_abort(const sigset_t *after, int last)
@@ -205,6 +210,10 @@ obm_send_abort(const sigset_t *after, int last)
  * with two flaws: Linux does not start an interval timer again whose signal was
  * thrown away like that, and a child that another thread makes in that moment
  * goes on ignoring it.  128: no system has more signals.
+ *
+ * SIGABRT is among them if somebody else sent it: the program's handler would
+ * run for that one, and again for the library's.  It is never ignored: another
+ * thread may be in abort().
  */
 static void
 obm_forget_signals(void)
@@ -220,7 +229,7 @@ obm_forget_signals(void)
 	for (i = 0; i < 10000; i++) {
 		(void)sigemptyset(&waiting);
 		(void)sigpending(&waiting);
-		(void)sigdelset(&waiting, SIGABRT);
+		(void)sigaddset(&waiting, SIGABRT);	/* Solaris: not empty */
 #if defined(OBM_TEST_HOOKS)
 		if (obm_test_pthread_call("sigtimedwait") != 0)
 			break;
@@ -285,7 +294,7 @@ obm_abort(const char *msg, size_t len)
 {
 	struct sigaction dfl;
 	sigset_t set, old;
-	int blocked, again = obm_tget(obm_ending);
+	int blocked, last, late = 0, again = obm_tget(obm_ending);
 	size_t i;
 
 	if (!obm_threads_ready()) {	/* poll(2) is a cancellation point */
@@ -302,23 +311,26 @@ obm_abort(const char *msg, size_t len)
 	(void)sigemptyset(&old);
 	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	if (len != 0)
-		obm_error_message(msg, len);
+		late = obm_error_message(msg, len);
 	/*
 	 * The program's own handler comes first, but only once: one that ran
 	 * into an error itself is back here.  The program's other signals are
-	 * open again while it runs.
+	 * open again while it runs.  Those that waited are forgotten, but only
+	 * if there was time for any: a sandbox may end this thread, and not the
+	 * others, for a system call that it does not expect.
 	 */
 	if (!again && obm_handler_may_run(&old)) {
-		obm_forget_signals();
+		if (late)
+			obm_forget_signals();
 		obm_send_abort(blocked ? &old : NULL, 0);
 	}
 	/* no handler, or it returned: now nothing but SIGABRT gets through */
 	memset(&dfl, 0, sizeof(dfl));
 	dfl.sa_handler = SIG_DFL;
 	(void)sigemptyset(&dfl.sa_mask);
-	(void)sigaction(SIGABRT, &dfl, NULL);
+	last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;
 	(void)sigdelset(&set, SIGABRT);
-	obm_send_abort(&set, 1);
+	obm_send_abort(&set, last);
 	/*
 	 * Solaris' libc holds signals back while fork handlers run, and once
 	 * it did so for one that the program catches, blocks all others.

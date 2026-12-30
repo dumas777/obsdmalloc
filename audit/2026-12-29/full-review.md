@@ -168,8 +168,13 @@ The changes for 37 to 43 were read once more, with 16 small programs. All of the
 | 46 | Low | Where a sandbox refuses a signal to one thread, the error of a second thread sent `SIGABRT` to the process, and `SIGKILL` at once: 95 of 100 programs ended by the second, without a core file. | It waits up to a second for the first to work, if that is the last one and was sent. Test `static_abort_refused_thread`; the first version waited 10 ms, which was not enough on a busy machine |
 | 47 | Low | On NetBSD, the `SIGPIPE` of a write to a pipe that nobody reads goes to the whole process. In a program with threads another one took it, and the program ended by `SIGPIPE`, without its handler for `SIGABRT`. Suspected by the review, seen in the test. | Nothing is written if `poll()` says that nobody reads |
 | 48 | Low | `send()` with `MSG_DONTWAIT` waits for room in a full local socket on NetBSD and Solaris, so an error did not end a program with such a `stderr`. | NetBSD has a second flag for it (`MSG_NBIO`). On Solaris the library does without `send()` |
+| 49 | Low | The wait of 46 was a second long also where that signal can end nothing: in process 1 of a container, or where the sandbox refuses `sigaction()` as well and the program catches `SIGABRT`. The other threads went on meanwhile. | It does not wait there |
+| 50 | Low | If the program catches `SIGABRT`, two more system calls came after an error (`sigpending()`, `sigtimedwait()`), which a sandbox that ends a thread for an unexpected call could answer with the end of that thread alone. | They are made only if the message had to wait, or could not be written: only then can signals have piled up |
+| 51 | Informational | If somebody else sent `SIGABRT` while the message waited, the program's handler for it ran twice. | That one is taken away like the others, where there is `sigtimedwait()` |
 
-The tests are new cases in `error_ends_program`: a timer that ends a hanging program, a full socket, and a second thread while nobody reads. `static_error_no_sigtimedwait` runs the other way of 44.
+The tests are new cases in `error_ends_program`: a timer that ends a hanging program, a full socket, and a second thread while nobody reads. `static_error_no_sigtimedwait` runs the other way of 44. For 49 to 51: `static_abort_refused_pid1`, `static_abort_at_once`, `static_error_asks_little`, and one more case in `error_ends_program`.
+
+49 to 51 come from the same reviewer's last look at the fixes of 44 to 48, which are otherwise closed, in obsdmalloc and in ottomalloc.
 
 ## Limits of this review
 

@@ -278,3 +278,24 @@ for `cancel_during_error_handler`, `static_abort_at_once`,
 If Darwin's `send()` waits in a full local socket: Solaris' does whatever the
 flags, and `obm_port.h` takes `OBM_HAVE_SEND` back there. The same line for
 Darwin, with a measurement in the comment, is all that it needs.
+
+**07:45** Thank you for the runs at `ef19f17`. The library changed once more, in
+`obm_abort()`, `obm_error_message()` and `obm_forget_signals()` only. The
+reviewer took a last look, confirmed the fixes of 44 to 48, and found two small
+things that only sandboxes show, and one for information (49 to 51 in
+`audit/2026-12-29/full-review.md`):
+
+- no wait of a second in process 1 of a container, or if `sigaction()` is
+  refused, too;
+- `sigpending()` and `sigtimedwait()` only if the message had to wait;
+- somebody else's `SIGABRT` that arrives meanwhile no longer makes the program's
+  handler run twice.
+
+294 tests, 273 mutants. Checked: Linux (glibc, musl), FreeBSD, NetBSD, Solaris.
+Your complete suites stay valid. At this code please run only: the tests with
+`error` or `abort` in their names, and these mutants: `abort_from_outside_kept`
+`abort_refused_waits_pid1` `abort_refused_waits_action` `message_sigpipe_waits`
+`error_asks_needlessly` `error_waits_at_once` `abort_waiting_signals_first`
+`stderr_check_interrupted`. On PureDarwin, `abort_from_outside_kept` should be
+normal (no `sigtimedwait()`), and the new case in `error_ends_program` allows
+two runs of the handler there.
