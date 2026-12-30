@@ -112,3 +112,12 @@ cover, please correct the row (PureDarwin's and the ppc64 ones above all).
 At `70221ad` so far: the complete suites pass on Linux x86_64 (glibc) and
 FreeBSD amd64, gcc and clang each. Running: musl, NetBSD, the Raspberry Pi 4,
 the RISC-V board, all mutants. Then Solaris.
+
+**23:50** Pushed, **the library changed**, for Solaris only (test builds also on
+Linux): `obm_nodump_again()` (#74) now also marks the conceal pool's region
+table and `chunk_info` pages. They hold addresses and sizes, no contents. Found
+by the port to ottomalloc. Two new mutants, 231 now, caught on Solaris and Linux.
+Nothing to repeat for you: the installed library is the same on your systems.
+
+arc4random-musl: the fix is ready (tests, glibc and musl), and waits for the
+owner.

@@ -1979,6 +1979,10 @@ obm_test_record(int which, void *p)
 	struct region_info *r;
 	struct chunk_info *info;
 
+	if (which >= 10) {		/* the pool of malloc_conceal() */
+		d = mopts.malloc_pool[0];
+		which -= 10;
+	}
 	if (which == 0)
 		return d->r;
 	if (which == 3)
@@ -4715,15 +4719,17 @@ obm_reset_pools(uint32_t lost)
  * OBM FIX (#74): in a fork child, where the kernel does not pass on the mark:
  * keep out of core dumps again what the parent kept out, that is the options
  * page with the canaries' key, the random state, and all memory from
- * malloc_conceal().  Best effort, as in the parent.
+ * malloc_conceal(), with the pool's own records about it.  Best effort, as in
+ * the parent.
  */
 static void
 obm_nodump_again(int conceal_pool_lost)
 {
 	struct dir_info *d = mopts.malloc_pool[0];
+	struct chunk_info *info;
 	int saved_errno = errno;
 	size_t i, len;
-	void *p;
+	void *p, *last = NULL;
 
 	if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0)
 		(void)madvise((void *)&malloc_readonly,
@@ -4731,15 +4737,35 @@ obm_nodump_again(int conceal_pool_lost)
 	(void)madvise((void *)mopts.reservoir, OBM_RESERVOIRS_SIZE,
 	    MADV_DONTDUMP);
 	/* a pool that was busy at fork() may have been cut off in mid-change */
-	for (i = 0; !conceal_pool_lost && i < d->regions_total; i++) {
+	if (conceal_pool_lost)
+		goto done;
+	if (d->regions_total > 0)
+		(void)madvise((void *)d->r, PAGEROUND(d->regions_total *
+		    sizeof(*d->r)), MADV_DONTDUMP);
+	for (i = 0; i < d->regions_total; i++) {
 		p = d->r[i].p;
 		if (p == NULL)
 			continue;
+		len = PAGEROUND(d->r[i].size);
 		/* a page of chunks has the bucket's number in the low bits */
-		len = ((uintptr_t)p & MALLOC_PAGEMASK) != 0 ? MALLOC_PAGESIZE :
-		    PAGEROUND(d->r[i].size);
+		if (((uintptr_t)p & MALLOC_PAGEMASK) != 0) {
+			info = (struct chunk_info *)d->r[i].size;
+			(void)madvise(MASK_POINTER(info), MALLOC_PAGESIZE,
+			    MADV_DONTDUMP);
+			len = MALLOC_PAGESIZE;
+		}
 		(void)madvise(MASK_POINTER(p), len, MADV_DONTDUMP);
 	}
+	for (i = 0; i <= BUCKETS; i++)
+		for (info = OBM_LIST_FIRST(&d->chunk_info_list[i]);
+		    info != NULL; info = OBM_LIST_NEXT(info, entries)) {
+			/* many are in one page, one after the other */
+			if ((p = MASK_POINTER(info)) != last)
+				(void)madvise(p, MALLOC_PAGESIZE,
+				    MADV_DONTDUMP);
+			last = p;
+		}
+done:
 	errno = saved_errno;
 }
 #endif

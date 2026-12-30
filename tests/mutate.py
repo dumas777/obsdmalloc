@@ -853,6 +853,18 @@ MUTANTS = [
      [('\t\t(void)madvise(MASK_POINTER(p), len, MADV_DONTDUMP);\n',
        '\t\t(void)len;\n')],
      'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_table_not_again', 'obsdmalloc.c',
+     [('\tif (d->regions_total > 0)\n\t\t(void)madvise((void *)d->r,',
+       '\tif (d->regions_total > 0 && len == 1)\n\t\t(void)madvise((void *)d->r,'),
+      ('\tif (conceal_pool_lost)\n\t\tgoto done;\n',
+       '\tif (conceal_pool_lost)\n\t\tgoto done;\n\tlen = 0;\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_info_not_again', 'obsdmalloc.c',
+     [('\t\t\t(void)madvise(MASK_POINTER(info), MALLOC_PAGESIZE,\n'
+       '\t\t\t    MADV_DONTDUMP);\n', ''),
+      ('\t\t\tif ((p = MASK_POINTER(info)) != last)\n',
+       '\t\t\tif ((p = MASK_POINTER(info)) == NULL)\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
     ('generator_nodump_not_again', 'obm_random.c',
      [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
        '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\t')],
@@ -1276,6 +1288,8 @@ NORMAL = {
         'the system has no way to keep a mapping out of core dumps'),
     'nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
     'conceal_nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_table_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_info_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
     'generator_nodump_not_again': ('unreached',
         [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
           '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\tabort();')],

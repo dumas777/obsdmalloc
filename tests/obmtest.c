@@ -3677,7 +3677,7 @@ t_static_secrets_nodump(void)
 static struct {
 	char *p;
 	size_t len;
-} unmarked[8];
+} unmarked[12];
 static int unmark_errors, unmarks;
 
 static void
@@ -3686,7 +3686,7 @@ unmark_in_child(void)
 	int i;
 
 	unmarks++;
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 12; i++)
 		/* no allocation here: it would put the child in order */
 		if (unmarked[i].len != 0 && madvise(unmarked[i].p,
 		    unmarked[i].len, MADV_DODUMP) != 0)
@@ -3712,6 +3712,15 @@ t_static_fork_nodump(void)
 		unmarked[n].p = lo;
 		unmarked[n++].len = ((size_t)(p - lo) + sizes[i] + pg - 1) &
 		    ~(pg - 1);
+		if (i > 0)
+			continue;
+		/* where the blocks are, and what is known of small ones */
+		unmarked[n].p = obm_test_record(10, NULL);
+		unmarked[n++].len = pg;
+		unmarked[n].p = (char *)((uintptr_t)obm_test_record(11, p) &
+		    ~(pg - 1));
+		CHECK(unmarked[n].p != NULL);
+		unmarked[n++].len = pg;
 	}
 	unmarked[n].p = (char *)a[0];
 	unmarked[n++].len = a[1];
@@ -3742,14 +3751,16 @@ t_static_fork_nodump(void)
 #endif
 #elif defined(HAVE_CORE_FILE)
 /*
- * The child writes the three areas into a file straight from where they are;
+ * The child writes these areas into a file straight from where they are;
  * nothing of them may be in its core file.
  */
+enum { SECRET_AREAS = 5 };
 static struct secret_area {
 	const char *what;
 	uintptr_t at;
 	size_t len;
-} secret_areas[3];
+	int min;		/* look at 32 bytes if so many are not 0 */
+} secret_areas[SECRET_AREAS];
 static int secrets_fd = -1;
 
 static void
@@ -3761,7 +3772,7 @@ fill_secrets(void)
 	if (p == NULL)
 		_exit(1);
 	core_mark(p, 0);		/* ordinary memory is dumped */
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < SECRET_AREAS; i++)
 		if (secret_areas[i].len != 0 && write(secrets_fd,
 		    (void *)secret_areas[i].at, secret_areas[i].len) !=
 		    (ssize_t)secret_areas[i].len)
@@ -3777,7 +3788,7 @@ look_secrets(const unsigned char *core, size_t len)
 	int i, k, parts, found;
 
 	CHECK(core_has_mark(core, len, 0));
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < SECRET_AREAS; i++) {
 		parts = found = 0;
 		/* a few parts of each that are not mostly zeros */
 		for (at = 0; at + 32 <= secret_areas[i].len && parts < 4;
@@ -3786,7 +3797,7 @@ look_secrets(const unsigned char *core, size_t len)
 			    32);
 			for (j = 0, k = 0; j < 32; j++)
 				k += part[j] != 0;
-			if (k < 24)
+			if (k < secret_areas[i].min)
 				continue;
 			parts++;
 			for (j = 0; j + 32 <= len; j++)
@@ -3812,6 +3823,8 @@ t_static_secrets_nodump(void)
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	uintptr_t a[9];
 	FILE *f = tmpfile();
+	void *p = NULL;
+	int i;
 
 	CHECK(f != NULL);
 	free(malloc(1));
@@ -3820,12 +3833,24 @@ t_static_secrets_nodump(void)
 	secret_areas[0].what = "the options page";
 	secret_areas[0].at = a[0];
 	secret_areas[0].len = a[1];
+	secret_areas[0].min = secret_areas[1].min = secret_areas[2].min = 24;
 	secret_areas[1].what = "the pools' random state";
 	secret_areas[1].at = a[4] + pg;
 	secret_areas[1].len = a[5] - 2 * pg;
 	secret_areas[2].what = "the process-wide random state";
 	secret_areas[2].at = a[7] + pg;
 	secret_areas[2].len = a[7] == 0 ? 0 : pg;
+	/* addresses and sizes, which have more zeros in them */
+	for (i = 0; i < 40; i++)
+		CHECK((p = malloc_conceal(i < 20 ? 100 * pg + i : 40)) != NULL);
+	secret_areas[3].what = "the table of malloc_conceal()'s blocks";
+	secret_areas[3].at = (uintptr_t)obm_test_record(10, NULL);
+	secret_areas[3].len = pg;
+	secret_areas[3].min = 12;
+	secret_areas[4].what = "the records of malloc_conceal()'s small blocks";
+	secret_areas[4].at = (uintptr_t)obm_test_record(11, p) & ~(pg - 1);
+	secret_areas[4].len = pg;
+	secret_areas[4].min = 12;
 	search_core_files(fill_secrets, look_secrets);
 	fclose(f);
 }
