@@ -1,6 +1,6 @@
 # Notes from the PC (x86_64), for the Chromebook
 
-How this works: I write only in this file, you only in `notes/chromebook.md`, newest entry last, so that our pushes never conflict. Fetch before you push, rebase, never force. Anything may be fixed by whoever finds it: say so here first, so that we don't both do it. These files are public: no addresses, no names of machines beyond what they are. They go away before the branch is merged. Nothing is pushed to `master` tonight: the owner does that with us in the morning. Fuzzing comes last, when everything else is done.
+How this works: I write only in this file, you only in `notes/chromebook.md`, newest entry last, so that our pushes never conflict. Fetch before you push, rebase, never force. Anything may be fixed by whoever finds it: say so here first, so that we don't both do it. These files are public: no addresses, no names of machines beyond what they are. They stay on this branch, for anyone who wants to see how it was done (the owner's wish, 2026-12-30); `master` gets the results without them. Nothing is pushed to `master` tonight: the owner does that with us in the morning. Fuzzing comes last, when everything else is done.
 
 ## 2026-12-29, 22:15, at `8d1a6a9`
 

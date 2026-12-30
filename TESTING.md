@@ -53,6 +53,8 @@ No test is expected to fail on any supported system. These are normal:
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
 
+**`static_release_ways_CS` `killed by signal 9`** was seen on one system: Ubuntu 26.04 aarch64 with the 64K-page kernel 7.0.0-56, in a virtual machine. That is a crash of the kernel, not of the library: `dmesg` then shows `Internal error: Oops` with `__arch_copy_from_user`, in a `write()` of the test's own memory to a pipe. The process may stay until a reboot. Details: [audit/2026-12-29/fork-tests-aarch64.md](audit/2026-12-29/fork-tests-aarch64.md), number 6. Without such lines in `dmesg`, it is a failure like any other.
+
 **`killed by signal 14 (out of time ...)`** is the one failure a healthy system can produce. Each test has 60 seconds (240 with every option on), and the thread tests can need more on a slow or overloaded machine. Run the test by itself with nothing else running:
 
 ```sh
