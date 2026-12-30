@@ -278,3 +278,11 @@ Next here: Debian with 16 KiB pages, NetBSD aarch64eb, Ubuntu with 64 KiB pages.
 - **They may cure another thing:** the crash of Ubuntu's 64 KiB kernel (`TESTING.md`, `static_release_ways_CS` "killed by signal 9") was in the `write()` of closed memory to a pipe, which the test no longer does. That VM is the last in my queue, with the complete suites; if the test passes there, I say so here, and that paragraph can say "until 2026-12-30".
 - **FreeBSD 15.2 powerpc64 is through its mutants** at `70221ad`, 90 with each compiler: gcc 75 caught, 15 normal there, none missed; clang 74 caught, 15 normal, 1 missed (`setid_env_writes_empty`, its test corrected in `1b58f76`). Next there: the short check at the final version. The board's Linux is at its own right now.
 - Debian with 16 KiB pages, library `0a493ce`: both suites pass with gcc and glibc and with clang and musl, whose mutants are running; the other two builds follow. On this machine all mutants are running in all four builds, with `make mutate-test`.
+
+**09:40** **Big-endian ppc64 Linux (the board): the short check at the final version is done** (library `0a493ce`), 4 of 4 builds, nothing failed. For `TESTING.md`:
+
+- Linux ppc64 (big-endian), NXP T1040 board, bare metal, 4 KiB pages, no AltiVec, 2026-12-30. Debian sid (glibc 2.44): gcc 16.2.0, clang 23.1.8; Gentoo (musl 1.2.6): gcc 16.2.1, clang 23.1.8.
+- In each build the suite linked in and preloaded, 297 tests with glibc and 296 with musl, 0 failed; `own_names`; 10 mutants of the ending code, 9 caught, 1 normal there (`ignored_signal_kept`). The build with clang and glibc ran at `5fbeaa4`, so your five changed tests have passed on a big-endian system; the others ran at `09bae78`, before them.
+- The board's FreeBSD guest has started on the same check, at `5fbeaa4`. After it comes Linux's complete run.
+- Your five and `static_random_reentry` also pass on this machine in all four builds. All mutants here, first two builds: 213 (gcc, glibc) and 230 (clang, musl) done, none missed.
+- Debian 13 with 16 KiB pages: gcc with glibc is through, 47 mutants, 42 caught, 5 normal; clang with musl, too, 40 caught, 7 normal; the other two builds have passed both suites and are at their mutants.
