@@ -168,11 +168,13 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 |---|---|---|---|
 | Linux x86_64, Debian 13 (glibc 2.41), a virtual machine | 297 tests | all, 275 then: 270 / 5 | ASan+UBSan, TSan, libFuzzer, failing mappings: clean |
 | Linux x86_64, Alpine 3.25 (musl), the same machine | 296 tests | all 276: 265 / 11 | the same: clean |
+| Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | to come |
 | Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (gcc, glibc), 265 / 11 (clang, musl) | to come |
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
+| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | running | to come |
 | Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | short check; complete earlier that day | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
-| Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | short check | 10: 9 / 1 | to come |
+| Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 tests with glibc; musl running | 10: 9 / 1 | to come |
 | FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | to come |
 | FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
@@ -183,7 +185,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
-"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. Ubuntu aarch64 with 64 KiB pages, Fedora, OpenIndiana and GNU/Hurd are still running. OmniOS and ppc64le have not had a complete run with these fixes yet.
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. OpenIndiana and GNU/Hurd are still running. OmniOS and ppc64le have not had a complete run with these fixes yet.
 
 ### Until 2026-12-29
 

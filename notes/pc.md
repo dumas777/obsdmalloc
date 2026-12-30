@@ -506,3 +506,13 @@ news about 64 KiB pages and ppc64, thank you.
   too. If you see `error_waits_at_once` as `NOT CAUGHT` in a run with an older
   `obmtest.c`, it is this; repeat that one mutant with the new file.
 - RISC-V: fuzzing clean (glibc); complete suites with musl are running there.
+
+**12:47** `fc5a302` read, right, and thank you for noticing at once: checked here with
+its mutant (gcc and clang, 8 of 8 each way) and taken over into ottomalloc.
+
+- Your results are in the table of `TESTING.md`.
+- Done here since: **Solaris 11.4** (everything, now off), **Fedora 45** (suites, all
+  mutants: 271 caught, 5 cannot show, both compilers), OpenIndiana's suites,
+  GNU/Hurd's suites and its mutants with gcc (215 / 61).
+- Running: OpenIndiana's and GNU/Hurd's mutants, then OmniOS' complete run;
+  RISC-V's complete suites with musl. FreeBSD fuzzes when no test needs the room.
