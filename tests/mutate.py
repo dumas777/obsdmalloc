@@ -727,7 +727,8 @@ MUTANTS = [
      [('\tfor (i = 0; i < 10000; i++) {\n', '\tfor (i = 0; i < 0; i++) {\n')],
      'static:error_ends_program', []),
     ('sigtimedwait_missing_ignored', 'obm_random.c',
-     [('\t\t\tbreak;\t\t/* GNU/Hurd has it in name only */\n', '\t\t\treturn;\n'),
+     [('\t\tif (r == -1 && errno != EINTR)\n\t\t\tbreak;\n',
+       '\t\tif (r == -1 && errno != EINTR)\n\t\t\treturn;\n'),
       ('"sigtimedwait") != 0)\n\t\t\tbreak;\n',
        '"sigtimedwait") != 0)\n\t\t\treturn;\n')],
      'static:static_error_no_sigtimedwait', []),
@@ -766,14 +767,16 @@ MUTANTS = [
     # another signal's handler, let through for nothing, jumps out
     ('abort_blocked_opens_others', 'obm_random.c',
      [('\tif (sigismember(blocked, SIGABRT) == 1)\n', '\tif (0)\n'),
-      ('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
+      ('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
+     'static:error_ends_program', []),
     ('abort_ignored_opens_others', 'obm_random.c',
      [('\treturn sigaction(SIGABRT, NULL, &sa) != 0 ||\n',
        '\treturn sigaction(SIGABRT, NULL, &sa) == 0 ||\n'),
-      ('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
+      ('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
+     'static:error_ends_program', []),
     # another signal's handler runs first, and jumps out
     ('abort_waiting_signals_first', 'obm_random.c',
-     [('\t\tif (late)\n\t\t\tobm_forget_signals();\n', '')],
+     [('\t\t\tobm_forget_signals();\n', '\t\t\t;\n')],
      'static:error_ends_program', []),
     # the SIGPIPE of the message's write()
     ('message_sigpipe_waits', 'obm_random.c',
@@ -783,8 +786,12 @@ MUTANTS = [
      'static:error_ends_program', []),
     # a sandbox may end the thread for it
     ('error_asks_needlessly', 'obm_random.c',
-     [('\t\tif (late)\n', '\t\tif (1)\n')],
+     [('\t\tif (late || clock_gettime(', '\t\tif (1 || clock_gettime(')],
      'static:static_error_asks_little', []),
+    ('error_slow_write_unseen', 'obm_random.c',
+     [('t.tv_nsec - t0.tv_nsec > 100 * 1000)',
+       't.tv_nsec - t0.tv_nsec < 0)')],
+     'static:static_error_slow_write', []),
     ('error_waits_at_once', 'obm_random.c',
      [('i == 0 ? 0 : 10);', '10);'), ('i <= 10; i++) {\t/* a', 'i < 1; i++) {\t/* a')],
      'static:error_message_arrives', []),
@@ -793,6 +800,10 @@ MUTANTS = [
      [('\t\t(void)sigaddset(&waiting, SIGABRT);',
        '\t\t(void)sigdelset(&waiting, SIGABRT);')],
      'static:error_ends_program', []),
+    # GNU/Hurd only: an ignored signal waits on until it is let in
+    ('ignored_signal_kept', 'obm_random.c',
+     [('\t\t\t(void)pthread_sigmask(SIG_UNBLOCK, &one, NULL);\n', '')],
+     'static:static_error_no_sigtimedwait', []),
     # the other threads go on for a second, and nothing comes of it
     ('abort_refused_waits_pid1', 'obm_random.c',
      [(' && getpid() != 1;', ';')], 'static:static_abort_refused_pid1', []),
@@ -827,20 +838,20 @@ MUTANTS = [
      'static:raw_fork_error_spares_parent', []),
     # an error in the program's SIGABRT handler: until the stack runs out
     ('abort_handler_again', 'obm_random.c',
-     [('late = 0, again = obm_tget(obm_ending);\n',
-       'late = 0, again = 0;\n')], 'static:error_ends_program', []),
+     [('late, again = obm_tget(obm_ending);\n',
+       'late, again = 0;\n')], 'static:error_ends_program', []),
     # as if each file had a flag of its own
     ('abort_handler_again_random', 'obm_random.c',
      [('\tobm_tset(obm_ending, 1);\n',
        '\tif (strstr(msg, "random") == NULL)\n\t\tobm_tset(obm_ending, 1);\n')],
      'static:static_random_error_ends', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
     ('error_waits_for_stderr', 'obm_random.c',
-     [('\t\tlate = obm_error_message(msg, len);\n',
-       '\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n')],
+     [('\tif (len != 0 && obm_error_message(msg, len))\n',
+       '\tif (obm_write(STDERR_FILENO, msg, len) == -1)\n')],
      'static:error_ends_program', []),
     ('stderr_check_interrupted', 'obm_random.c',
-     [('\t\tif (r > 0 || (r == -1 && errno != EINTR))\n',
-       '\t\tif (r != 0)\n')], 'static:static_error_without_abort', []),
+     [('\t\tif (r > 0 || (r == -1 && errno != EINTR)) {\n',
+       '\t\tif (r != 0) {\n')], 'static:static_error_without_abort', []),
     ('message_in_pieces', 'obm_random.c',
      [('\t\t\treturn obm_write(STDERR_FILENO, msg, len) == -1 ||\n',
        '\t\t\treturn obm_write(STDERR_FILENO, msg, 5) == -1 ||\n'
@@ -1442,6 +1453,8 @@ NORMAL = {
         'nothing to trust'),
     'abort_signals_only': ('notest', None, 'see its test'),
     'abort_refused_waits_pid1': ('notest', None, 'see its test'),
+    'ignored_signal_kept': ('probe', lambda: ignoring_forgets(),
+        'to ignore a signal that waits throws it away here, blocked or not'),
     'abort_from_outside_kept': ('probe', lambda: takes_no_signals(),
         'a signal that waits cannot be taken here, only ignored'),
     'message_sigpipe_waits': ('probe', lambda: pipe_hangs_up(),
@@ -1888,12 +1901,33 @@ def takes_no_signals():
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
+#include <unistd.h>
 int main(void) {
 	struct timespec none = { 0, 0 };
 	sigset_t s;
 	sigemptyset(&s);
-	sigaddset(&s, SIGUSR2);		/* Solaris refuses an empty set */
-	return sigtimedwait(&s, 0, &none) == -1 && errno == EAGAIN;
+	sigaddset(&s, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	if (sigtimedwait(&s, 0, &none) != SIGUSR2 || sigpending(&s) != 0)
+		return 0;
+	return !sigismember(&s, SIGUSR2);	/* GNU/Hurd leaves it there */
+}
+""") == 0
+
+
+def ignoring_forgets():
+    return probe('probe_ignores', """
+#include <signal.h>
+#include <unistd.h>
+int main(void) {
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	signal(SIGUSR2, SIG_IGN);
+	return sigpending(&s) != 0 || sigismember(&s, SIGUSR2);
 }
 """) == 0
 

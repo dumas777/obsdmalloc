@@ -98,7 +98,7 @@ Fifteen mutants and three more groups are new since 2026-12-29, and the systems 
 - `message_in_pieces` needs pipes in packet mode (Linux). `message_to_socket_lost` needs a system whose `poll()` says that a socket in part full takes nothing: Linux.
 - `abort_refused_no_moment` needs a system where `kill()` can return before the signal has arrived in the process: Linux. `signals_forgotten_by_ignoring` needs one that stops an interval timer whose signal is ignored for a moment: Linux, too.
 - `message_sigpipe_to_all` needs one that sends `SIGPIPE` to the whole process: NetBSD. `message_send_waits` needs one where `send()` with `MSG_DONTWAIT` alone waits: NetBSD again.
-- `message_waits_poll_error` needs a `poll()` that reports an error for a full socket: Linux. `sigtimedwait_missing_ignored` and `abort_from_outside_kept` need `sigtimedwait()`: all but Darwin and OpenBSD.
+- `message_waits_poll_error` needs a `poll()` that reports an error for a full socket: Linux. `sigtimedwait_missing_ignored` and `abort_from_outside_kept` need a `sigtimedwait()` that takes a signal away: all but Darwin, OpenBSD and (the second one) GNU/Hurd. `ignored_signal_kept` is the other way round: only GNU/Hurd keeps an ignored signal waiting until it is let in.
 - `message_sigpipe_waits` needs a `poll()` that does not say `POLLHUP` for a pipe that nobody reads: Linux.
 - `poll_by_name` and `send_by_name` need a system that has numbers for these calls. All systems tested so far have them.
 - `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' cuts it to 127 bytes.

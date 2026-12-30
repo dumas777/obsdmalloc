@@ -111,8 +111,7 @@ obm_send_now(int fd, const char *msg, size_t len)
  * another thread.  POLLERR without POLLOUT may also be a full socket with
  * something in its error queue: a write() would wait.
  *
- * Returns 1 if signals may have arrived meanwhile: it waited, or the write()
- * failed (SIGPIPE).
+ * Returns 1 if it waited, or if the write() failed (SIGPIPE).
  */
 static int
 obm_error_message(const char *msg, size_t len)
@@ -135,9 +134,13 @@ obm_error_message(const char *msg, size_t len)
 		}
 #endif
 		/* poll() may not be able to say */
-		if (r > 0 || (r == -1 && errno != EINTR))
+		if (r > 0 || (r == -1 && errno != EINTR)) {
+#ifdef OBM_TEST_HOOKS
+			(void)obm_test_pthread_call("obm_write");
+#endif
 			return obm_write(STDERR_FILENO, msg, len) == -1 ||
 			    i > 0;
+		}
 	}
 	return 1;
 }
@@ -209,7 +212,8 @@ obm_send_abort(const sigset_t *after, int last)
  * Without sigtimedwait(), ignoring a signal for a moment does the same (POSIX),
  * with two flaws: Linux does not start an interval timer again whose signal was
  * thrown away like that, and a child that another thread makes in that moment
- * goes on ignoring it.  128: no system has more signals.
+ * goes on ignoring it.  GNU/Hurd throws it away only when it is let in (and
+ * its sigtimedwait() leaves it waiting).  128: no system has more signals.
  *
  * SIGABRT is among them if somebody else sent it: the program's handler would
  * run for that one, and again for the library's.  It is never ignored: another
@@ -219,7 +223,7 @@ static void
 obm_forget_signals(void)
 {
 	struct sigaction ignore, was;
-	sigset_t waiting;
+	sigset_t waiting, one;
 	int i;
 #if OBM_HAVE_SIGTIMEDWAIT
 	struct timespec none = { 0, 0 };
@@ -238,7 +242,7 @@ obm_forget_signals(void)
 		if (r == -1 && errno == EAGAIN)
 			return;
 		if (r == -1 && errno != EINTR)
-			break;		/* GNU/Hurd has it in name only */
+			break;
 	}
 #endif
 
@@ -249,8 +253,13 @@ obm_forget_signals(void)
 	(void)sigpending(&waiting);
 	for (i = 1; i <= 128; i++)
 		if (i != SIGABRT && sigismember(&waiting, i) == 1 &&
-		    sigaction(i, &ignore, &was) == 0)
+		    sigaction(i, &ignore, &was) == 0) {
+			(void)sigemptyset(&one);
+			(void)sigaddset(&one, i);
+			(void)pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+			(void)pthread_sigmask(SIG_BLOCK, &one, NULL);
 			(void)sigaction(i, &was, NULL);
+		}
 }
 
 /*
@@ -293,8 +302,9 @@ void
 obm_abort(const char *msg, size_t len)
 {
 	struct sigaction dfl;
+	struct timespec t0, t;
 	sigset_t set, old;
-	int blocked, last, late = 0, again = obm_tget(obm_ending);
+	int blocked, last, late, again = obm_tget(obm_ending);
 	size_t i;
 
 	if (!obm_threads_ready()) {	/* poll(2) is a cancellation point */
@@ -310,17 +320,21 @@ obm_abort(const char *msg, size_t len)
 	obm_most_signals(&set);
 	(void)sigemptyset(&old);
 	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
-	if (len != 0)
-		late = obm_error_message(msg, len);
+	late = clock_gettime(CLOCK_MONOTONIC, &t0) != 0;
+	if (len != 0 && obm_error_message(msg, len))
+		late = 1;
 	/*
 	 * The program's own handler comes first, but only once: one that ran
 	 * into an error itself is back here.  The program's other signals are
 	 * open again while it runs.  Those that waited are forgotten, but only
-	 * if there was time for any: a sandbox may end this thread, and not the
-	 * others, for a system call that it does not expect.
+	 * if there was time for any (a write() to a busy disk takes long, too):
+	 * a sandbox may end this thread, and not the others, for a system call
+	 * that it does not expect.
 	 */
 	if (!again && obm_handler_may_run(&old)) {
-		if (late)
+		if (late || clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
+		    (t.tv_sec - t0.tv_sec) * 1000000000LL +
+		    t.tv_nsec - t0.tv_nsec > 100 * 1000)
 			obm_forget_signals();
 		obm_send_abort(blocked ? &old : NULL, 0);
 	}
