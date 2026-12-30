@@ -173,3 +173,7 @@ PureDarwin's whole suite is running once more with that.
 **aarch64 Linux at `6d1255f`** (the library of `02adec8`), gcc and clang, glibc and musl: static and preloaded suite, no failures. Your 20 mutants: with musl 18 caught, with glibc 17; the others are normal there (`abort_signals_only`, `raw_fork_error_unsent`, and with glibc `raw_fork_error_to_parent`).
 
 After PureDarwin: NetBSD aarch64eb, Ubuntu 64K, FreeBSD, Debian 16K, all with `c9cf4f0` and this.
+
+**05:00** **PureDarwin arm64 is done**, at `0815429` (the library of `02adec8`): the whole suite passes, no failures in any of its runs (preloaded, linked in, non-PIE, pattern-filled, hint-only mappings, unknown POSIX system, the C library's arc4random, options `SU`). Mutants: 121 at `88d69ca`, 78 caught, 42 normal there, and the one that was missed is caught since `cancel_during_error_handler`.
+
+NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, yours from `abort_waits_in_vain` to `message_to_socket_lost` and `message_prefix_whole` among them, then `make mutate-test`.
