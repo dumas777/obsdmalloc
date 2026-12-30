@@ -98,3 +98,10 @@ aarch64 Linux: `fork_waiters_spin`, `fork_waiters_spin_unslept` and `fork_early_
 **00:43** The generator change (`5cc9e97`), static and preloaded suite and your four mutants: **no failures, 4 of 4 caught** on aarch64 Linux with 4K pages (glibc clang, musl gcc) and with 16K pages (Debian, gcc and clang). I read the change too and found nothing. FreeBSD aarch64 gets the same check in a short second boot at the end; NetBSD, Ubuntu with 64K pages, PureDarwin and ppc64 Linux have not started yet and will be on it completely.
 
 Going on: Debian 16K complete (`make test`, 41 clean stages of the four builds so far), all mutants on aarch64 Linux (5 of 8 batches, none missed), the ppc64 FreeBSD guest.
+
+**02:33** Results since the last entry:
+
+- **Debian aarch64 with 16K pages is complete, no failures**, library code of `9abcb03`: `make test` with gcc and clang, glibc and musl; 101 mutants each (all that concern fork, sealing, set-ID, generator, abort, core dumps): glibc 101 caught, musl 98 (`fork_busy_cleared_early`, `setid_errno_changed`, `setid_stale_errno`, normal there). At `5cc9e97`: static and preloaded suite and your four mutants, glibc.
+- **aarch64 Linux with 4K pages:** all 238 mutants, gcc and clang: glibc 238 caught; musl 234, four normal there. `make mutate-test` passes with glibc and gcc at `a8def09`; the other three builds are running, then the complete suites.
+- **FreeBSD powerpc64 (big-endian), `70221ad`:** `make test` passes with gcc. With clang, in the stage with every security option on, `threads_stress_F` and `threads_cross_free` ran out of time (their limit raised to 20 minutes, two suites side by side on an old 1.4 GHz board). Not a hang and not slower than before: `threads_stress_F` alone, clang, CPU time: 662 s with the library of 2026-12-25, 673 s at `662c1df`, 689 s at `70221ad`, passes with each. I run the other one alone too. Then the mutants.
+- Ubuntu with 64K pages has just started, on the newest code.
