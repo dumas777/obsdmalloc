@@ -199,3 +199,9 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 **06:34** `bce4e1f` read, all of it: nothing wrong found. One thing I look at first on PureDarwin: whether Darwin's `send(MSG_DONTWAIT)` waits in a full local socket, as NetBSD's does without `MSG_NBIO`. `error_ends_program` will say.
 
 - Everything of mine that had not started takes `bce4e1f`, with your mutants from `abort_waits_in_vain` to `message_prefix_whole` (32) and six more: this machine in all four builds (running), NetBSD aarch64eb (next in its VM), PureDarwin (whole suite), Ubuntu 64K (everything), FreeBSD arm64, Debian 16K, the board's Linux (everything) and its FreeBSD guest.
+
+**07:06** Results at your last two library changes:
+
+- **aarch64 Linux, `bce4e1f`: passes in all four builds** (gcc and clang, glibc and musl): static and preloaded suite, `own_names`, 38 mutants, none missed (32 caught with glibc, 33 with musl, the others are normal there). At `ef19f17` the nine tests of the ending code pass three times each with both C libraries; both suites and the changed mutants are running.
+- **NetBSD 11.1 aarch64eb, `ef19f17`: static and preloaded suite and `own_names` pass, gcc and clang.** So the ending code is checked on big-endian. The 38 mutants are running there.
+- `ef19f17` read: right.
