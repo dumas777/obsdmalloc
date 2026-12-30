@@ -6643,6 +6643,8 @@ t_static_fork_not_wiped(void)
  */
 static atomic_int first_is_in, first_is_done, second_is_done;
 static uint32_t second_lost;
+static const char *first_waits_at;	/* the first thread, in its reset */
+static unsigned int second_pool;
 
 static void
 first_is_there(void)
@@ -6653,6 +6655,7 @@ first_is_there(void)
 	/* the second would take a moment to get into its pool */
 	for (i = 0; i < 100 && !atomic_load(&second_is_done); i++)
 		usleep(2000);
+	atomic_store(&first_is_in, 2);
 }
 
 /*
@@ -6671,8 +6674,7 @@ first_in_child(void *arg)
 	if (obm_test_lost() != 0)
 		_exit(ALLOCATED_STATUS);
 	obm_test_set_thread_pool(1);
-	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
-	    first_is_there, 0);
+	obm_test_on_pthread_call(first_waits_at, first_is_there, 0);
 	free(malloc(100));
 	atomic_store(&first_is_done, 1);
 	return arg;
@@ -6684,20 +6686,27 @@ second_in_child(void *arg)
 	char *p;
 	int i;
 
-	/* it never comes where pthread_create() has allocated */
+	/*
+	 * It never comes, or was here already, where pthread_create()
+	 * allocated: then the two do not meet.
+	 */
 	for (i = 0; i < 100 && !atomic_load(&first_is_in); i++)
 		usleep(2000);
-	obm_test_set_thread_pool(3);
+	if (atomic_load(&first_is_in) != 1)
+		_exit(ALLOCATED_STATUS);
+	obm_test_set_thread_pool(second_pool);
 	p = malloc(100);
 	if (p != NULL)
 		memset(p, 0x3c, 100);
 	second_lost = obm_test_lost();
-	obm_test_mark_busy(1);		/* at work in there */
+	if (second_pool != 1)		/* the first one uses that */
+		obm_test_mark_busy(1);	/* at work in there */
 	atomic_store(&second_is_done, 1);
 	/* until the first has done all it does; not for a fixed time */
 	for (i = 0; i < 1000 && !atomic_load(&first_is_done); i++)
 		usleep(2000);
-	obm_test_mark_busy(0);
+	if (second_pool != 1)
+		obm_test_mark_busy(0);
 	for (i = 0; p != NULL && i < 100; i++)
 		if (p[i] != 0x3c)
 			second_lost = ~(uint32_t)0;
@@ -6729,12 +6738,14 @@ lives_a_moment(void *arg)
 }
 
 static void
-t_static_fork_early_threads(void)
+two_threads_in_new_child(const char *waits_at, unsigned int pool)
 {
 	pthread_t t, two[2];
 	pid_t pid;
 	int i, status, tries = 0;
 
+	first_waits_at = waits_at;
+	second_pool = pool;
 	free(malloc(10));
 	/* their stacks are used again in the child, without an allocation */
 	for (i = 0; i < 2; i++)
@@ -6778,6 +6789,23 @@ again:
 	}
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	leave_pool_taken(failures != 0);
+}
+
+static void
+t_static_fork_early_threads(void)
+{
+	two_threads_in_new_child("pthread_mutex_init(&obm_mutexes[i].s.m)", 3);
+}
+
+/*
+ * ... and the second wants the very pool that is just being set up anew.  It
+ * read the pool's number there, before it looked whether it had to wait: "bad
+ * pool index 0".
+ */
+static void
+t_static_fork_early_pool(void)
+{
+	two_threads_in_new_child("obm_reset_pools", 1);
 }
 
 /*
@@ -8078,6 +8106,8 @@ static const struct test tests[] = {
 	{ "fork_in_fork_handler", t_fork_in_fork_handler, NULL,	E_OK, NULL },
 	{ "fork_handlers_signals", t_fork_handlers_signals, NULL, E_OK, NULL },
 	{ "static_fork_early_threads", t_static_fork_early_threads, NULL, E_OK,
+	    NULL },
+	{ "static_fork_early_pool", t_static_fork_early_pool, NULL, E_OK,
 	    NULL },
 	{ "static_fork_during_reset", t_static_fork_during_reset, NULL, E_OK,
 	    NULL },

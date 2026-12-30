@@ -76,6 +76,7 @@ The same instance then checked these four fixes, and found that the one for find
 | # | Severity | Finding | What was done |
 |---|---|---|---|
 | 15 | Low | `SIGSYS` was blocked as well. A sandbox may do system calls for its program in a handler for that signal, and the kernel ends a process at once when a blocked `SIGSYS` is raised by a system call: 198 of 200 children of such a program died. | The signals that a fault or a system call raises stay open, test `static_fork_reset_fault`. 0 of 500 since |
+| 16 | Low | In a new child, a thread that wanted the very pool that another thread was just setting up anew read that pool's number before it looked whether it had to wait. The number is 0 for a moment, and the library ended the child with "bad pool index 0". Not found by the review, but by running its tests on NetBSD again and again (1 to 3 of 80 runs). It takes another library's fork handler that starts threads in the child. Fixed: it waits first. Test `static_fork_early_pool`, mutant `fork_early_index_first`. |
 
 After that it had nothing left against this code.
 

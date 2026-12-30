@@ -879,11 +879,17 @@ MUTANTS = [
        '\n\tif (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))\n',
        '\tif (0)\n')], 'static:static_raw_fork_in_malloc', []),
     ('fork_early_child_waits', 'obsdmalloc.c',
-     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n\tbit =',
-       '\tbit =')], 'static:static_fork_early_child', []),
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n', '\tobm_lock_index(n);\n'),
+      ('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tobm_lock_index(obm_pool_index(d));\n')], 'static:static_fork_early_child', []),
     ('raw_fork_child_waits', 'obsdmalloc.c',
-     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n\tbit =',
-       '\tbit =')], 'static:static_raw_fork_locked', []),
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n', '\tobm_lock_index(n);\n'),
+      ('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tobm_lock_index(obm_pool_index(d));\n')], 'static:static_raw_fork_locked', []),
     ('fork_child_reset_twice', 'obsdmalloc.c',
      [('\telse if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,'
        '\n\t    memory_order_relaxed) == OBM_SETTLED) {\n', '\telse {\n')],
@@ -897,6 +903,13 @@ MUTANTS = [
      [('\tif (atomic_compare_exchange_strong_explicit(mopts.settled, &expect,\n'
        '\t    OBM_SETTLING, memory_order_acquire, memory_order_acquire))\n',
        '\t(void)expect;\n')], 'static:static_fork_early_threads', []),
+    ('fork_early_index_first', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(obm_pool_index(d));\n',
+       '\tint n = obm_pool_index(d);\n\n'
+       '\tif (obm_is_new_child())\n\t\tobm_early_child();\n'
+       '\tobm_lock_index(n);\n')],
+     'static:static_fork_early_pool', []),
     ('fork_early_not_awaited', 'obsdmalloc.c',
      [('\tuint32_t lost = 0;\n\tint i, r;\n\n\tfor (i = 0; i < OBM_MAX_POOLS',
        '\tuint32_t lost = 0;\n\tint i, r;\n\n\tif (zeroed)\n'
@@ -1196,6 +1209,7 @@ NORMAL = {
     'fork_early_child_waits': ('notest', None, 'see its test'),
     'fork_early_all_reset': ('notest', None, 'see its test'),
     'fork_early_not_awaited': ('notest', None, 'see its test'),
+    'fork_early_index_first': ('notest', None, 'see its test'),
     'fork_early_reentry_waits': ('unreached', RAW_CHILD_WITNESS,
         RAW_CHILD_REASON),
     'raw_fork_in_malloc': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),

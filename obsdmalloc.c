@@ -1292,14 +1292,12 @@ obm_is_new_child(void)
 	    memory_order_acquire) & 1) == 0;
 }
 
+/* for obm_lock() and obm_lock_pool(), which look for a new child first */
 static inline void
-obm_lock(int n)
+obm_lock_index(int n)
 {
 	uint32_t bit;
 
-	obm_check_index(n);
-	if (obm_is_new_child())
-		obm_early_child();
 	bit = (uint32_t)1 << n;
 	if (obm_tget(obm_held) & bit)
 		wrterror(obm_is_ready() ? mopts.malloc_pool[n] : NULL,
@@ -1309,6 +1307,15 @@ obm_lock(int n)
 		obm_mutex_lock(&obm_mutexes[n].s.m);
 	atomic_store_explicit(&obm_mutexes[n].s.busy, 1, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);	/* busy, then changes */
+}
+
+static inline void
+obm_lock(int n)
+{
+	obm_check_index(n);
+	if (obm_is_new_child())
+		obm_early_child();
+	obm_lock_index(n);
 }
 
 /*
@@ -1338,7 +1345,18 @@ obm_unlock(int n)
 	obm_tset(obm_held, obm_tget(obm_held) & ~((uint32_t)1 << n));
 }
 
-#define obm_lock_pool(d)	obm_lock(obm_pool_index(d))
+/*
+ * In a new child another thread may be setting this very pool up anew: its
+ * index is 0 for a moment.  So wait for that before reading it (OBM FIX #69).
+ */
+static inline void
+obm_lock_pool(struct dir_info *d)
+{
+	if (obm_is_new_child())
+		obm_early_child();
+	obm_lock_index(obm_pool_index(d));
+}
+
 #define obm_unlock_pool(d)	obm_unlock(obm_pool_index(d))
 
 /*
@@ -1687,7 +1705,9 @@ void
 obm_test_threads_late(int late)
 {
 	obm_self_late = late;
+#if OBM_THREADS_LATE
 	atomic_store_explicit(&obm_threads_up, !late, memory_order_relaxed);
+#endif
 }
 
 static const char *volatile obm_call_fn;
@@ -4660,6 +4680,9 @@ obm_reset_pools(uint32_t lost)
 			continue;
 		d = mopts.malloc_pool[i];
 		memset(d, 0, sizeof(*d));
+#ifdef OBM_TEST_HOOKS
+		(void)obm_test_pthread_call("obm_reset_pools");
+#endif
 		omalloc_poolsetup(d, i);
 	}
 }
