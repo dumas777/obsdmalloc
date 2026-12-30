@@ -7088,12 +7088,21 @@ static uint32_t second_lost;
 static const char *first_waits_at;	/* the first thread, in its reset */
 static unsigned int second_pool;
 
+static int sleep_refused;
+
 static void
 first_is_there(void)
 {
+	unsigned long before = obm_test_yields();
+	int i;
+
 	atomic_store(&first_is_in, 1);
 	/* the second would take a moment to get into its pool */
 	wait_for(&second_is_done, 500);
+	/* on a busy machine, each of its yields may take a few milliseconds */
+	for (i = 0; sleep_refused && i < 7000 &&
+	    obm_test_yields() - before <= 100; i++)
+		usleep(1000);
 	atomic_store(&first_is_in, 2);
 }
 
@@ -7126,7 +7135,6 @@ first_in_child(void *arg)
  * priority go on.
  */
 static unsigned long waiting_yields;
-static int sleep_refused;
 
 static void *
 second_in_child(void *arg)
