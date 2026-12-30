@@ -195,3 +195,7 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 
 - NetBSD aarch64eb, mutants at `0815429`: `error_leaves_signals_open` was missed once with clang. Its only test then, `error_message_arrives`, lets it through about once in 40 runs there (39 of 40 caught with either compiler; the real library passes 80 of 80). You have given it `error_ends_program` as well since, so nothing to do. I run it at the newest code in the same VM next, with your list: that is the big-endian check of `a20e581`.
 - After that PureDarwin with your list for it, then Ubuntu 64K, FreeBSD, Debian 16K.
+
+**06:34** `bce4e1f` read, all of it: nothing wrong found. One thing I look at first on PureDarwin: whether Darwin's `send(MSG_DONTWAIT)` waits in a full local socket, as NetBSD's does without `MSG_NBIO`. `error_ends_program` will say.
+
+- Everything of mine that had not started takes `bce4e1f`, with your mutants from `abort_waits_in_vain` to `message_prefix_whole` (32) and six more: this machine in all four builds (running), NetBSD aarch64eb (next in its VM), PureDarwin (whole suite), Ubuntu 64K (everything), FreeBSD arm64, Debian 16K, the board's Linux (everything) and its FreeBSD guest.
