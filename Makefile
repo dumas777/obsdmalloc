@@ -529,7 +529,7 @@ tests/random_test_sys: tests/random_test.c tests/raw_fork.h $(SRCS)
 
 # Does fork() in a signal handler that interrupted fork() come back, with the
 # system's malloc?  No: NetBSD.  The test fork_handler_forks asks it.
-tests/fork_handler_control: tests/fork_handler_control.c
+tests/fork_handler_control: tests/fork_handler_control.c tests/raw_fork.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ \
 	    tests/fork_handler_control.c $(TEST_LIBS)
 

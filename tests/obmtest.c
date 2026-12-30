@@ -8097,6 +8097,20 @@ fork_itself_refuses(void)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 3;
 }
 
+#ifdef HAVE_RAW_FORK
+/* a child made past the C library's fork() does not work here at all? */
+static int
+raw_fork_breaks(int again)
+{
+	static char raw[] = "raw", raw_again[] = "raw-again";
+	int status = fork_control(again ? raw_again : raw);
+
+	return WIFEXITED(status) && WEXITSTATUS(status) == 4;
+}
+#define RAW_FORK_BREAKS	"a child made past the C library's fork() breaks here " \
+	"with the system's malloc too"
+#endif
+
 /* Darwin's stops the program: a lock of its own, taken twice */
 static int
 fork_itself_traps(int sig)
@@ -9246,6 +9260,10 @@ raw_fork_locked(int fork_first)
 	}
 	alarm(20);
 	CHECK(waitpid(pid, &status, 0) == pid);
+	if (status != 0 && raw_fork_breaks(0)) {
+		fprintf(stderr, RAW_FORK_BREAKS "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	leave_pool_taken(failures != 0);
 }
@@ -9324,6 +9342,8 @@ t_static_raw_fork_again(void)
 		_exit(failures != 0);
 	}
 	CHECK(waitpid(pid, &status, 0) == pid);
+	if (status != 0 && raw_fork_breaks(1))
+		skip(RAW_FORK_BREAKS);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 

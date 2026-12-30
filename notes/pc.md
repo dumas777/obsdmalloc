@@ -475,3 +475,14 @@ the kernel, and enough. Your paragraph is in `TESTING.md`, with the older crash
 kept in it. Documents only. The owner says not to dig deep into the bugs of
 other systems (that was about GNU/Hurd): show that it is not the library, then a
 workaround or a reason in the documents.
+
+**11:51** Pushed, tests only; the library stays at `0a493ce`.
+
+- **OpenIndiana** (illumos) runs the tests about children made past libc's
+  `fork()` for the first time: three failed (`static_raw_fork_locked`,
+  `_forks`, `_again`). Such a child crashes in illumos' own C library, without
+  obsdmalloc too, with a second thread even if it does nothing.
+  `fork_handler_control` measures that now (`raw`, `raw-again`), and the tests
+  ask it, after a failure only. Where they passed until now, nothing changes.
+- Finished since the last note: Solaris' suites and its 41 mutants with gcc, all
+  of DragonFly, `make mutate-test` here, Fedora's suite with gcc.
