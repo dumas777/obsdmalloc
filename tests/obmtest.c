@@ -7700,10 +7700,11 @@ raw_forks(int sig)
 		alarm(10);
 }
 
+/* not raise(): musl's sends to the thread that made this child, its parent */
 static void
-raise_usr2(void)
+signal_usr2(void)
 {
-	raise(SIGUSR2);
+	kill(getpid(), SIGUSR2);
 }
 
 static void
@@ -7726,7 +7727,7 @@ t_static_raw_fork_again(void)
 	if (pid == 0) {
 		alarm(20);
 		obm_test_on_pthread_call(
-		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr2, 0);
+		    "pthread_mutex_init(&obm_mutexes[i].s.m)", signal_usr2, 0);
 		free(malloc(100));
 		if (raw_forks_child == 0) {
 			free(malloc(100));
