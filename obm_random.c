@@ -587,9 +587,8 @@ obm_test_random_half_cleared(void (*f)(void))
  * What MAP_INHERIT_ZERO would have done.  The key and the buffered bytes
  * first, the counts that vouch for them last: if anything could draw in
  * between, and what it left there were then cleared in part, zeros would pass
- * for random bytes the other way round.  Nothing can today (signals are
- * blocked, or a handler that allocates is refused); arc4random-musl, where a
- * signal handler could, had that bug.
+ * for random bytes the other way round.  Nothing can today: signals are
+ * blocked, or a handler that allocates is refused.
  */
 static void
 _rs_forget(void)

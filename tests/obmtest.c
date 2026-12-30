@@ -5963,7 +5963,7 @@ t_static_fork_random_cleared(void)
 /*
  * ... and it is cleared in the safe order: the key and the buffered bytes
  * first, the counts last.  The other way round, a draw in between would leave
- * counts that vouch for a key of zeros (A4 FIX #10 in arc4random-musl).
+ * counts that vouch for a key of zeros.
  */
 static uintptr_t half_state[4];
 static volatile int half_seen;
