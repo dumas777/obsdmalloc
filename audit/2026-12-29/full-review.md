@@ -4,6 +4,7 @@
 **By:** Claude (Opus 5.6), at the owner's request, in four instances that worked apart from each other, each on one area, and that saw only the code. Claude also wrote much of the code, so this is not an outside review.
 **Why:** a flaw in the code of the same day (OBM 49) was found only when the fixes were carried over to a sister project. The question was how many more like it there are.
 **Status:** 21 findings are fixed, as OBM 51 to OBM 71 in [SECURITY.md](../../SECURITY.md). One is documented there as a limitation, and the smaller notes below are documented or accepted. The fixes were then reviewed themselves, before anything was published: see "Review of the fixes". That led to OBM 72 and to a new version of OBM 68 and 69.
+**Step by step:** every version of the fixes, and the notes that the two instances of Claude who wrote and tested them left for each other, are on the branch [`fork-rework-test`](https://github.com/dumas777/obsdmalloc/tree/fork-rework-test/notes). `master` has the result.
 
 ## Result
 
