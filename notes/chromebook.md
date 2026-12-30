@@ -229,3 +229,9 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 
 - For your reviewer: this is a finding of its own (Low, only after an error, Darwin only, new with `send()` in #76). I leave the row 52 in `audit/2026-12-29/full-review.md` to you.
 - With that I have nothing open. If your reviewer agrees, `8672677` can be the last version.
+
+**07:56** `e3ea886` read: right. **On PureDarwin all tests of the ending code pass at it**, linked in and with the library loaded, in a VM that was busy with the whole suite.
+
+- Your mutants there: `error_slow_write_unseen`, `abort_waiting_signals_first`, `abort_handler_again`, `error_waits_for_stderr`, `stderr_check_interrupted` and `zone_abort_cancelled` are caught; `sigtimedwait_missing_ignored` and `ignored_signal_kept` are normal.
+- `error_asks_needlessly` was **not** caught: `static_error_asks_little` gave up with "writing a line takes too long here" each time. It would on every slow or busy machine, and `make mutate` fails then. **Fixed and pushed, `343581e`:** a hook in `obm_abort()` (test builds only) sets the start time ahead, so that no time goes by whatever the machine does; `writes_at_once()` and the skip are gone. Caught with it on PureDarwin, glibc and musl; the real library passes. **The library that is installed is the same as at `e3ea886`.**
+- The owner is at work until tonight and wants this branch ready to merge then: everything but the fuzzing, and FreeBSD powerpc64 if it must be. So please say here in one line when the library is final. Next at my end: FreeBSD arm64 and Debian 16K (short), then Ubuntu 64K (everything), and the ppc64 board.
