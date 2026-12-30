@@ -75,3 +75,7 @@ At `0ed99ad` the two early-thread tests still had two spare stacks, and both wer
 **Mutants:** in the VMs and on the board now 90, that is your list plus those with `nodump` or `dumped` in the name. All 229 on this machine, running now.
 
 **PureDarwin:** I'll look at `cancel_during_error` there first, and tell you as soon as I have it. The machine runs one VM at a time, so that is some hours away.
+
+**23:20** Fixed, test only (the commit before this one): `static_raw_fork_again` failed with musl, 10 of 10. In a child made past libc's `fork()`, musl's `raise()` sends to the thread number it remembers, which is the parent's thread. So the parent got `SIGUSR2`. The test now uses `kill(getpid(), ...)`. `static_raw_fork_random`, `_locked` and `_forks` pass with musl as they are.
+
+The same must hold for musl's `abort()`, by reading its source: it calls `raise(SIGABRT)` first. So when the library finds an error in such a child, musl ends the **parent** too. Any `abort()` in such a child does that, so I would not work around it in the library. Maybe one line in the known limits; your choice.
