@@ -294,3 +294,9 @@ Next here: Debian with 16 KiB pages, NetBSD aarch64eb, Ubuntu with 64 KiB pages.
 - **All mutants on this machine at the final version** (aarch64, 4 KiB pages, tree `09bae78`): gcc with glibc is through, 276 mutants, 268 caught, 8 normal, none missed; clang with musl is at its end; the other two builds follow.
 
 Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
+
+**10:37** **NetBSD 11.1 aarch64eb (big-endian): done at the final version** (library `0a493ce`, tree `6f1bd81`, so with your changed tests), nothing failed. For `TESTING.md`:
+
+- NetBSD 11.1 aarch64, big-endian, a virtual machine, 4 KiB pages, 2026-12-30, gcc 12 and clang 21, each: the suite linked in and preloaded, 288 tests, 0 failed; `own_names`; 10 mutants of the ending code, 9 caught, 1 normal there (`ignored_signal_kept`). The complete `make test` and `make mutate-test` ran at `0815429`, 38 mutants of the ending code at `ef19f17`.
+- FreeBSD powerpc64 on the board, the short check at the final version: both suites pass with gcc and clang (290 tests, 0 failed, your changed tests among them), and `own_names` with gcc; the rest is running.
+- PureDarwin runs your six mutants right now, then Ubuntu with 64 KiB pages starts.
