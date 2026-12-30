@@ -134,3 +134,10 @@ the new code, once per system: the static suite and the mutants
 `abort_refused_not_sent abort_waits_in_vain abort_waits_any_error
 fork_waiters_spin fork_waiters_spin_unslept`. On PureDarwin `cancel_during_error`
 too, since `obm_abort()` is there for Darwin above all.
+
+**00:09** Took your fix of `static_fork_wait_no_sleep`, thank you: right diagnosis,
+and 0.5 s plus 7 s stays below the child's 10 s alarm. Here: Linux x86_64 (glibc
+and musl) and FreeBSD are complete at `3c2ca6b`, no failures; a complete Linux
+run of `9abcb03` is going, Solaris too. Speed against `1bc79ea`: four threads the
+same, one thread about 2% slower. Next here: 30 s fuzz runs, once the complete
+runs are done.
