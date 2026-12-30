@@ -111,7 +111,7 @@ SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, oldend);\n'
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
      'runner:message_format', []),
-    ('fmt_p', 'obsdmalloc.c', [("obm_put(buf, &len, sizeof(buf), 'x');\n", '')],
+    ('fmt_p', 'obsdmalloc.c', [("obm_put(buf, &len, cap, 'x');\n", '')],
      'runner:message_format', []),
     ('unknown_opt', 'obsdmalloc.c',
      [('''obm_errf("%s: obsdmalloc warning: unknown option '%c'\\n",''',
@@ -711,27 +711,51 @@ MUTANTS = [
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
     ('abort_waits_in_vain', 'obm_port.h',
-     [('\t    kill(getpid(), SIGABRT) == 0) {\n',
-       '\t    (kill(getpid(), SIGABRT) == 0 || 1)) {\n')],
+     [('\tif (r == ESRCH && kill(getpid(), SIGABRT) == 0) {\n',
+       '\tif (r == ESRCH && (kill(getpid(), SIGABRT) == 0 || 1)) {\n')],
      'static:static_abort_at_once', []),
     ('abort_waits_any_error', 'obm_port.h',
-     [('\tif (obm_raise(0) == ESRCH &&\n',
-       '\tif (obm_raise(0) != 0 &&\n')],
+     [('\tif (r == ESRCH && kill(getpid(), SIGABRT) == 0) {\n',
+       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0) {\n')],
      'static:static_abort_at_once', []),
     ('abort_refused_not_sent', 'obm_port.h',
-     [('\t\tif (obm_raise(SIGABRT) != 0)\n\t\t\t(void)kill(',
-       '\t\tif (obm_raise(SIGABRT) == ESRCH)\n\t\t\t(void)kill(')],
+     [('\t\tif (r != 0)\n\t\t\t(void)kill(getpid(), SIGABRT);\n', '')],
      'static:static_abort_refused', []),
+    ('abort_refused_sent_once', 'obm_port.h',
+     [('\tif (obm_raise(SIGABRT) != 0)\n\t\t(void)kill(getpid(), SIGABRT);\n',
+       '\t(void)obm_raise(SIGABRT);\n')],
+     'static:static_abort_at_once', []),
     # the C library's abort() may wait for stdio, for good
     ('abort_left_to_libc', 'obm_port.h',
-     [('\tfor (i = again; i < 2; i++) {\n', '\tfor (i = 2; i < 2; i++) {\n')],
+     [('\tr = obm_raise(0);\n', '\tabort();\n\tr = obm_raise(0);\n')],
      'static:static_error_without_abort', []),
     ('abort_handler_kept', 'obm_port.h',
-     [('\t\t\t(void)sigaction(SIGABRT, &dfl, NULL);\n', '\t\t\t;\n')],
+     [('\t(void)sigaction(SIGABRT, &dfl, NULL);\n', '')],
      'static:static_error_without_abort', []),
     ('abort_blocked', 'obm_port.h',
-     [('\t\t(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);\n', '')],
+     [('\t(void)pthread_sigmask(SIG_SETMASK, &set, NULL);\n', '')],
      'static:static_error_without_abort', []),
+    # called again, a crash handler waits for a lock that it has itself
+    ('abort_opened_for_handler', 'obm_port.h',
+     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n', '\tif (once) {\n'),
+      ('\t\tif (blocked)\n\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, '
+       'NULL);\n', '\t\t(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);\n')],
+     'static:error_ends_program', []),
+    # another signal's handler, let through for nothing, jumps out
+    ('abort_blocked_opens_others', 'obm_port.h',
+     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n',
+       '\tif (once) {\n')], 'static:error_ends_program', []),
+    # another signal's handler runs first, and jumps out
+    ('abort_after_other_signals', 'obm_port.h',
+     [('\t\tr = obm_raise(SIGABRT);\n\t\tif (blocked)\n'
+       '\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, NULL);\n',
+       '\t\tif (blocked)\n'
+       '\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, NULL);\n'
+       '\t\tr = obm_raise(SIGABRT);\n')],
+     'static:error_ends_program', []),
+    ('error_leaves_signals_open', 'obm_port.h',
+     [('\tblocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;\n',
+       '\tblocked = 0;\n')], 'static:error_message_arrives', []),
     ('abort_signals_only', 'obm_port.h',
      [('\t(void)kill(getpid(), SIGKILL);\n\tabort();\n',
        '\t(void)kill(getpid(), SIGKILL);\n\tfor (;;)\n\t\t(void)pause();\n')],
@@ -740,21 +764,35 @@ MUTANTS = [
     ('raw_fork_error_to_parent', 'obm_port.h',
      [('#if defined(SYS_tgkill) && defined(SYS_gettid)\n', '#if 0\n')],
      'static:raw_fork_error_spares_parent', []),
+    # FreeBSD: the signal never arrives in such a child
+    ('raw_fork_error_unsent', 'obm_port.h',
+     [('\tint r = raise(sig);\n',
+       '\tint r = pthread_kill(pthread_self(), sig);\n')],
+     'static:raw_fork_error_spares_parent', []),
     # an error in the program's SIGABRT handler: until the stack runs out
     ('abort_handler_again', 'obm_port.h',
-     [('\tfor (i = again; i < 2; i++) {\n',
-       '\tfor (i = again * 0; i < 2; i++) {\n')],
+     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n',
+       '\tif (1 && sigismember(&old, SIGABRT) != 1) {\n')],
      'static:error_ends_program', []),
-    ('error_waits_for_stderr', 'obsdmalloc.c',
-     [('\tif (in_error == 0 && !obm_stderr_stuck()) {\n',
-       '\tif (in_error == 0) {\n')], 'static:error_ends_program', []),
+    ('error_waits_for_stderr', 'obm_port.h',
+     [('\t\tobm_error_message(msg, len);\n',
+       '\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n')],
+     'static:error_ends_program', []),
     ('stderr_check_interrupted', 'obm_port.h',
-     [('\t\tif (r != 0 && !(r == -1 && errno == EINTR))\n',
-       '\t\tif (r != 0)\n')], 'static:error_ends_program', []),
-    ('random_error_waits_for_stderr', 'obm_random.c',
-     [('\tif (!obm_stderr_stuck())\n\t\t(void)!obm_write(',
-       '\tif (1)\n\t\t(void)!obm_write(')],
-     'static:static_random_error_ends', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+     [('\t\tif (r > 0 || (r == -1 && errno != EINTR)) {\n',
+       '\t\tif (r != 0) {\n')], 'static:static_error_without_abort', []),
+    ('message_to_nobody', 'obm_port.h',
+     [('\t\tif (r > 0 && (p.revents & (POLLERR | POLLHUP)) != 0 &&\n',
+       '\t\tif (0 && (p.revents & (POLLERR | POLLHUP)) != 0 &&\n')],
+     'static:error_ends_program', []),
+    ('message_in_pieces', 'obm_port.h',
+     [('\t\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n\t\t\treturn;',
+       '\t\t\t(void)!obm_write(STDERR_FILENO, msg, 5);\n'
+       '\t\t\t(void)!obm_write(STDERR_FILENO, msg + 5, len - 5);\n'
+       '\t\t\treturn;')], 'static:error_message_arrives', []),
+    ('message_to_socket_lost', 'obm_port.h',
+     [('#if OBM_HAVE_SEND\n', '#if 0\n')],
+     'static:error_message_arrives', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
        '\tobm_tset(obm_in_error, in_error + 1);')],
@@ -1062,7 +1100,8 @@ MUTANTS = [
        '\t    sigprocmask(SIG_BLOCK, &all, old)) != -1;')],
      'static:static_fork_mask_fails', []),
     ('fork_faults_blocked', 'obsdmalloc.c',
-     [('\t\tsigdelset(&all, faults[i]);\n', '\t\t;\n')],
+     [('\tobm_most_signals(&all);\n\t(void)sigdelset(&all, SIGABRT);\n',
+       '\t(void)sigfillset(&all);\n')],
      'static:static_fork_reset_fault', []),
     ('fork_late_init', 'obsdmalloc.c',
      [('\t\tif (!obm_threads_ready())\n\t\t\tcontinue;\n\t\tr = pthread_mutex_init',
@@ -1238,8 +1277,7 @@ ZONE_MUTANTS = [
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
     ('zone_abort_cancelled', 'obm_port.h',
-     [('\tif (obm_raise(0) == ESRCH &&\n',
-       '\tif (0 && obm_raise(0) == ESRCH &&\n')],
+     [('\tr = obm_raise(0);\n', '\tr = obm_raise(0) * 0;\n')],
      'runner:cancel_during_error', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
@@ -1331,10 +1369,18 @@ NORMAL = {
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to trust'),
     'abort_signals_only': ('notest', None, 'see its test'),
+    'message_in_pieces': ('probe', lambda: no_packet_pipes(),
+        'pipes have no packet mode here'),
+    'message_to_socket_lost': ('probe', lambda: poll_knows_sockets(),
+        'poll() here says that a socket takes data when it does'),
     'raw_fork_error_to_parent': ('probe',
         lambda: raise_knows_children(),
         'the C library signals the right thread in a child that it did not '
         'make itself, or the system cannot signal by thread ID'),
+    'raw_fork_error_unsent': ('probe',
+        lambda: pthread_kill_knows_children(),
+        'the system signals by thread ID, or pthread_kill() works or says '
+        'that it does not in a child that the C library did not make itself'),
     'fork_takes_init_lock': ('notest', None, 'see its test'),
     'fork_early_child_waits': ('notest', None, 'see its test'),
     'fork_early_all_reset': ('notest', None, 'see its test'),
@@ -1499,6 +1545,59 @@ def no_mseal():
     return probe('probe_mseal', MSEAL_C) == 0
 
 
+PACKET_C = '''
+#include <fcntl.h>
+#include <unistd.h>
+int main(void) {
+#ifdef O_DIRECT
+	char b[100];
+	int fds[2];
+	if (pipe2(fds, O_DIRECT) != 0 || write(fds[1], "ab", 2) != 2 ||
+	    write(fds[1], "cd", 2) != 2)
+		return 0;
+	return read(fds[0], b, sizeof(b)) == 2;
+#else
+	return 0;
+#endif
+}
+'''
+
+SOCKET_C = '''
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+	static char b[1000];
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2], i, n = 0;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+		return 0;
+	(void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
+	(void)fcntl(fds[1], F_SETFL, O_NONBLOCK);
+	while (write(fds[1], b, sizeof(b)) > 0)
+		n++;
+	while (read(fds[0], b, sizeof(b)) > 0)
+		;
+	for (i = 0; i < n / 3; i++)
+		(void)!write(fds[1], b, sizeof(b));
+	p.fd = fds[1];
+	return poll(&p, 1, 0) != 1;
+}
+'''
+
+
+def no_packet_pipes():
+    return probe('probe_packet', PACKET_C) == 0
+
+
+def poll_knows_sockets():
+    with open(os.path.join(REPO, 'obm_config.h')) as f:
+        if '#define OBM_HAVE_SEND 1' not in f.read():
+            return True             # the change makes no difference
+    return probe('probe_socket', SOCKET_C) == 0
+
+
 RAISE_C = '''
 #include <pthread.h>
 #include <signal.h>
@@ -1520,6 +1619,34 @@ int main(void) {
 #endif
 }
 '''
+
+
+KILL_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "%s/tests/raw_fork.h"
+int main(void) {
+#if defined(SYS_tgkill) && defined(SYS_gettid)
+	return 0;		/* the library uses these */
+#elif defined(HAVE_RAW_FORK)
+	int status;
+	pid_t pid = raw_fork();
+	if (pid == 0)		/* an honest error is good enough, too */
+		_exit(pthread_kill(pthread_self(), SIGTERM) == 0);
+	return waitpid(pid, &status, 0) != pid ||
+	    (!WIFSIGNALED(status) && WEXITSTATUS(status) != 0);
+#else
+	return 0;		/* no such children here */
+#endif
+}
+''' % REPO
+
+
+def pthread_kill_knows_children():
+    return probe('probe_kill', KILL_C) == 0
 
 
 def raise_knows_children():

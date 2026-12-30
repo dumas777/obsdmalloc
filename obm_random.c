@@ -276,9 +276,7 @@ static void
 rng_abort(const char *msg, size_t len)
 {
 	(void)obm_disable_cancel();		/* see obm_abort() */
-	if (!obm_stderr_stuck())
-		(void)!obm_write(STDERR_FILENO, msg, len);
-	obm_abort();
+	obm_abort(msg, len);
 }
 #define RNG_ABORT(msg)	\
 	rng_abort("obsdmalloc: " msg "\n", sizeof("obsdmalloc: " msg "\n") - 1)

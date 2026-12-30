@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <sys/wait.h>
@@ -35,6 +36,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -82,6 +84,9 @@ skip(const char *why)
 #if __has_include("../obm_config.h")
 #include "../obm_config.h"	/* OBM_HAVE_SBRK */
 #endif
+#endif
+#ifndef OBM_HAVE_SEND
+#define OBM_HAVE_SEND	0	/* else sockets need a library */
 #endif
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK	0
@@ -2669,15 +2674,26 @@ kill_is_refused(void)
  * in the heap.  Solaris' also waited for the locks of stdio, which fork() holds
  * while the handlers run, or another thread.
  */
-enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, FULL_PIPE,
-	FULL_STDERR, FULL_STDERR_SIGNALS, STREAM_LOCKED, IN_FORK,
-	IN_FORK_CAUGHT, ERRORS_IN };
+enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, OWN_ABORT,
+	OWN_CRASH, FULL_PIPE, FULL_STDERR, FULL_STDERR_SIGNALS,
+	FULL_STDERR_NO_MASK, FULL_STDERR_JUMPS,
+	FULL_STDERR_JUMPS_BLOCKED, READER_GONE, READER_GONE_JUMPS, STREAM_LOCKED,
+	IN_FORK, IN_FORK_CAUGHT, ERRORS_IN };
 static const char *const error_in_name[] = { "a plain program",
 	"one that catches SIGABRT", "one that blocks it",
 	"one that ignores it", "one whose handler for it makes one, too",
+	"the handler of a program that raised SIGABRT itself",
+	"the handler of a program that crashed",
 	"one with unwritten data for a full pipe",
 	"one whose stderr is a full pipe",
-	"one whose stderr is a full pipe, with a signal every millisecond",
+	"one whose stderr is a full pipe, with signals all the time",
+	"one whose stderr is a full pipe, with signals all the time that it "
+	"may not block",
+	"one whose stderr is a full pipe, and a signal handler jumps out",
+	"the same with SIGABRT blocked",
+	"one whose stderr nobody reads any more",
+	"one whose stderr nobody reads any more, and its handler for SIGPIPE "
+	"jumps out",
 	"one whose other thread has locked a stream",
 	"a fork handler", "a fork handler, and the program catches SIGABRT" };
 static int abort_seen[2];		/* a pipe: the handler ran */
@@ -2724,6 +2740,28 @@ error_in_handler(int sig)
 	makes_error();
 }
 
+/* a crash reporter that takes a lock of its own: called twice, it waits for
+   itself */
+static void
+crash_handler(int sig)
+{
+	static atomic_flag lock = ATOMIC_FLAG_INIT;
+
+	(void)sig;
+	while (atomic_flag_test_and_set(&lock))
+		usleep(1000);
+	makes_error();
+}
+
+static sigjmp_buf out_of_error;
+
+static void
+jumps_out(int sig)
+{
+	(void)sig;
+	siglongjmp(out_of_error, 1);
+}
+
 static void *
 locks_stream(void *arg)
 {
@@ -2732,6 +2770,39 @@ locks_stream(void *arg)
 	for (;;)
 		pause();
 	return arg;
+}
+
+/*
+ * A signal every half a millisecond, for as long as this process lives, but
+ * 15 s at most.  From another process: a timer may tick only 100 times a second
+ * (NetBSD).
+ */
+static void
+signals_all_the_time(void)
+{
+	struct timespec t0, t;
+	struct sigaction sa;
+	pid_t target = getpid(), pid;
+	long i, us;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = returns_from_signal;
+	sa.sa_flags = SA_RESTART;
+	CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid > 0)
+		return;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	for (i = 1; i < 30000 && getppid() == target; i++) {
+		(void)kill(target, SIGALRM);
+		do {
+			CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+			us = (t.tv_sec - t0.tv_sec) * 1000000 +
+			    (t.tv_nsec - t0.tv_nsec) / 1000;
+		} while (us < i * 500);
+	}
+	_exit(0);
 }
 
 static void
@@ -2745,26 +2816,46 @@ error_in(enum error_in where)
 	pthread_t t;
 	int fds[2];
 
+	/* only what goes wrong is to be seen */
+	CHECK(dup2(open("/dev/null", O_WRONLY), STDERR_FILENO) ==
+	    STDERR_FILENO);
 	if (where == CAUGHT || where == IN_FORK_CAUGHT)
 		signal(SIGABRT, notes_abort);
 	if (where == IGNORED)
 		signal(SIGABRT, SIG_IGN);
-	if (where == HANDLER_FAILS)
-		signal(SIGABRT, error_in_handler);
-	if (where == BLOCKED) {
+	if (where == HANDLER_FAILS) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = error_in_handler;
+		sa.sa_flags = SA_NODEFER;
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+	}
+	if (where == BLOCKED || where == FULL_STDERR_JUMPS_BLOCKED) {
 		sigemptyset(&set);
 		sigaddset(&set, SIGABRT);
 		CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
 	}
-	if (where == FULL_STDERR_SIGNALS) {
+	if (where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK)
+		signals_all_the_time();
+	if (where == OWN_ABORT || where == OWN_CRASH) {
 		memset(&sa, 0, sizeof(sa));
-		sa.sa_handler = returns_from_signal;
-		sa.sa_flags = SA_RESTART;
-		CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
-		CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		sa.sa_handler = crash_handler;
+		sigaddset(&sa.sa_mask, SIGABRT);
+		sigaddset(&sa.sa_mask, SIGSEGV);
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+		CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+		(void)raise(where == OWN_ABORT ? SIGABRT : SIGSEGV);
+		_exit(4);
+	}
+	if (where == READER_GONE || where == READER_GONE_JUMPS) {
+		CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		signal(SIGPIPE, where == READER_GONE ? SIG_DFL : jumps_out);
+		if (where == READER_GONE_JUMPS)
+			signal(SIGABRT, notes_abort);
 	}
 	if (where == FULL_PIPE || where == FULL_STDERR ||
-	    where == FULL_STDERR_SIGNALS) {
+	    where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK ||
+	    where == FULL_STDERR_JUMPS || where == FULL_STDERR_JUMPS_BLOCKED) {
 		CHECK(pipe(fds) == 0);
 		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
 		while (write(fds[1], block, sizeof(block)) > 0)
@@ -2792,8 +2883,17 @@ error_in(enum error_in where)
 	if (where == IN_FORK || where == IN_FORK_CAUGHT) {
 		CHECK(pthread_atfork(makes_error, NULL, NULL) == 0);
 		(void)fork();
-	} else
+	} else if (sigsetjmp(out_of_error, 1) == 0) {
+		if (where == FULL_STDERR_JUMPS ||
+		    where == FULL_STDERR_JUMPS_BLOCKED) {
+			signal(SIGALRM, jumps_out);
+			every.it_value.tv_usec = 30000;
+			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		}
+		if (where == FULL_STDERR_NO_MASK)	/* as a sandbox may */
+			obm_test_on_pthread_call("pthread_sigmask", NULL, 1);
 		makes_error();
+	}
 	_exit(3);
 }
 
@@ -2851,7 +2951,128 @@ errors_end_program(int no_abort, unsigned int cases)
 static void
 t_error_ends_program(void)
 {
-	errors_end_program(0, ~0U);
+	errors_end_program(0, ~(1U << FULL_STDERR_NO_MASK));	/* no hooks */
+}
+
+/*
+ * The message arrives wherever stderr takes it in time, although poll() may
+ * say that it does not (a socket in part full, on Linux and Solaris), and
+ * although signals interrupt the wait for a slow reader.  In a pipe in packet
+ * mode (Linux) each write() takes a slot: a message in pieces waited for the
+ * second one, for good.
+ */
+enum message_to { SOCKET, PACKETS, SLOW_READER, MESSAGES_TO };
+static const char *const message_to_name[] = { "a socket that is a third full",
+	"a pipe with room for one packet", "a pipe whose reader is slow" };
+
+static int
+fill_fd(int fd, size_t most)
+{
+	static char block[1000];
+	size_t n = 0;
+	ssize_t r;
+
+	while (n < most && (r = write(fd, block, sizeof(block))) > 0)
+		n += (size_t)r;
+	return (int)n;
+}
+
+/* returns 1 if the message arrived, 0 if not, -1 if there is no such stderr */
+static int
+message_arrives(enum message_to where, int *status)
+{
+	static char got[1 << 20];
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], full, tries;
+	pid_t pid, ended = 0;
+
+	if (where == SOCKET) {
+#if OBM_HAVE_SEND
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+#else
+		return -1;
+#endif
+	} else if (where == PACKETS) {
+#ifdef O_DIRECT
+		if (pipe2(fds, O_DIRECT) != 0)
+			return -1;
+#else
+		return -1;
+#endif
+	} else
+		CHECK(pipe(fds) == 0);
+	CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK) == 0);
+	full = fill_fd(fds[1], (size_t)-1);
+	if (where == SOCKET) {
+		for (r = tries = 0; r == 0 && tries < 500; tries++) {
+			while (read(fds[0], got, sizeof(got)) > 0)
+				;	/* Solaris: not all at once */
+			r = fill_fd(fds[1], (size_t)full / 3);
+			if (r == 0)
+				usleep(10000);
+		}
+		CHECK(r > 0);
+	} else if (where == PACKETS)
+		CHECK(read(fds[0], got, 1000) == 1000);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) & ~O_NONBLOCK) ==
+	    0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		if (where == SLOW_READER)
+			signals_all_the_time();
+		makes_error();
+		_exit(3);
+	}
+	close(fds[1]);
+	if (where == SLOW_READER)
+		usleep(50000);
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, status, WNOHANG);
+		if (where == SLOW_READER || ended != 0)
+			while (n < sizeof(got) - 1 && (r = read(fds[0], got + n,
+			    sizeof(got) - 1 - n)) > 0)
+				n += (size_t)r;
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0) {
+		(void)kill(pid, SIGKILL);
+		CHECK(waitpid(pid, status, 0) == pid);
+	}
+	close(fds[0]);
+	for (full = 0; (size_t)full + 9 <= n; full++)
+		if (memcmp(got + full, "in free()", 9) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+t_error_message_arrives(void)
+{
+	int bad = 0, i, r, status = 0, tries;
+
+	for (i = 0; i < MESSAGES_TO; i++) {
+		/* a busy machine may be too slow for the slow reader */
+		tries = i == SLOW_READER ? 10 : 1;
+		do
+			r = message_arrives((enum message_to)i, &status);
+		while (r == 0 && --tries > 0);
+		if (r == -1)
+			continue;
+		if (r == 0 || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "the message to %s %s, status %#x\n",
+			    message_to_name[i], r ? "arrived" : "was lost",
+			    (unsigned)status);
+			bad++;
+		}
+	}
+	usleep(50000);		/* signals_all_the_time() ends */
+	CHECK(!bad);
 }
 
 static void
@@ -2901,7 +3122,8 @@ static void
 t_raw_fork_error_spares_parent(void)
 {
 	pid_t parent, child;
-	int status;
+	sigset_t set;
+	int control, status;
 
 	free(malloc(1));
 	parent = fork();
@@ -2914,10 +3136,27 @@ t_raw_fork_error_spares_parent(void)
 			_exit(3);
 		}
 		CHECK(waitpid(child, &status, 0) == child);
-		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-		_exit(0);
+		CHECK(WIFSIGNALED(status));	/* it ended, in any case */
+		if (WTERMSIG(status) == SIGABRT)
+			_exit(0);
+		child = raw_fork();		/* and without an error? */
+		CHECK(child >= 0);
+		if (child == 0) {
+			sigemptyset(&set);
+			(void)pthread_sigmask(SIG_BLOCK, &set, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(child, &control, 0) == child);
+		if (control == status)
+			_exit(4);
+		fprintf(stderr, "the child ended with status %#x\n",
+		    (unsigned)status);
+		_exit(1);
 	}
 	CHECK(waitpid(parent, &status, 0) == parent);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 4)
+		skip("the C library's own pthread_sigmask() crashes in such a "
+		    "child here; the parent goes on");
 	if (WIFSIGNALED(status))
 		fprintf(stderr, "the parent was ended by signal %d\n",
 		    WTERMSIG(status));
@@ -2937,6 +3176,12 @@ t_static_random_error_ends(void)
 	in_generator = 1;
 	errors_end_program(0, 1U << PLAIN | 1U << HANDLER_FAILS |
 	    1U << FULL_STDERR);
+}
+
+static void
+raise_is_refused(void)
+{
+	obm_test_on_pthread_call("obm_raise", raise_is_refused, EPERM);
 }
 
 static void
@@ -2963,8 +3208,7 @@ t_static_abort_at_once(void)
 				obm_test_on_pthread_call("obm_raise",
 				    kill_is_refused, ESRCH);
 			else
-				obm_test_on_pthread_call("obm_raise",
-				    NULL, EPERM);
+				raise_is_refused();
 			signal(SIGABRT, returns_from_signal);
 			free(p);
 			free(p);
@@ -9380,6 +9624,7 @@ static const struct test tests[] = {
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
 	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
+	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
 	{ "static_error_without_abort", t_static_error_without_abort, NULL,
 	    E_OK, NULL },
 	{ "static_random_error_ends", t_static_random_error_ends, NULL, E_OK,

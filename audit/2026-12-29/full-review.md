@@ -126,6 +126,21 @@ Neither review had looked at what the C library's `abort()` does before it ends 
 
 The first version of this fix had a mistake of its own, found by one more test before it was published: if the program's handler for `SIGABRT` ran into an error itself, it was called again and again until the stack was used up. It is called once now.
 
+### The review of that fix
+
+One more independent review read only the code that ends the program, and tried it with 14 small programs. Its main finding was a mistake that the fix itself had brought in (31). None of this is in a release.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 31 | Medium | A crash handler of the program that takes a lock of its own and then runs into an error in malloc was called a second time and waited for its own lock for good. The program did not end. | The handler has a turn only if the program did not have `SIGABRT` blocked, as such a handler has. `SIGABRT` is only opened by force once the default action is set |
+| 32 | Low | While the library waited for room in a full `stderr`, other signals got through. Their handlers cut the wait short, so the message was lost, or jumped out of the library, and the program went on. | Signals are held back until the message is out |
+| 33 | Low | If the reader of `stderr` was gone, `SIGPIPE` came first. With a handler that jumps out, the program went on. | Nothing is written if nobody can read it, and `SIGABRT` is sent before other signals are let through |
+| 34 | Low | The message went out in several pieces. In a pipe in packet mode with room for one piece, the second waited for good. | One `write()` |
+| 35 | Informational | Linux and Solaris say of a socket in part full that it takes nothing, so the message was lost although there was room. | `send()` without waiting is tried last |
+| 36 | Informational | Three cases stay: the last room in a pipe taken by somebody else, a sandbox that ends single threads, and a handler that waits for a thread with an error of its own. | Listed in `SECURITY.md` under the known limits |
+
+The tests are new cases in `error_ends_program` and the new `error_message_arrives`. Running them on the other systems showed one more: in a child made past the C library's `fork()`, FreeBSD's `pthread_kill()` does nothing and reports success, and NetBSD's finds no such thread. An error there would have ended the child only through `SIGKILL`. The library uses `raise()` there now (test `raw_fork_error_spares_parent`).
+
 ## Limits of this review
 
 Only x86_64 Linux with glibc was run. The code for the BSDs, Solaris, illumos, GNU/Hurd and Darwin was only read, and in part. No set-user-ID test with root, no statistical test of the random numbers. `OBM_SYSTEM_ARC4RANDOM=1` was only read.

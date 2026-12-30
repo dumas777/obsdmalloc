@@ -172,3 +172,31 @@ So far the tests of this code pass on Debian x86_64, FreeBSD, NetBSD and Solaris
 - For you, on Linux only: that test, `error_ends_program`, `static_abort_at_once`, `static_abort_refused`, `static_error_without_abort`, and the mutants `raw_fork_error_to_parent abort_waits_in_vain abort_waits_any_error abort_refused_not_sent`. The BSDs, Solaris and Darwin compile the same code as at `88d69ca`.
 - Your point about large blocks on Darwin is in SECURITY.md.
 - Complete at `88d69ca`: the suites on Debian and Alpine x86_64, gcc and clang. NetBSD and the RISC-V board are running.
+
+**04:20** The code that ends the program after an error changed again, on every
+system. A review of #76 found that its first version called a crash handler a
+second time while the handler had a lock of its own: a hang. Also closed:
+signals that get through while the library waits for `stderr` (their handlers
+could jump out), `SIGPIPE`, a pipe in packet mode, sockets in part full.
+`obm_abort(msg, len)` writes the message itself now, `obm_stderr_stuck()` is
+gone. All in `audit/2026-12-29/full-review.md`, 31 to 36. Where there is no
+`tgkill` it uses `raise()`, not `pthread_kill()`: FreeBSD's does nothing in a
+child made past libc's `fork()` and returns 0.
+
+286 tests, 255 mutants. Checked with gcc and clang: Linux x86_64 (glibc, musl),
+FreeBSD, NetBSD, Solaris (gcc only on these three for the last version).
+
+For you, in this order, and only this part again; your other results stay valid:
+
+1. PureDarwin: `error_ends_program`, `static_error_without_abort`,
+   `error_message_arrives` (new), `static_random_error_ends`,
+   `static_abort_at_once`, `static_abort_refused`, `cancel_during_error`,
+   `raw_fork_error_spares_parent`, and `zone_abort_cancelled` (new text). The
+   part for a cancelled thread restores the signal mask before `kill()`; I could
+   not try that here.
+2. The same tests on one Linux and one BSD of yours, and big-endian if it is
+   free.
+3. The mutants from `abort_waits_in_vain` to `message_to_socket_lost` on one of
+   them.
+
+Your 03:35 to 03:45 notes: thank you, `tgkill` is in since `fe750ac`.

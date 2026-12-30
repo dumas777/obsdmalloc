@@ -208,11 +208,11 @@ obm_putnum(char *buf, size_t *len, size_t cap, uintmax_t v, int base,
 		obm_put(buf, len, cap, tmp[--n]);
 }
 
-static void
-obm_verrf(const char *fmt, va_list ap)
+/* returns the length; no 0 at the end */
+static size_t
+obm_vfmt(char *buf, size_t cap, const char *fmt, va_list ap)
 {
-	char buf[512];
-	size_t len = 0, off;
+	size_t len = 0;
 	const char *s;
 
 	for (; *fmt != '\0'; fmt++) {
@@ -221,7 +221,7 @@ obm_verrf(const char *fmt, va_list ap)
 		intmax_t v;
 
 		if (*fmt != '%') {
-			obm_put(buf, &len, sizeof(buf), *fmt);
+			obm_put(buf, &len, cap, *fmt);
 			continue;
 		}
 		for (;;) {
@@ -241,10 +241,10 @@ obm_verrf(const char *fmt, va_list ap)
 			if (s == NULL)
 				s = "(null)";
 			while (*s != '\0')
-				obm_put(buf, &len, sizeof(buf), *s++);
+				obm_put(buf, &len, cap, *s++);
 			break;
 		case 'c':
-			obm_put(buf, &len, sizeof(buf), (char)va_arg(ap, int));
+			obm_put(buf, &len, cap, (char)va_arg(ap, int));
 			break;
 		case 'd':
 			if (sz)
@@ -255,7 +255,7 @@ obm_verrf(const char *fmt, va_list ap)
 				v = va_arg(ap, long);
 			else
 				v = va_arg(ap, int);
-			obm_putnum(buf, &len, sizeof(buf),
+			obm_putnum(buf, &len, cap,
 			    v < 0 ? -(uintmax_t)v : (uintmax_t)v, 10, v < 0);
 			break;
 		case 'u':
@@ -270,25 +270,51 @@ obm_verrf(const char *fmt, va_list ap)
 				u = va_arg(ap, unsigned int);
 			if (sh)
 				u = (unsigned short)u;
-			obm_putnum(buf, &len, sizeof(buf), u,
+			obm_putnum(buf, &len, cap, u,
 			    *fmt == 'x' ? 16 : 10, 0);
 			break;
 		case 'p':
-			obm_put(buf, &len, sizeof(buf), '0');
-			obm_put(buf, &len, sizeof(buf), 'x');
-			obm_putnum(buf, &len, sizeof(buf),
+			obm_put(buf, &len, cap, '0');
+			obm_put(buf, &len, cap, 'x');
+			obm_putnum(buf, &len, cap,
 			    (uintptr_t)va_arg(ap, void *), 16, 0);
 			break;
 		case '%':
-			obm_put(buf, &len, sizeof(buf), '%');
+			obm_put(buf, &len, cap, '%');
 			break;
 		default:	/* not used by the allocator */
-			obm_put(buf, &len, sizeof(buf), '?');
+			obm_put(buf, &len, cap, '?');
 			if (*fmt == '\0')
 				fmt--;
 			break;
 		}
 	}
+	return len;
+}
+
+static size_t
+obm_fmt(char *buf, size_t cap, const char *fmt, ...)
+{
+	size_t len;
+	va_list ap;
+
+	va_start(ap, fmt);
+	len = obm_vfmt(buf, cap, fmt, ap);
+	va_end(ap);
+	return len;
+}
+
+static void
+obm_errf(const char *fmt, ...)
+{
+	int saved_errno = errno;
+	char buf[512];
+	size_t len, off;
+	va_list ap;
+
+	va_start(ap, fmt);
+	len = obm_vfmt(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
 	for (off = 0; off < len; ) {
 		ssize_t n = obm_write(STDERR_FILENO, buf + off, len - off);
 
@@ -298,17 +324,6 @@ obm_verrf(const char *fmt, va_list ap)
 			break;
 		off += (size_t)n;
 	}
-}
-
-static void
-obm_errf(const char *fmt, ...)
-{
-	int saved_errno = errno;
-	va_list ap;
-
-	va_start(ap, fmt);
-	obm_verrf(fmt, ap);
-	va_end(ap);
 	errno = saved_errno;
 }
 
@@ -2174,6 +2189,8 @@ static OBM_NORETURN void
 wrterror(struct dir_info *d, const char *msg, ...)
 {
 	int		in_error = obm_tget(obm_in_error);
+	char		buf[512];
+	size_t		len = 0;
 	va_list		ap;
 
 	/*
@@ -2182,15 +2199,16 @@ wrterror(struct dir_info *d, const char *msg, ...)
 	 */
 	(void)obm_disable_cancel();
 	obm_tset(obm_in_error, in_error + 1);
-	if (in_error == 0 && !obm_stderr_stuck()) {
-		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
+	if (in_error == 0) {	/* in one piece: see obm_error_message() */
+		len = obm_fmt(buf, sizeof(buf) / 2, "%s(%d) in %s(): ",
+		    obm_progname(), (int)getpid(),
 		    (d != NULL && d->func) ? d->func : "unknown");
 		va_start(ap, msg);
-		obm_verrf(msg, ap);
+		len += obm_vfmt(buf + len, sizeof(buf) - 1 - len, msg, ap);
 		va_end(ap);
-		obm_errf("\n");
+		buf[len++] = '\n';
 	}
-	obm_abort();
+	obm_abort(buf, len);
 }
 
 /* Pool d's next random byte; the caller holds d's lock. */
@@ -4876,27 +4894,15 @@ obm_child_reset(int zeroed)
  * for the random generator's lock where the C library's is used, or where the
  * kernel cannot wipe memory and another thread allocates meanwhile.
  *
- * Not blocked: what a fault or a refused system call raises.  The kernel ends
- * the process at once if that is blocked, and a sandbox may do system calls
- * for its program in a SIGSYS handler.
+ * Not blocked: SIGABRT, and what obm_most_signals() leaves out.
  */
 static int
 obm_block_signals(sigset_t *old)
 {
-	static const int faults[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
-#ifdef SIGSYS
-	    SIGSYS,
-#endif
-#ifdef SIGTRAP
-	    SIGTRAP,
-#endif
-	};
 	sigset_t all;
-	size_t i;
 
-	sigfillset(&all);
-	for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++)
-		sigdelset(&all, faults[i]);
+	obm_most_signals(&all);
+	(void)sigdelset(&all, SIGABRT);
 	/* before the threads library is ready there is one thread only */
 	return (obm_threads_ready() ? pthread_sigmask(SIG_BLOCK, &all, old) :
 	    sigprocmask(SIG_BLOCK, &all, old)) == 0;
