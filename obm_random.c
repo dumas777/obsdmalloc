@@ -131,8 +131,8 @@ chacha_ivsetup(chacha_ctx *x,const u8 *iv)
   x->input[15] = U8TO32_LITTLE(iv + 4);
 }
 
-static void
-chacha_encrypt_bytes(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
+static __attribute__((__noinline__)) void
+chacha_encrypt_blocks(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
 {
   u32 x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;
   u32 j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11, j12, j13, j14, j15;
@@ -246,6 +246,53 @@ chacha_encrypt_bytes(chacha_ctx *x,const u8 *m,u8 *c,u32 bytes)
   }
 }
 
+/*
+ * OBM FIX (#51): the function above leaves the key it was given on the
+ * stack, below its caller's frame, and nothing ever cleared it: there it
+ * stayed for whoever could read the stack, a fork child, or a core dump,
+ * although the state itself is kept from both.  Its own frame is
+ * smaller than this; neither function may become part of its caller, or
+ * the two would not use the same part of the stack.
+ */
+static __attribute__((__noinline__)) void
+chacha_clear_stack(void)
+{
+	unsigned char b[1024];
+
+	obm_explicit_bzero(b, sizeof(b));
+}
+
+static void
+chacha_encrypt_bytes(chacha_ctx *x, const u8 *m, u8 *c, u32 bytes)
+{
+	chacha_encrypt_blocks(x, m, c, bytes);
+	chacha_clear_stack();
+}
+
+static void rng_abort(const char *, size_t)
+    __attribute__((__noreturn__, __noinline__, __cold__));
+
+static void
+rng_abort(const char *msg, size_t len)
+{
+	(void)obm_disable_cancel();		/* see obm_abort() */
+	(void)!obm_write(STDERR_FILENO, msg, len);
+	obm_abort();
+}
+#define RNG_ABORT(msg)	\
+	rng_abort("obsdmalloc: " msg "\n", sizeof("obsdmalloc: " msg "\n") - 1)
+
+/*
+ * OBM FIX (#52): a generator's count of the bytes left in its buffer is
+ * where it reads them, and clears them, and was never checked: overwritten,
+ * it made the next draw clear memory anywhere.  There is no way on.
+ */
+static __attribute__((__noreturn__)) void
+rng_corrupt(void)
+{
+	RNG_ABORT("random generator's state modified");
+}
+
 /* ---- the generator (arc4random.c) ---- */
 
 #define minimum(a, b) ((a) < (b) ? (a) : (b))
@@ -327,6 +374,8 @@ obm_rng_buf(struct obm_rng *g, void *buf, size_t n)
 		g->count = 0;
 	else
 		g->count -= n;
+	if (g->have > sizeof(g->buf))
+		rng_corrupt();
 	while (n > 0) {
 		if (g->have > 0) {
 			m = minimum(n, g->have);
@@ -383,14 +432,35 @@ static struct _rsx {
  * called while it was being set up"), with this generator chosen.
  */
 static pthread_mutex_t arc4random_mtx = PTHREAD_MUTEX_INITIALIZER;
-#define _ARC4_LOCK()	do {						\
-	if (obm_threads_ready())					\
-		pthread_mutex_lock(&arc4random_mtx);			\
-} while (0)
-#define _ARC4_UNLOCK()	do {						\
-	if (obm_threads_ready())					\
-		pthread_mutex_unlock(&arc4random_mtx);			\
-} while (0)
+
+/*
+ * OBM FIX (#71): this thread is in the generator.  A signal handler that
+ * interrupts it there and allocates would wait for ever for the lock, or,
+ * without locks yet, use a generator that is half-way.  The pools' locks
+ * have the same check.
+ */
+OBM_THREAD_VAR(int, rs_entered);
+
+static void
+arc4_lock(void)
+{
+	if (obm_tget(rs_entered))
+		RNG_ABORT("recursive call (from a signal handler?)");
+	obm_tset(rs_entered, 1);
+	/* OBM FIX (#70): it can fail */
+	if (obm_threads_ready() && pthread_mutex_lock(&arc4random_mtx) != 0)
+		RNG_ABORT("cannot take the random generator's lock");
+}
+
+static void
+arc4_unlock(void)
+{
+	if (obm_threads_ready())
+		pthread_mutex_unlock(&arc4random_mtx);
+	obm_tset(rs_entered, 0);
+}
+#define _ARC4_LOCK()	arc4_lock()
+#define _ARC4_UNLOCK()	arc4_unlock()
 
 static int	rs_wipeonfork;		/* the kernel zeroes state in children */
 static pid_t	rs_pid;			/* fallback: owner of the state */
@@ -404,21 +474,42 @@ _getentropy_fail(void)
 	abort();
 }
 
+/* the state's mapping, a guard page on either side (obm_random_area()) */
+static void	*rs_area;
+static size_t	rs_area_len;
+
+/*
+ * OBM FIX (#52): with a guard page on either side.  OpenBSD's kernel
+ * places every mapping at random; others put the program's next one right
+ * below this, from where an overflow reached the counters and the key.
+ */
 static int
 _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 {
-	struct {
+	struct rs_state {
 		struct _rs rs;
 		struct _rsx rsx;
 	} *p;
 	int flags = MAP_ANON | MAP_PRIVATE;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t len = (sizeof(*p) + pg - 1) & ~(pg - 1);
+	char *area;
 
 #if defined(MAP_NOCORE)
 	flags |= MAP_NOCORE;		/* keep the key out of core dumps */
 #endif
-	if ((p = mmap(NULL, sizeof(*p), PROT_READ|PROT_WRITE, flags, -1,
-	    0)) == MAP_FAILED)
+	area = mmap(NULL, len + 2 * pg, PROT_NONE
+#if defined(PROT_MPROTECT)
+	    | PROT_MPROTECT(PROT_READ | PROT_WRITE)	/* OBM FIX (#12) */
+#endif
+	    , flags, -1, 0);
+	if (area == MAP_FAILED)
 		return (-1);
+	if (mprotect(area + pg, len, PROT_READ | PROT_WRITE) != 0) {
+		munmap(area, len + 2 * pg);
+		return (-1);
+	}
+	p = (struct rs_state *)(area + pg);
 #if defined(MADV_DONTDUMP)
 	/* keep the key out of core dumps; best effort (Linux 3.4+) */
 	(void)madvise(p, sizeof(*p), MADV_DONTDUMP);
@@ -427,10 +518,45 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 	rs_pid = getpid();
 	rs_forked = 0;
 
+	rs_area = area;
+	rs_area_len = len + 2 * pg;
 	*rsxp = &p->rsx;
 	*rsp = &p->rs;
 	return (0);
 }
+
+/*
+ * Where the state is, guard pages included, and how long that is (NULL: not
+ * set up): for obm_seal_guarded().
+ */
+void *
+obm_random_area(size_t *len)
+{
+	*len = rs_area_len;
+	return rs_area;
+}
+
+#ifdef OBM_TEST_HOOKS
+/* Test hook (hidden): set up another state, and say where; nothing uses it. */
+OBM_HIDDEN void	obm_test_random_area(uintptr_t *);
+
+void
+obm_test_random_area(uintptr_t *out)
+{
+	char *area = rs_area;
+	size_t len = rs_area_len;
+	struct _rs *r;
+	struct _rsx *x;
+
+	out[0] = out[1] = 0;
+	if (_rs_allocate(&r, &x) == 0) {
+		out[0] = (uintptr_t)rs_area;
+		out[1] = rs_area_len;
+	}
+	rs_area = area;
+	rs_area_len = len;
+}
+#endif
 
 static void
 _rs_forkdetect(void)
@@ -472,7 +598,8 @@ obm_random_forked(void)
 		obm_explicit_bzero(rs, sizeof(*rs));
 		obm_explicit_bzero(rsx, sizeof(*rsx));
 	}
-	pthread_mutex_init(&arc4random_mtx, NULL);
+	if (pthread_mutex_init(&arc4random_mtx, NULL) != 0)
+		RNG_ABORT("cannot make the random generator's lock");
 }
 
 static inline void _rs_rekey(unsigned char *dat, size_t datlen);
@@ -606,6 +733,8 @@ _rs_random_buf(void *_buf, size_t n)
 	size_t m;
 
 	_rs_stir_if_needed(n);
+	if (rs->rs_have > sizeof(rsx->rs_buf))
+		rng_corrupt();
 	while (n > 0) {
 		if (rs->rs_have > 0) {
 			m = minimum(n, rs->rs_have);
@@ -628,6 +757,8 @@ _rs_random_u32(uint32_t *val)
 	unsigned char *keystream;
 
 	_rs_stir_if_needed(sizeof(*val));
+	if (rs->rs_have > sizeof(rsx->rs_buf))
+		rng_corrupt();
 	if (rs->rs_have < sizeof(*val))
 		_rs_rekey(NULL, 0);
 	keystream = rsx->rs_buf + sizeof(rsx->rs_buf) - rs->rs_have;

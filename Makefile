@@ -281,8 +281,8 @@ tests/libobm_test.so: $(SRCS) obm_random.o
 # every uninitialised local filled with a garbage pattern.
 tests/libobm_conf.so: $(SRCS) obm_random.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(OBM_SHARED) \
-	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -c obsdmalloc.c \
-	    -o tests/obsdmalloc_conf.o
+	    -DOBM_MALLOC_CONF='"$(TEST_CONF)"' -DOBM_TEST_SETID \
+	    -c obsdmalloc.c -o tests/obsdmalloc_conf.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ tests/obsdmalloc_conf.o \
 	    obm_random.o $(LIBS)
 
@@ -342,7 +342,8 @@ tests/libobm_pattern.so: $(SRCS)
 	    tests/obm_random_pattern.o $(LIBS)
 
 tests/obmtest: tests/obmtest.c tests/obm_ext.h tests/no_core.h \
-	    tests/raw_fork.h obsdmalloc.h obm_config.h
+	    tests/raw_fork.h obsdmalloc.h obm_config.h \
+	    tests/fork_handler_control
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) $(TEST_WEAK_LDFLAGS) -o $@ \
 	    tests/obmtest.c $(TEST_LIBS)
 
@@ -367,6 +368,7 @@ tests/libobm_hooks.a: $(SRCS)
 
 tests/obmtest_static: tests/obmtest.c obsdmalloc.h tests/obm_ext.h \
 	    tests/no_core.h tests/raw_fork.h \
+	    tests/fork_handler_control \
 	    tests/libobm_hooks.a obm_config.h
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DOBM_EXT_LINKED $(LDFLAGS) -o $@ \
 	    tests/obmtest.c tests/libobm_hooks.a $(TEST_LIBS)
@@ -504,7 +506,8 @@ tests/fuzz_ops_nomem: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h $(SRCS)
 # empty when they come from libc).  The _fallback copy is the embedded
 # generator with the fork detection used where the kernel cannot wipe
 # state in fork children; the _sys copy is the C library's arc4random.
-tests/random_test: tests/random_test.c tests/raw_fork.h obm_random.o
+tests/random_test: tests/random_test.c tests/raw_fork.h tests/no_core.h \
+	    obm_random.o
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(OBM_RANDOM_DEF) $(LDFLAGS) -o $@ \
 	    tests/random_test.c obm_random.o $(TEST_LIBS)
 
@@ -518,6 +521,12 @@ tests/random_test_fallback: tests/random_test.c tests/raw_fork.h $(SRCS)
 tests/random_test_sys: tests/random_test.c tests/raw_fork.h $(SRCS)
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(SYSRANDOM) $(LDFLAGS) -o $@ \
 	    tests/random_test.c $(TEST_LIBS)
+
+# Does fork() in a signal handler that interrupted fork() come back, with the
+# system's malloc?  No: NetBSD.  The test fork_handler_forks asks it.
+tests/fork_handler_control: tests/fork_handler_control.c
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ \
+	    tests/fork_handler_control.c $(TEST_LIBS)
 
 # Does libc's own arc4random() work in a fork child of a threaded
 # program?  No: GNU/Hurd's glibc 2.44, FreeBSD's libc.  Then the libc
@@ -889,7 +898,8 @@ clean:
 	    tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
-	    tests/arc4_fork_control tests/bench tests/entry_marks \
+	    tests/arc4_fork_control tests/fork_handler_control \
+	    tests/bench tests/entry_marks \
 	    tests/libobm_hooks.a tests/log-*.txt tests/obmtest_static.noaslr
 	rm -rf *.dSYM tests/*.dSYM
 	if [ -d tests/preload-tmp ]; then rmdir tests/preload-tmp; fi

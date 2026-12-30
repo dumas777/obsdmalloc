@@ -50,6 +50,9 @@ enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP, TOO_LONG };
 /* Make the file (with contents conf), then see whether 'X' took effect. */
 /* OBSDMALLOC_OPTIONS for the next case's child (NULL: unset) */
 static const char *child_env;
+/* the child acts as in a set-ID program, and tests for the option C; "-1":
+ * as where the system cannot tell */
+static const char *child_setid;
 
 static void
 check_kind(const char *name, enum kind kind, const char *conf,
@@ -109,7 +112,10 @@ check_kind(const char *name, enum kind kind, const char *conf,
 		dup2(fds[1], STDERR_FILENO);
 		if (child_env != NULL)
 			setenv("OBSDMALLOC_OPTIONS", child_env, 1);
-		execl(self, self, "child", (char *)NULL);
+		if (child_setid != NULL)
+			setenv("OBM_TEST_SETID", child_setid, 1);
+		execl(self, self, child_setid != NULL ? "canary" : "child",
+		    (char *)NULL);
 		_exit(127);
 	}
 	close(fds[1]);
@@ -166,6 +172,15 @@ main(int argc, char *argv[])
 		(void)malloc(SIZE_MAX / 2);
 		return 0;		/* returned NULL: no 'X' */
 	}
+	if (argc == 2 && strcmp(argv[1], "canary") == 0) {
+		volatile size_t sz = 20;	/* else gcc warns, rightly */
+		volatile char *p = malloc(sz);
+
+		no_core();
+		p[sz] ^= 1;		/* noticed with C, and so with S */
+		free((void *)p);
+		return 0;
+	}
 	self = argv[0];
 	unsetenv("OBSDMALLOC_OPTIONS");
 	check("conf_missing", NULL, 0);
@@ -199,6 +214,21 @@ main(int argc, char *argv[])
 	 */
 	check_kind("conf_unreadable_warns", UNREADABLE, "X\n", 0);
 	check_kind("conf_loop_warns", LOOP, NULL, 0);
+	/*
+	 * OBM FIX (#54): who starts a set-ID program can keep it from reading
+	 * the file; it then uses S.  Not where the file is only missing, or
+	 * readable, nor in another program.
+	 */
+	child_setid = "1";
+	check_kind("conf_setid_uses_S", LOOP, NULL, 1);
+	check("conf_setid_missing", NULL, 0);
+	check("conf_setid_readable", "j\n", 0);
+	check("conf_setid_C", "C\n", 1);
+	/* where the system cannot tell, any program may be one */
+	child_setid = "-1";
+	check_kind("conf_unknown_setid_uses_S", LOOP, NULL, 1);
+	check("conf_unknown_setid_missing", NULL, 0);
+	child_setid = NULL;
 	/*
 	 * The sources apply in order (file, then OBSDMALLOC_OPTIONS, then
 	 * malloc_options), each letter overriding the earlier ones: a user

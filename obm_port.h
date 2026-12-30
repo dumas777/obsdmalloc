@@ -164,6 +164,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #if OBM_HAVE_GETAUXVAL || defined(OBM_PROBE_GETAUXVAL)
 #include <sys/auxv.h>
 #endif
@@ -374,13 +375,87 @@ extern mach_port_t	mach_task_self_;
  * the first time the thread touches it, which from inside malloc recursed
  * until the stack ran out (the first allocation of every new thread).
  * Its per-thread variables then live in pthread keys: thread-specific
- * data is kept in the thread's own structure, never allocated.  See
- * OBM_THREAD_VAR in obsdmalloc.c.
+ * data is kept in the thread's own structure, never allocated.  Works
+ * elsewhere too (-DOBM_TSD_KEYS=1), to test it.
  */
-#if OBM_MALLOC_ZONE
-#define OBM_TSD_KEYS		1
+#ifndef OBM_TSD_KEYS
+#define OBM_TSD_KEYS		OBM_MALLOC_ZONE
+#endif
+
+/*
+ * Per-thread variables: OBM_THREAD_VAR(type, name) at file scope, read
+ * with obm_tget(name) and written with obm_tset(name, value).  They are
+ * _Thread_local, or one pthread key each where that would allocate
+ * (OBM_TSD_KEYS, above); a key holds a word, so the type must
+ * fit in one.  Keys are made on first use, from whichever thread gets
+ * there first.
+ *
+ * Without a lock: the first use may come while the threads library is
+ * not ready (obm_threads_ready(), OBM FIX #21), when no lock may be taken
+ * (static_self_allocs).  Each racing thread makes a key; the one that
+ * claims the slot (made: 0 -> 1) publishes it (made = 2), the others
+ * delete theirs and wait for that one store.
+ */
+#if OBM_TSD_KEYS
+static __attribute__((__unused__)) void
+obm_tsd_make(pthread_key_t *key, atomic_int *made)
+{
+	static const char msg[] = "obsdmalloc: pthread_key_create failed\n";
+	pthread_key_t k;
+	int expect = 0;
+
+	if (pthread_key_create(&k, NULL) != 0) {
+		/* nothing else can report it: that needs these */
+		(void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+		abort();
+	}
+	if (atomic_compare_exchange_strong_explicit(made, &expect, 1,
+	    memory_order_acq_rel, memory_order_acquire)) {
+		*key = k;
+		atomic_store_explicit(made, 2, memory_order_release);
+		return;
+	}
+	(void)pthread_key_delete(k);
+	while (atomic_load_explicit(made, memory_order_acquire) != 2)
+		sched_yield();
+}
+
+static inline uintptr_t
+obm_tsd_get(pthread_key_t *key, atomic_int *made)
+{
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
+		obm_tsd_make(key, made);
+	return (uintptr_t)pthread_getspecific(*key);
+}
+
+static inline void
+obm_tsd_set(pthread_key_t *key, atomic_int *made, uintptr_t v)
+{
+	if (atomic_load_explicit(made, memory_order_acquire) != 2)
+		obm_tsd_make(key, made);
+	(void)pthread_setspecific(*key, (void *)v);
+}
+
+#define OBM_THREAD_VAR(type, name)					\
+	static pthread_key_t name##_key;				\
+	static atomic_int name##_made;					\
+	static inline type						\
+	name##_get(void)						\
+	{								\
+		return (type)obm_tsd_get(&name##_key, &name##_made);	\
+	}								\
+	static inline void						\
+	name##_set(type v)						\
+	{								\
+		obm_tsd_set(&name##_key, &name##_made, (uintptr_t)v);	\
+	}								\
+	_Static_assert(sizeof(type) <= sizeof(uintptr_t), #name)
+#define obm_tget(name)		name##_get()
+#define obm_tset(name, v)	name##_set(v)
 #else
-#define OBM_TSD_KEYS		0
+#define OBM_THREAD_VAR(type, name)	static OBM_TLS type name
+#define obm_tget(name)		(name)
+#define obm_tset(name, v)	((void)((name) = (v)))
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -629,15 +704,21 @@ OBM_HIDDEN pthread_t	obm_test_pthread_self(void);
  * while the stand-in is still setting the threads library up (aborts).
  * MidnightBSD's libthr starts its setup again on any such call.
  */
-OBM_HIDDEN void		obm_test_pthread_call(const char *);
+OBM_HIDDEN int		obm_test_pthread_call(const char *);
 /* NetBSD's <pthread.h> makes macros of these itself */
+#undef pthread_mutex_init
 #undef pthread_mutex_lock
 #undef pthread_mutex_unlock
 #undef pthread_setcancelstate
+/* the first two fail with what obm_test_pthread_call() returns, if not 0 */
+#define pthread_mutex_init(m, a)	\
+	(obm_test_pthread_call("pthread_mutex_init(" #m ")") != 0 ? ENOMEM : \
+	    pthread_mutex_init(m, a))
 #define pthread_mutex_lock(m)	\
-	(obm_test_pthread_call("pthread_mutex_lock"), pthread_mutex_lock(m))
+	(obm_test_pthread_call("pthread_mutex_lock(" #m ")") != 0 ? ENOMEM : \
+	    pthread_mutex_lock(m))
 #define pthread_mutex_unlock(m)	\
-	(obm_test_pthread_call("pthread_mutex_unlock"), \
+	((void)obm_test_pthread_call("pthread_mutex_unlock(" #m ")"), \
 	    pthread_mutex_unlock(m))
 #define pthread_setcancelstate(s, o)	\
 	(obm_test_pthread_call("pthread_setcancelstate"), \
@@ -681,6 +762,72 @@ obm_threads_ready(void)
 #else
 	return 1;
 #endif
+}
+
+/*
+ * Before the threads library is ready, open(2), read(2), write(2) and close(2)
+ * are made as system calls: see obm_open().
+ */
+#if OBM_THREADS_LATE && defined(SYS_openat) && defined(SYS_read) && \
+    defined(SYS_write) && defined(SYS_close)
+#define OBM_RAW_IO	(!obm_threads_ready())
+#else
+#define OBM_RAW_IO	0
+#endif
+
+static inline ssize_t
+obm_write(int fd, const void *buf, size_t len)
+{
+#if OBM_THREADS_LATE && defined(SYS_write)
+	if (OBM_RAW_IO)
+		return (ssize_t)syscall(SYS_write, fd, buf, len);
+#endif
+	return write(fd, buf, len);
+}
+
+/* Disable cancellation; returns what to pass to obm_restore_cancel(). */
+static inline int
+obm_disable_cancel(void)
+{
+	int old = -1;
+
+	if (obm_threads_ready())
+		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+	return old;
+}
+
+static inline void
+obm_restore_cancel(int old)
+{
+	if (old != -1)
+		(void)pthread_setcancelstate(old, NULL);
+}
+
+/*
+ * The end of the program after an error.  Cancellation must be disabled: the
+ * message is written with write(2), a cancellation point, and a request that
+ * is pending would end the thread there, with a lock held, not the program.
+ */
+static inline __attribute__((__noreturn__)) void
+obm_abort(void)
+{
+	/*
+	 * abort() signals the calling thread.  Darwin's kernel refuses to
+	 * signal a thread with a cancellation request pending (ESRCH, even
+	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
+	 * not SIGABRT (cancel_during_error).  Such a thread signals the
+	 * process instead, and gives another thread time to take the
+	 * signal: abort() right away trapped first, now and then.
+	 */
+	if (obm_threads_ready() && pthread_kill(pthread_self(), 0) != 0) {
+		struct timespec ts = { 0, 10 * 1000 * 1000 };
+		int i;
+
+		(void)kill(getpid(), SIGABRT);
+		for (i = 0; i < 100; i++)	/* at most a second */
+			(void)nanosleep(&ts, NULL);
+	}
+	abort();
 }
 
 /*
@@ -771,6 +918,13 @@ obm_arc4random_uniform(uint32_t upper_bound)
 }
 
 /* libc's arc4random handles fork itself */
+static inline void *
+obm_random_area(size_t *len)
+{
+	*len = 0;
+	return NULL;
+}
+
 static inline void
 obm_random_forked(void)
 {
@@ -781,6 +935,7 @@ OBM_HIDDEN void		obm_arc4random_buf(void *, size_t);
 OBM_HIDDEN uint32_t	obm_arc4random_uniform(uint32_t);
 /* called from the allocator's fork handler, in the child */
 OBM_HIDDEN void		obm_random_forked(void);
+OBM_HIDDEN void		*obm_random_area(size_t *);
 #endif
 
 #endif /* OBM_PORT_H */

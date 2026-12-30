@@ -70,7 +70,7 @@ NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
 # On FreeBSD 15 amd64 the stack lies just above the data segment's space,
 # so there is no such room: neither is caught there, as before (a range from
 # half the stack's address failed the test without the mutation too).
-STACK_CUT = '\tif (here >= lo && here < hi) {'
+STACK_CUT = '\tobm_range_avoid_stack(&lo, &hi, here, gap, wsz);\n'
 STACK_RANGE = (
     '\t{\n'
     '\t\tuintptr_t l = db > here / 2 ? db : here / 2;\n'
@@ -102,7 +102,7 @@ STACK_RANGE = (
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
 #                         calls fail now and then
-SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, roldsz - mopts.malloc_guard);\n'
+SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, oldend);\n'
                '\t\t\tif (mopts')
 MUTANTS = [
     ('msgfmt', 'obsdmalloc.c', [('"%s(%d) in %s(): "', '"%s[%d] in %s(): "')],
@@ -154,9 +154,10 @@ MUTANTS = [
 		wrterror(''')],
      'static:static_lock_reentry', []),
     ('atfork', 'obsdmalloc.c',
-     [('''	if (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,
-	    obm_atfork_child) != 0)''', '''	if (0)''')],
-     'runner:fork_threads', []),
+     [('''	if (pthread_atfork(obm_atfork_prepare, NULL, obm_atfork_child) != 0)''', '''	if (0)''')],
+     # where the kernel wipes memory in fork children, they notice by
+     # themselves that they are new (OBM FIX #69), and mostly get by
+     'runner:fork_threads', ['-DOBM_RANDOM_FALLBACK']),
     ('pool_index_check', 'obsdmalloc.c',
      [('\tif ((u_int)n >= OBM_MAX_POOLS)\n\t\twrterror(NULL, "bad pool index %d", n);',
        '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
@@ -234,8 +235,8 @@ MUTANTS = [
      'static:no_false_sharing', []),
     # found by the final security review
     ('fork_holds_locks', 'obsdmalloc.c',
-     [('\tobm_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use',
-       '\tobm_mutex_lock(&obm_init_lock);\n\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
+     [('\t/*\n\t * Give pools in use',
+       '\tfor (i = 0; i < OBM_MAX_POOLS; i++)\n'
        '\t\tpthread_mutex_lock(&obm_mutexes[i].s.m);\n\t/*\n\t * Give pools in use')],
      'runner:fork_stdio', []),
     # OBM FIX (#21): libthr allocating inside pthread_self() (MidnightBSD)
@@ -244,8 +245,8 @@ MUTANTS = [
      'static:static_self_allocs', []),
     # OBM FIX (#21): the generator's lock, too, waits for the threads library
     ('random_lock_unguarded', 'obm_random.c',
-     [('\tif (obm_threads_ready())\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);',
-       '\tif (1)\t\t\t\t\t\\\n\t\tpthread_mutex_lock(&arc4random_mtx);')],
+     [('\tif (obm_threads_ready() && pthread_mutex_lock(&arc4random_mtx) != 0)',
+       '\tif (pthread_mutex_lock(&arc4random_mtx) != 0)')],
      'static:static_self_allocs', EMBRANDOM),
     # found by review: once ready, the threads library is not asked again
     ('threads_up_not_kept', 'obm_port.h',
@@ -313,8 +314,7 @@ MUTANTS = [
     ('shrink_shows_old_canary', 'obsdmalloc.c',
      [(SHRINK_HIDE, '\t\t\tif (mopts'),
       ('\t\t\t\t\tr->req = newsz + 1;\n',
-       '\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t\t    mopts.malloc_guard);\n'
+       '\t\t\t\t\thide_canary(p, datasz, oldend);\n'
        '\t\t\t\t\tr->req = newsz + 1;\n')],
      'static:static_shrink_regrow_canary', []),
     # what freezero() clears for a lost pool is not looked at (OBM FIX #44)
@@ -395,8 +395,7 @@ MUTANTS = [
        '\t\t\t;\n')],
      'runner:free_hides_canary', []),
     ('freed_large_shows_canary', 'obsdmalloc.c',
-     [('\t\t\t\thide_canary(p, REQSIZE(r, sz),\n'
-       '\t\t\t\t    PAGEROUND(sz - mopts.malloc_guard));\n', '')],
+     [('\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n', '')],
      'runner:free_hides_canary_large', []),
     # freezero() in a fork child, of a busy pool's block (OBM FIX #39)
     ('fork_freezero_skips', 'obsdmalloc.c',
@@ -455,8 +454,8 @@ MUTANTS = [
        '\t\tcase 0:\n\t\t\tj = obm_issetugid();')], 'conf', []),
     # an options file that is there but unreadable must not go unnoticed
     ('conf_unreadable_silent', 'obsdmalloc.c',
-     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n'
-       '\t\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+     [('\t\tobm_conf_unreadable(errno);\n\t\treturn OBM_CONF',
+       '\t\treturn OBM_CONF')], 'conf', []),
     # ... nor one that is not trusted, nor the end of a long line (OBM FIX
     # #41)
     ('conf_untrusted_silent', 'obsdmalloc.c',
@@ -467,8 +466,8 @@ MUTANTS = [
        '\t\tif (0) obm_errf("%s: %s: the line is too long')], 'conf', []),
     # ... but a missing one, also behind a file on its path, says nothing
     ('conf_notdir_warns', 'obsdmalloc.c',
-     [('\t\tif (errno != ENOENT && errno != ENOTDIR)\n',
-       '\t\tif (errno != ENOENT)\n')], 'runner:conf_notdir_silent', []),
+     [('\t\tif (errno == ENOENT || errno == ENOTDIR)\n',
+       '\t\tif (errno == ENOENT)\n')], 'runner:conf_notdir_silent', []),
     ('randmap_off', 'obsdmalloc.c',
      [('\tif (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)\n\t\treturn MAP_FAILED;',
        '\treturn MAP_FAILED;')],
@@ -480,15 +479,14 @@ MUTANTS = [
      'static:static_randmap_fallback', []),
     ('randmap_stack_in_range', 'obsdmalloc.c',
      [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
-      (STACK_CUT, STACK_RANGE + '\tif (0) {')],
+      (STACK_CUT, STACK_RANGE)],
      'static_noaslr:static_randmap_range', []),
     # The stack itself kept out of the range, but not the space it grows
     # into (OBM FIX #15): the range ends 4 MiB below it, less than any
     # stack limit.  Without the 4 MiB line the test passes with this range.
     ('randmap_stack_growth', 'obsdmalloc.c',
-     [(STACK_CUT, STACK_RANGE + STACK_CUT),
-      ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
-       '\t\t\thi = here - ((uintptr_t)4 << 20);')],
+     [(STACK_CUT, STACK_RANGE + STACK_CUT +
+       '\tif (hi < here)\n\t\thi = here - ((uintptr_t)4 << 20);\n')],
      'static_noaslr:static_randmap_range', []),
     # The data segment's growth space (brk) in the range: NetBSD aarch64
     # puts programs at 8 GiB, Linux PIE ones high.  On aarch64 Linux PIE
@@ -497,7 +495,7 @@ MUTANTS = [
     # non-PIE program loads low, and the 4 GiB from its break reach past
     # 4 GiB, where the range starts.
     ('randmap_data_in_range', 'obsdmalloc.c',
-     [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n', '')],
+     [('\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n', '')],
      'static_nopie:static_randmap_range', []),
     # The kernel maps above obm_va_top()'s cap (aarch64, 48-bit addresses).
     # The cap is lowered to 2^45, so that x86_64 (47-bit) and ppc64 with
@@ -615,10 +613,8 @@ MUTANTS = [
        '\tif (0)\n\t\twrterror(NULL, "bad pool index %d", n);')],
      'static:static_pool_index_swapped', []),
     ('recalloc_same_unchecked', 'obsdmalloc.c',
-     [('\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
-       '\t\tif (sz <= MALLOC_MAXCHUNK) {',
-       '\tif (oldsize == newsize) {\t/* OBM FIX (#6): a live block only */\n'
-       '\t\tif (0) {')],
+     [('\tif (sz <= MALLOC_MAXCHUNK) {\n'
+       '\t\tcheck_delayed(pool, p, "double free");\n', '\tif (0) {\n')],
      'runner:recallocarray_same_freed_small,recallocarray_same_freed_large', []),
     ('recalloc_guard_any_size', 'obsdmalloc.c',
      [('\t\t    oldsize < (sz - mopts.malloc_guard) / 2 :',
@@ -641,30 +637,62 @@ MUTANTS = [
      'runner:realloc_no_canary_leak', []),
     # a canary where free() looks for none, and so never hides it (#49)
     ('large_same_pages_adds_canary', 'obsdmalloc.c',
-     [('if (mopts.chunk_canaries &&\n\t\t\t\t    !MALLOC_MOVE_COND(gnewsz))',
-       'if (mopts.chunk_canaries)')],
+     [('\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n',
+       '\t\t\tif (!MALLOC_MOVE_COND(sz))\n'
+       '\t\t\t\thide_canary(p, REQSIZE(r, sz), large_end(r, p, sz));\n')],
      'runner:realloc_page_no_canary', []),
     # freezero() of a part of a malloc_conceal() block clears just that (#50)
     ('conceal_part_cleared', 'obsdmalloc.c',
-     [('\t\tclear = 1;\n\t\targsz = sz;\n\t\tif (sz > MALLOC_MAXCHUNK)\n',
-       '\t\tclear = 1;\n\t\tif (!check)\n\t\t\targsz = sz;\n'
-       '\t\tif (!check && sz > MALLOC_MAXCHUNK)\n')],
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear ? (check ? argsz : PAGEROUND(sz - '
+       'mopts.malloc_guard)) : 0);\n')],
      'static:static_munmap_fails', []),
     # covered by the tests found while porting to ottomalloc
     ('recalloc_same_page_start', 'obsdmalloc.c',
-     [('\t\t\twrterror(pool, "bogus pointer %p", p);\n\t\tnewptr = p;',
-       '\t\t\t;\n\t\tnewptr = p;')],
+     [('\t    p != MALLOC_MOVE(r->p, sz))\n'
+       '\t\twrterror(pool, "bogus pointer %p", p);\n\telse if',
+       '\t    p != MALLOC_MOVE(r->p, sz))\n\t\t;\n\telse if')],
      'runner:recallocarray_same_page_start', []),
+    ('big_cache_not_cleared', 'obsdmalloc.c',
+     [('\t\tif (clear > 0)\n\t\t\tobm_explicit_bzero(p, clear);\n'
+       '\t\tif (mopts.malloc_freeunmap) {', '\t\tif (mopts.malloc_freeunmap) {')],
+     'static:static_release_ways', []),
+    ('small_cache_not_cleared', 'obsdmalloc.c',
+     [('\tif (clear > 0)\n\t\tobm_explicit_bzero(p, clear);\n'
+       '\t/* OBM FIX (#36)', '\t/* OBM FIX (#36)')],
+     'static:static_release_ways', []),
+    ('moved_block_not_cleared', 'obsdmalloc.c',
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear && r->p == p ? PAGEROUND(sz - mopts.malloc_guard) '
+       ': 0);\n')],
+     'static:static_release_ways', []),
+    ('chunk_not_cleared', 'obsdmalloc.c',
+     [('\t\tif (clear && sz > 0)\t\t\t/* OBM FIX (#72) */\n'
+       '\t\t\tobm_explicit_bzero(p, sz);\n', '')],
+     'static:static_release_ways', []),
+    ('conceal_not_cleared', 'obsdmalloc.c',
+     [('\tif (pool->mmap_flag)\n\t\tclear = 1;\n', '')],
+     'static:static_release_ways', []),
+    ('freezero_leaves_chunk', 'obsdmalloc.c',
+     [('\t\tif (clear && sz > 0)\t\t\t/* OBM FIX (#72) */\n'
+       '\t\t\tobm_explicit_bzero(p, sz);\n', '\t\tif (clear && argsz > 0)\n'
+       '\t\t\tobm_explicit_bzero(p, argsz);\n')],
+     'static:static_release_ways', []),
+    ('freezero_leaves_pages', 'obsdmalloc.c',
+     [('\t\t    clear ? PAGEROUND(sz - mopts.malloc_guard) : 0);\n',
+       '\t\t    clear ? (pool->mmap_flag ? PAGEROUND(sz - '
+       'mopts.malloc_guard) :\n\t\t    (size_t)((char *)p - (char *)r->p) '
+       '+ argsz) : 0);\n')], 'static:static_release_ways', []),
+    ('stack_limit_takes_range', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && to > a && to - a > (*hi - *lo) / 2)\n'
+       '\t\ta = to - (*hi - *lo) / 2;\n', '\t(void)to;\n')],
+     'static:static_stack_cut', []),
     ('large_same_pages_shows_canary', 'obsdmalloc.c',
-     [('\t\t\tif (p == r->p)\t\t/* OBM FIX (#9) */\n'
-       '\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t    mopts.malloc_guard);\n', '')],
+     [('\t\t\thide_canary(p, datasz, oldend);\t/* OBM FIX (#9) */\n', '')],
      'runner:realloc_no_canary_leak_large', []),
     ('large_grow_shows_canary', 'obsdmalloc.c',
-     [('\t\t\t\t\t} else\t\t/* OBM FIX (#9) */\n'
-       '\t\t\t\t\t\thide_canary(p, datasz, roldsz -\n'
-       '\t\t\t\t\t\t    mopts.malloc_guard);',
-       '\t\t\t\t\t}')],
+     [('\t\t\t\t\t/* OBM FIX (#9) */\n'
+       '\t\t\t\t\thide_canary(p, datasz, oldend);\n', '')],
      'runner:realloc_no_canary_leak_grow', []),
     ('aligned_recalloc_page_size', 'obsdmalloc.c',
      [('\t\tif (REQSIZE(r, sz) < oldsize)\t\t/* OBM FIX (#7) */',
@@ -686,8 +714,9 @@ MUTANTS = [
     ('hooks_shipped', 'obsdmalloc.c',
      # as if the shipped build defined OBM_TEST_HOOKS: every block from
      # the first hook state on (the hook functions use that state)
-     [('#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;',
-       '#define OBM_TEST_HOOKS 1\n#ifdef OBM_TEST_HOOKS\nstatic int obm_randmap_fail;')],
+     [('static _Atomic(uintptr_t) obm_rwin;',
+       'static int obm_noprot;\n#define OBM_TEST_HOOKS 1\n'
+       'static _Atomic(uintptr_t) obm_rwin;')],
      'build', []),
     # bugs planted for the fuzzer
     ('fuzz_valloc', 'obsdmalloc.c',
@@ -736,6 +765,237 @@ MUTANTS = [
      [('#else\n\treturn -1;\n#endif\n}',
        '#else\n\treturn getuid() != geteuid() || getgid() != getegid();\n'
        '#endif\n}')], 'env_failclosed', NOSETUGID),
+    # OBM FIX #51 to #57, from the review of the whole library (2026-12-29)
+    ('key_left_on_stack', 'obm_random.c',
+     [('\tchacha_encrypt_blocks(x, m, c, bytes);\n\tchacha_clear_stack();\n',
+       '\tchacha_encrypt_blocks(x, m, c, bytes);\n'
+       '\tif (bytes == 0)\n\t\tchacha_clear_stack();\n')],
+     'static:static_no_key_on_stack', []),
+    ('generator_unguarded', 'obm_random.c',
+     [('\tif (mprotect(area + pg, len, PROT_READ | PROT_WRITE) != 0) {',
+       '\tif (mprotect(area, len + 2 * pg, PROT_READ | PROT_WRITE) != 0) {')],
+     'static:static_generator_guarded', EMBRANDOM),
+    ('generator_unsealed', 'obsdmalloc.c',
+     [('\tif (area != NULL)\n\t\tobm_seal_guarded(area, sb);\n',
+       '\t(void)area;\n')], 'static:static_sealed', EMBRANDOM),
+    ('generator_count_unchecked', 'obm_random.c',
+     [('\tif (g->have > sizeof(g->buf))\n\t\trng_corrupt();\n', '')],
+     'static:static_generator_spoiled', []),
+    ('random_buf_unchecked', 'obm_random.c',
+     [('\t_rs_stir_if_needed(n);\n\tif (rs->rs_have > sizeof(rsx->rs_buf))\n'
+       '\t\trng_corrupt();\n', '\t_rs_stir_if_needed(n);\n')], 'random', []),
+    ('random_u32_unchecked', 'obm_random.c',
+     [('\t_rs_stir_if_needed(sizeof(*val));\n'
+       '\tif (rs->rs_have > sizeof(rsx->rs_buf))\n\t\trng_corrupt();\n',
+       '\t_rs_stir_if_needed(sizeof(*val));\n')], 'random', []),
+    ('random_left_unchecked', 'obsdmalloc.c',
+     [('\tif (r->left > sizeof(r->rbytes))', '\tif (0)')],
+     'static:static_random_spoiled', []),
+    ('setid_env_passed_on', 'obsdmalloc.c',
+     [('{\n\tobm_blank_environment();\n', '{\n\tif (0) obm_blank_environment();\n')],
+     'static:static_setid_env', []),
+    ('setid_env_first_only', 'obsdmalloc.c',
+     [("\t\t\t(*e)[sizeof(name) - 1] = '\\0';\n",
+       "\t\t{\n\t\t\t(*e)[sizeof(name) - 1] = '\\0';\n\t\t\tbreak;\n\t\t}\n")],
+     'static:static_setid_env', []),
+    ('setid_env_writes_empty', 'obsdmalloc.c',
+     [("sizeof(name) - 1) == 0 &&\n\t\t    (*e)[sizeof(name) - 1] != '\\0')",
+       "sizeof(name) - 1) == 0)")], 'static:static_setid_env_empty', []),
+    ('setid_env_always', 'obsdmalloc.c',
+     [('\tif (e == NULL || obm_issetugid() != 1)', '\tif (e == NULL)')],
+     'static:static_setid_env', []),
+    ('conf_setid_ignored', 'obsdmalloc.c',
+     [('\t\t\t\tp = "S";\n', '\t\t\t\tcontinue;\n')], 'conf', []),
+    ('conf_always_S', 'obsdmalloc.c',
+     [('\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() != 0)',
+       '\t\t\tif (j != 0)')], 'conf', []),
+    ('conf_unknown_setid_open', 'obsdmalloc.c',
+     [('\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() != 0)',
+       '\t\t\tif (j == OBM_CONF_UNREADABLE && obm_issetugid() == 1)')],
+     'conf', []),
+    ('data_limit_whole_range', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && b > from && b - from > (*hi - *lo) / 2)',
+       '\tif (0)')], 'static:static_data_limit', []),
+    ('data_limit_always_half', 'obsdmalloc.c',
+     [('\tif (*hi > *lo && b > from && b - from > (*hi - *lo) / 2)',
+       '\tif (*hi > *lo)')], 'static:static_data_limit', []),
+    ('setid_stale_errno', 'obsdmalloc.c',
+     [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
+       '\tsecure = getauxval(at) != 0;')],
+     'static:static_setid_errno', []),
+    ('setid_errno_changed', 'obsdmalloc.c',
+     [('\terrno = saved_errno;\n\treturn missing ? -1 : secure;',
+       '\t(void)saved_errno;\n\treturn missing ? -1 : secure;')],
+     'static:static_setid_errno', []),
+    ('options_page_dumped', 'obsdmalloc.c',
+     [('\t\t\t(void)madvise(&malloc_readonly,\n'
+       '\t\t\t    sizeof(malloc_readonly), MADV_DONTDUMP);\n', ''),
+      ('\t\t\t(void)madvise((void *)&malloc_readonly,\n'
+       '\t\t\t    sizeof(malloc_readonly), MADV_NOCORE);\n', '')],
+     'static:static_secrets_nodump', []),
+    ('at_secure_missing', 'obsdmalloc.c',
+     [('\treturn missing ? -1 : secure;', '\t(void)missing;\n\treturn secure;')],
+     'static:static_no_at_secure', []),
+    # OBM FIX #58 to #61: memory running out, and the stack's growth space
+    ('table_full_at_half', 'obsdmalloc.c',
+     [('\t\tif (omalloc_grow(d) && (d->regions_total == 0 ||\n'
+       '\t\t    d->regions_free * 4 < d->regions_total))\n',
+       '\t\tif (omalloc_grow(d))\n')], 'static:static_table_nomem', []),
+    ('chunk_info_lost', 'obsdmalloc.c',
+     [('\tif (bp != NULL)\n\t\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list'
+       '[bucket], bp, entries);\n', '')], 'static:static_table_nomem', []),
+    ('chunk_info_none', 'obsdmalloc.c',
+     [('\tif (bp != NULL)\n\t\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list'
+       '[bucket], bp, entries);\n',
+       '\tOBM_LIST_INSERT_HEAD(&d->chunk_info_list[bucket], bp, entries);\n')],
+     'static:static_chunk_info_nomem', []),
+    ('fork_reset_needs_caches', 'obsdmalloc.c',
+     [('\t\t\tif (p == MAP_FAILED) {\n', '\t\t\tif (p == MAP_FAILED)\n'
+       '\t\t\t\twrterror(NULL, "malloc_init mmap2 failed");\n'
+       '\t\t\tif (0) {\n')], 'static:static_fork_reset_nomem', []),
+    ('malloc0_lost_keeps_memory', 'obsdmalloc.c',
+     [('\t\trelease(d, p, MALLOC_PAGESIZE, 0);\t/* OBM FIX (#61) */\n',
+       '\t\tmunmap(p, MALLOC_PAGESIZE);\n')],
+     'static:static_malloc0_lost_memory', []),
+    ('randmap_stack_above_range', 'obsdmalloc.c',
+     [('\tobm_range_avoid(lo, hi, a, here + 2 * wsz, wsz);\n',
+       '\tif (here >= *lo && here < *hi)\n\t\tobm_range_avoid(lo, hi, a, '
+       'here + 2 * wsz, wsz);\n')], 'static:static_stack_cut', []),
+    # OBM FIX #68 to #71: threads, fork() and signal handlers
+    ('fork_takes_init_lock', 'obsdmalloc.c',
+     [('static void\nobm_atfork_prepare(void)\n{\n',
+       'static void\nobm_atfork_parent(void)\n{\n'
+       '\tobm_mutex_unlock(&obm_init_lock);\n}\n\n'
+       'static void\nobm_atfork_prepare(void)\n{\n'),
+      ('\t/*\n\t * Give pools in use a moment',
+       '\tobm_mutex_lock(&obm_init_lock);\n\t/*\n\t * Give pools in use a '
+       'moment'),
+      ('pthread_atfork(obm_atfork_prepare, NULL, obm_atfork_child)',
+       'pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n'
+       '\t    obm_atfork_child)')],
+     'static:static_raw_fork_forks,fork_in_fork_handler', []),
+    ('raw_fork_in_malloc', 'obsdmalloc.c',
+     [('\t/* made in a signal handler that interrupted malloc: as in fork() */'
+       '\n\tif (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))\n',
+       '\tif (0)\n')], 'static:static_raw_fork_in_malloc', []),
+    ('fork_early_child_waits', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n\tbit =',
+       '\tbit =')], 'static:static_fork_early_child', []),
+    ('raw_fork_child_waits', 'obsdmalloc.c',
+     [('\tif (obm_is_new_child())\n\t\tobm_early_child();\n\tbit =',
+       '\tbit =')], 'static:static_raw_fork_locked', []),
+    ('fork_child_reset_twice', 'obsdmalloc.c',
+     [('\telse if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,'
+       '\n\t    memory_order_relaxed) == OBM_SETTLED)\n', '\telse\n')],
+     'static:static_fork_early_child', []),
+    ('fork_child_trusts_wipe', 'obsdmalloc.c',
+     [('\telse if (mopts.settled == NULL || atomic_load_explicit(mopts.settled,'
+       '\n\t    memory_order_relaxed) == OBM_SETTLED)\n',
+       '\telse if (mopts.settled == NULL)\n')],
+     'static:static_fork_not_wiped', []),
+    ('fork_early_all_reset', 'obsdmalloc.c',
+     [('\tif (atomic_compare_exchange_strong_explicit(mopts.settled, &expect,\n'
+       '\t    OBM_SETTLING, memory_order_acquire, memory_order_acquire))\n',
+       '\t(void)expect;\n')], 'static:static_fork_early_threads', []),
+    ('fork_early_not_awaited', 'obsdmalloc.c',
+     [('\tuint32_t lost = 0;\n\tint i, r;\n\n\tfor (i = 0; i < OBM_MAX_POOLS',
+       '\tuint32_t lost = 0;\n\tint i, r;\n\n\tif (zeroed)\n'
+       '\t\tatomic_store(mopts.settled, OBM_SETTLED_CHILD);\n'
+       '\tfor (i = 0; i < OBM_MAX_POOLS')],
+     'static:static_fork_early_threads', []),
+    ('fork_early_reentry_waits', 'obsdmalloc.c',
+     [('\tif (obm_tget(obm_settling))\n\t\twrterror(NULL, "recursive call");\n',
+       '')], 'static:static_fork_settle_reentry', []),
+    ('random_error_cancelled', 'obm_random.c',
+     [('\t(void)obm_disable_cancel();\t\t/* see obm_abort() */\n', '')],
+     'static:static_cancel_in_random', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('lock_error_ignored', 'obsdmalloc.c',
+     [('\t\tobm_lock_failed("cannot take a lock", r);\n', '\t\t(void)r;\n')],
+     'static:static_lock_fails', []),
+    ('fork_lock_error_ignored', 'obsdmalloc.c',
+     [('\t\tif (r != 0)\n\t\t\tobm_lock_failed("cannot make a lock", r);\n',
+       '\t\t(void)r;\n')], 'static:static_fork_lock_init_fails', []),
+    ('random_lock_error_ignored', 'obm_random.c',
+     [('\t\tRNG_ABORT("cannot take the random generator\'s lock");\n',
+       '\t\t;\n')], 'static:static_random_lock_fails',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('fork_random_lock_error_ignored', 'obm_random.c',
+     [('\t\tRNG_ABORT("cannot make the random generator\'s lock");\n',
+       '\t\t;\n')], 'static:static_fork_random_init_fails',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('random_reentry_waits', 'obm_random.c',
+     [('\tif (obm_tget(rs_entered))\n\t\tRNG_ABORT(', '\tif (0)\n\t\tRNG_ABORT(')],
+     'static:static_random_reentry', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    # OBM FIX #62 to #67: realloc(), calloc() and canaries
+    ('realloc_chunk_unchecked', 'obsdmalloc.c',
+     [('\t\tinfo = (struct chunk_info *)r->size;\n'
+       '\t\tchunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);\n'
+       '\t} else if',
+       '\t\tinfo = (struct chunk_info *)r->size;\n'
+       '\t\tif (mopts.chunk_canaries) chunknum = find_chunknum(pool, info, p, '
+       '1);\n\t} else if')],
+     'runner:realloc_freed_long_ago,realloc_chunk_interior,'
+     'realloc_zero_interior', []),
+    ('realloc_chunk_canary_unchecked', 'obsdmalloc.c',
+     [('\t\tchunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);\n'
+       '\t} else if',
+       '\t\tchunknum = find_chunknum(pool, info, p, 0);\n\t} else if')],
+     'runner:realloc_canary_chunk', []),
+    ('realloc_large_canary_unchecked', 'obsdmalloc.c',
+     [('\t\t\tvalidate_canary(pool, p, REQSIZE(r, oldsz), oldend);\n',
+       '\t\t\t(void)oldend;\n')],
+     'runner:realloc_canary_same_pages,realloc_canary_shrink', []),
+    ('calloc_slack_junk', 'obsdmalloc.c',
+     [('\t\t\tmemset(p, 0, usable_end(sz));\n', '\t\t\tmemset(p, 0, sz);\n')],
+     'runner:calloc_usable_zero', []),
+    ('recallocarray_slack_junk', 'obsdmalloc.c',
+     [('\tend = usable_end(newsize);\n', '\tend = newsize;\n')],
+     'runner:calloc_usable_zero', []),
+    ('shrink_not_recorded', 'obsdmalloc.c',
+     [('\t\t\thide_canary(p, datasz, oldend);\n\t\t\tr->req = newsz + 1;\n'
+       '\t\t\tif (mopts.chunk_canaries)\n\t\t\t\tfill_canary(p, newsz, oldend);'
+       '\n', '')], 'runner:realloc_shrink_recorded', []),
+    ('shrink_without_canary', 'obsdmalloc.c',
+     [('\t\t\t\tfill_canary(p, newsz, oldend);\n', '\t\t\t\t;\n')],
+     'runner:realloc_shrink_recorded_C', []),
+    ('recallocarray_copies_first', 'obsdmalloc.c',
+     [('\t    p != MALLOC_MOVE(r->p, sz))\n'
+       '\t\twrterror(pool, "bogus pointer %p", p);\n\telse if',
+       '\t    p != MALLOC_MOVE(r->p, sz))\n\t\t;\n\telse if')],
+     'runner:recallocarray_interior_copy', []),
+    ('recallocarray_canary_unchecked', 'obsdmalloc.c',
+     [('\telse if (mopts.chunk_canaries)\n\t\tvalidate_canary(pool, p, '
+       'REQSIZE(r, sz), large_end(r, p, sz));\n', '')],
+     'runner:recallocarray_same_canary_large', []),
+    ('recallocarray_chunk_canary_unchecked', 'obsdmalloc.c',
+     [('\t\tfind_chunknum(pool, (struct chunk_info *)r->size, p,\n'
+       '\t\t    mopts.chunk_canaries);\n',
+       '\t\tfind_chunknum(pool, (struct chunk_info *)r->size, p, 0);\n')],
+     'runner:recallocarray_same_canary', []),
+    ('shifted_no_canary', 'obsdmalloc.c',
+     [('\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, sz - mopts.malloc_guard,\n'
+       '\t\t\t\t    MALLOC_PAGESIZE -\n'
+       '\t\t\t\t    ((uintptr_t)p & MALLOC_PAGEMASK));\n', '')],
+     'runner:shifted_C', []),
+    ('shifted_unchecked', 'obsdmalloc.c',
+     [('\t\t\tvalidate_canary(pool, p, REQSIZE(r, sz),\n'
+       '\t\t\t    large_end(r, p, sz));\n',
+       '\t\t\tif (!MALLOC_MOVE_COND(sz))\n'
+       '\t\t\t\tvalidate_canary(pool, p, REQSIZE(r, sz),\n'
+       '\t\t\t\t    large_end(r, p, sz));\n')], 'runner:shifted_overflow', []),
+    ('shifted_realloc_no_canary', 'obsdmalloc.c',
+     [('\t\t\t */\n\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n',
+       '\t\t\t */\n\t\t\tif (mopts.chunk_canaries && !MALLOC_MOVE_COND(gnewsz))\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n')],
+     'runner:shifted_C', []),
+    ('shifted_shrink_no_canary', 'obsdmalloc.c',
+     [('\t\t\t}\n\t\t\tif (mopts.chunk_canaries)\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n',
+       '\t\t\t}\n\t\t\tif (mopts.chunk_canaries && !MALLOC_MOVE_COND(gnewsz))\n'
+       '\t\t\t\tfill_canary(p, newsz, large_end(r, p, gnewsz));\n')],
+     'runner:shifted_C', []),
     ('setugid_silent', 'obsdmalloc.c',
      [('\t\t\t\tif (j < 0 && getenv("OBSDMALLOC_OPTIONS") != NULL)\n',
        '\t\t\t\tif (0)\n')], 'env_failclosed', NOSETUGID),
@@ -805,13 +1065,12 @@ ZONE_MUTANTS = [
      [('\tif (obm_fork_holds() && obm_zone_owned(p) != 0)\n\t\treturn NULL;\n', '')],
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
-    ('zone_abort_cancelled', 'obsdmalloc.c',
+    ('zone_abort_cancelled', 'obm_port.h',
      [('\t\t(void)kill(getpid(), SIGABRT);\n', '\t\t;\n')],
      'runner:cancel_during_error', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
-     [('#if OBM_MALLOC_ZONE\n#define OBM_TSD_KEYS\t\t1',
-       '#if 0\n#define OBM_TSD_KEYS\t\t1')],
+     [('#define OBM_TSD_KEYS\t\tOBM_MALLOC_ZONE', '#define OBM_TSD_KEYS\t\t0')],
      'runner:threads_stress', []),
 ]
 
@@ -841,17 +1100,24 @@ ATFORK_WITNESS = [
      '\tint i, spin, timed;\n',
      'static void\nobm_atfork_prepare(void)\n{\n\tstruct timespec t0, t;\n'
      '\tint i, spin, timed;\n\n\tabort();\n')]
+RAW_CHILD_WITNESS = [
+    ('\t\tmopts.settled = &mopts.reservoir[0].settled;\n', '\t\tabort();\n')]
+RAW_CHILD_REASON = ('the kernel cannot wipe memory in fork children, which is '
+                    'how the library notices a child made past the C '
+                    'library\'s fork()')
 NORMAL = {
     'atfork': ('unreached',
-        [('\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n',
-          '\tabort();\n'
-          '\tif (pthread_atfork(obm_atfork_prepare, obm_atfork_parent,\n')],
+        [('\tif (pthread_atfork(obm_atfork_prepare, NULL, ',
+          '\tabort();\n\tif (pthread_atfork(obm_atfork_prepare, NULL, ')],
         ATFORK_REASON),
     'fork_holds_locks': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'fork_wait_unbounded': ('unreached', ATFORK_WITNESS, ATFORK_REASON),
     'conceal_madvise': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
     'munmap_failure_keeps_memory': ('notest', None,
+        'madvise() gives no memory back here, or the system does not show '
+        'it'),
+    'malloc0_lost_keeps_memory': ('notest', None,
         'madvise() gives no memory back here, or the system does not show '
         'it'),
     'pool_rng_nopid': ('notest', None,
@@ -863,6 +1129,7 @@ NORMAL = {
     'seal_inside_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_caches_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_library_off': ('unreached', SEAL_WITNESS, SEAL_REASON),
+    'generator_unsealed': ('unreached', SEAL_WITNESS, SEAL_REASON),
     'seal_old_headers': ('probe', lambda: no_mseal(),
         'the kernel has no mseal(2), or a sandbox refuses it, so there is '
         'no number to know'),
@@ -881,6 +1148,35 @@ NORMAL = {
           '#elif defined(OBM_RANDOM_FALLBACK)\n\t(void)p;')],
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to turn off'),
+    'fork_child_trusts_wipe': ('unreached',
+        [('\t\tmopts.settled = &mopts.reservoir[0].settled;\n',
+          '\t\tabort();\n')],
+        'the kernel cannot wipe memory in fork children, so there is '
+        'nothing to trust'),
+    'fork_takes_init_lock': ('notest', None, 'see its test'),
+    'fork_early_child_waits': ('notest', None, 'see its test'),
+    'fork_early_all_reset': ('notest', None, 'see its test'),
+    'fork_early_not_awaited': ('notest', None, 'see its test'),
+    'fork_early_reentry_waits': ('unreached', RAW_CHILD_WITNESS,
+        RAW_CHILD_REASON),
+    'raw_fork_in_malloc': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),
+    'raw_fork_child_waits': ('notest', None, 'see its test'),
+    'fork_child_reset_twice': ('notest', None, 'see its test'),
+    'options_page_dumped': ('notest', None,
+        'the system has no way to keep a mapping out of core dumps'),
+    'setid_stale_errno': ('unreached',
+        [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
+          '\tabort();\n\tsecure = 0;')],
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
+    'setid_errno_changed': ('unreached',
+        [('\terrno = saved_errno;\n\treturn missing ? -1 : secure;',
+          '\tabort();\n\treturn missing ? -1 : secure;')],
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
+    'at_secure_missing': ('notest', None,
+        'the C library has issetugid(), or no getauxval(), so the changed '
+        'code is not built'),
     'randmap_above_cap': ('unreached',
         [('\tif (kmin > top)\n\t\tkmin = top;\n',
           '\tif (kmax >= top)\n\t\tabort();\n')],
@@ -889,17 +1185,16 @@ NORMAL = {
     'randmap_stack_in_range': ('unreached',
         [('\tif (kmin - lo4 > top - kmin && kmin > lo4) {', '\tif (0) {'),
          (STACK_CUT, STACK_RANGE +
-          '\tif (here >= lo && here < hi)\n\t\tabort();\n\tif (0) {')],
+          '\tif (here >= lo && here < hi)\n\t\tabort();\n')],
         'the stack lies outside the range for random placement anyway'),
     'randmap_stack_growth': ('unreached',
-        [(STACK_CUT, STACK_RANGE + STACK_CUT),
-         ('\t\t\thi = here > gap ? (here - gap) & ~(wsz - 1) : lo;',
-          '\t\t\tabort();')],
+        [(STACK_CUT, STACK_RANGE + STACK_CUT +
+          '\tif (hi < here && hi > lo)\n\t\tabort();\n')],
         'the stack never cuts the range for random placement short'),
     'randmap_data_in_range': ('unreached',
-        [('\tobm_range_avoid(&lo, &hi, da, db, wsz);\n',
+        [('\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n',
           '\t{\n\t\tuintptr_t l = lo, h = hi;\n\n'
-          '\t\tobm_range_avoid(&lo, &hi, da, db, wsz);\n'
+          '\t\tobm_range_avoid_data(&lo, &hi, da, db, wsz);\n'
           '\t\tif (l != lo || h != hi)\n\t\t\tabort();\n\t}\n')],
         'the data segment\'s space lies outside the range for random '
         'placement anyway'),
@@ -1186,7 +1481,7 @@ def check(name, path, edits, how, extra):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']
     if how == 'conf':
         objs = build(name, path, edits, extra,
-                     ['-UOBM_MALLOC_CONF',
+                     ['-UOBM_MALLOC_CONF', '-DOBM_TEST_SETID',
                       '-DOBM_MALLOC_CONF="tests/obmtest.conf"'])
         return run(['./tests/conf_test'],
                    {'LD_PRELOAD': shared(name, objs, '-conf')}) != 0

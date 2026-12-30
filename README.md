@@ -101,7 +101,7 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 | `S` | off | Security auditing: `CFGJ` and no page cache. |
 | `U` | off | Freed pages kept in the page cache are made inaccessible, so a use after free of them crashes. |
 | `X` | off | Abort when out of memory, instead of returning NULL. |
-| `>` / `<` | 64 pages | Double or halve the page cache (at most 256 pages; `<` can bring it to 0). |
+| `>` / `<` | 64 pages | Double or halve the page cache (at most 256; `<` can bring it to 0). The number sets the size of each pool's cache, and counts pages, whatever their size: with 64 KiB pages it holds 16 times as much memory. |
 | `+` / `-` | 8 pools | Double or halve the number of pools (2 to 32). |
 
 `S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
@@ -113,7 +113,7 @@ One letter is obsdmalloc's own, not OpenBSD's:
 
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
-2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability);
+2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability). A set-ID program also empties it, so that the programs it runs do not see it. It is not seen either if the program allocates before the C library has set up its environment (`.preinit_array`);
 3. `const char *const malloc_options = "...";` defined in the program. A program that is not linked with `-lobsdmalloc` must be linked with `-rdynamic` for this to work, because otherwise it does not export the variable.
 
 ### The options file
@@ -136,7 +136,7 @@ CGJ
 
 Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take effect, but every program prints an "unknown option" warning for each of the other characters.
 
-Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/obsdmalloc.conf (error N); its options are not in effect` and runs without them. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/obsdmalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
+Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/obsdmalloc.conf (error N); its options are not in effect` and runs without them. A set-user-ID or set-group-ID program that cannot read it uses `S` instead, so that nobody can turn protections off for it with a limit on open files. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/obsdmalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
 
 The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is ignored, with a warning that says so, because anyone who could write it could weaken every program, set-user-ID ones included. This also happens to root's own file in a user namespace that does not map root, such as some rootless containers and sandboxes: there it seems to belong to "nobody", like every other unmapped user's files. Set `OBSDMALLOC_OPTIONS` inside instead.
 
@@ -164,7 +164,7 @@ Each command that passes says so in its last line. Some results that look odd ar
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs, and a run in which `mmap`, `mprotect` and `munmap` fail now and then;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 147 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 198 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
