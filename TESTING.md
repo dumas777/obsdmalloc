@@ -46,6 +46,7 @@ No test is expected to fail on any supported system. These are normal:
   - `(fork() while a handler of another fork() runs hangs here with the system's malloc too)`: NetBSD 11.1.
   - `(fork() while a handler of another fork() runs ends the program here with the system's malloc too)`: Darwin.
   - `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
+  - `(fork() waits for all pools here, and this test holds one)`: Darwin.
   - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
   - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
 - **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.

@@ -772,8 +772,17 @@ OBM_HIDDEN extern int	obm_abort_exits;
  * second thread can exist.  Asking on every lock set obm_in_self around
  * each call, and a signal handler that allocated in that moment took no
  * lock while other threads ran (found by review).
+ *
+ * Not _Thread_local where that allocates (OBM_TSD_KEYS): only the test builds
+ * have it there.  A thread's first look at it was in the fork hooks, with every
+ * pool locked, and waited for itself.  One thread is all there is by then.
  */
-extern OBM_TLS int	obm_in_self OBM_HIDDEN;	/* in pthread_self() */
+#if OBM_TSD_KEYS
+#define OBM_SELF_TLS
+#else
+#define OBM_SELF_TLS		OBM_TLS
+#endif
+extern OBM_SELF_TLS int obm_in_self OBM_HIDDEN;	/* in pthread_self() */
 extern _Atomic int	obm_threads_up OBM_HIDDEN;
 #endif
 

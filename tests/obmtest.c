@@ -7615,6 +7615,18 @@ takes_pool_1(void *arg)
 }
 
 /*
+ * Where the library is a malloc zone (Darwin), libSystem's fork() has it lock
+ * every pool, and waits as long as that takes: no pool may be held for good.
+ */
+static void
+needs_fork_with_busy_pool(void)
+{
+#ifdef MALLOC_PTR_IN_USE_RANGE_TYPE
+	skip("fork() waits for all pools here, and this test holds one");
+#endif
+}
+
+/*
  * End a test in which that thread still holds pool 1: not through exit(), at
  * which a fully static program's C++ runtime frees memory and would wait.
  */
@@ -7702,6 +7714,7 @@ t_static_fork_not_wiped(void)
 	pid_t pid;
 	int status;
 
+	needs_fork_with_busy_pool();
 	free(malloc(10));
 	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
 	while (!atomic_load(&pool_taken))
@@ -8042,6 +8055,7 @@ t_static_fork_during_reset(void)
 	pid_t pid;
 	int status, tries = 0;
 
+	needs_fork_with_busy_pool();
 	free(malloc(10));
 	obm_test_sealed_areas(a);
 	if (a[7] == 0)
@@ -8216,6 +8230,11 @@ check_reset_signal(int forks)
 		    WTERMSIG(status) == SIGALRM && fork_itself_hangs())
 			skip("fork() while a handler of another fork() runs "
 			    "hangs here with the system's malloc too");
+		if (usr1_forks && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGTRAP && fork_itself_traps(SIGTRAP))
+			skip("fork() while a handler of another fork() runs "
+			    "ends the program here with the system's malloc "
+			    "too");
 		if (status != 0)
 			fprintf(stderr, "case %d: child's status %#x\n", how,
 			    (unsigned)status);

@@ -49,7 +49,7 @@
  * obsdmalloc.c: programs that link only this file (tests/random_test) use
  * it too, through _ARC4_LOCK.
  */
-OBM_TLS int obm_in_self;
+OBM_SELF_TLS int obm_in_self;
 _Atomic int obm_threads_up;
 #endif
 
