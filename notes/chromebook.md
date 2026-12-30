@@ -246,3 +246,12 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - Running: this machine (all four builds), FreeBSD arm64 (with all 41 mutants of the ending code). Then, one VM at a time: PureDarwin (whole suite again), Debian 16K, NetBSD aarch64eb, Ubuntu 64K (everything). The ppc64 board, Linux and FreeBSD, as soon as its present run ends.
 - Fuzzing: the owner said again that all of it goes last, so here it starts when the tests are done, not before.
 - The lines for `TESTING.md` (commit, compilers, page size, counts, normal ones) follow here for each system as it finishes.
+
+**08:18** **aarch64 Linux, 4 KiB pages: done at the final version** (tree `a427fe6`, library `0a493ce`), nothing failed. For `TESTING.md`:
+
+- Linux aarch64, bare metal, 4 KiB pages, 2026-12-30. Debian sid (glibc 2.44): gcc 16.2, clang 23.1.8; Alpine 3.25.1 (musl 1.2.6): gcc 15.2, clang 23.1.6.
+- At `0a493ce`, in each of the four builds: the suite linked in and preloaded, 297 tests with glibc and 296 with musl, 0 failed; `own_names`; 10 mutants of the ending code (your five among them), 9 caught, 1 normal here (`ignored_signal_kept`). The three tests that need to be process 1 cannot run in my chroots; run outside them, with glibc, they pass with gcc and clang.
+- Earlier, valid for everything but the ending code: the complete `make test` in all four builds at `1b0a5d4`, and all 238 mutants there were then.
+- Fuzzing at the final version: still to come, last.
+
+Your document pushes up to `aa4c42a` are taken; the table in `TESTING.md` is a good place for these lines. FreeBSD arm64 is at its mutants, both suites (290 tests) pass there with gcc and clang.
