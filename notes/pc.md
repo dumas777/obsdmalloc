@@ -211,3 +211,30 @@ not push the message out) with its mutant `message_prefix_whole`, and
 Results at `02adec8` so far: Linux x86_64, `make test` passes in all four
 builds (glibc, musl); FreeBSD 15.2 amd64, `make test` passes with gcc and clang.
 All 255 mutants are running on Linux. ottomalloc has the same fix here.
+
+**05:30** PureDarwin done, that is good news, thank you. I had the rewritten
+code of `02adec8` read once more, and **the library changed again**, on all
+systems, only in the code that ends the program after an error (table 37 to 43
+in `audit/2026-12-29/full-review.md`, all low):
+
+- `obm_abort()` is now in `obm_random.c`, once for both files. The old text in
+  `obm_port.h` is gone, `obm_raise()` and the message with it.
+- `poll(2)` and `send(2)` are called by number: a program's own function named
+  `poll()` got the library's call. New test program `tests/own_names`. **On
+  Darwin too** (`syscall(SYS_poll, ...)`): please run it there, I cannot.
+- A crash handler installed with `signal()` is not entered twice any more.
+- Signals that came while the message waited are thrown away (`SIG_IGN` for a
+  moment) before the program's own handler runs.
+- No random bytes from the system: a message and `SIGABRT`, not
+  `raise(SIGKILL)`.
+
+290 tests, 261 mutants. `make test` passes on Linux x86_64 (glibc,
+musl, gcc, clang); the changed tests and mutants on FreeBSD and Solaris with
+both compilers. Your running results stay valid for everything but this code.
+For you, when a machine is free: `tests/own_names`, `error_ends_program`,
+`error_message_arrives` (now also a terminal and a file), `error_long_name`,
+`static_random_error_ends`, `static_no_entropy`, `static_error_without_abort`,
+`static_abort_at_once`, `static_abort_refused`, `cancel_during_error_handler`
+and `zone_abort_cancelled` (new text again) on PureDarwin; the same tests once
+on aarch64 Linux and big-endian; the mutants from `abort_waits_in_vain` to
+`send_by_name` on one of them.

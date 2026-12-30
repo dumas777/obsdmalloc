@@ -757,9 +757,11 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 OBM_HIDDEN extern int	obm_sleep_refused;
 #define nanosleep(t, r)	\
 	(obm_sleep_refused ? (errno = EPERM, -1) : nanosleep(t, r))
-/* not reached any more, once obm_test_no_abort() was called */
+/* 1: not reached any more; 2: as in glibc before 2.41: obm_test_no_abort() */
 OBM_HIDDEN extern int	obm_abort_exits;
-#define abort()		(obm_abort_exits ? _exit(9) : abort())
+OBM_HIDDEN void		obm_test_old_abort(void) __attribute__((__noreturn__));
+#define abort()		(obm_abort_exits == 1 ? _exit(9) :	\
+	    obm_abort_exits == 2 ? obm_test_old_abort() : abort())
 #else
 #define OBM_PTHREAD_SELF()	pthread_self()
 #endif
@@ -847,172 +849,39 @@ obm_restore_cancel(int old)
 		(void)pthread_setcancelstate(old, NULL);
 }
 
+/* what a fault or, in a sandbox, a refused system call raises */
+static const int obm_fault_signals[] = {
+	SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+#ifdef SIGSYS
+	SIGSYS,
+#endif
+#ifdef SIGTRAP
+	SIGTRAP,
+#endif
+};
+#define OBM_FAULT_SIGNALS						\
+	(sizeof(obm_fault_signals) / sizeof(obm_fault_signals[0]))
+
 /*
- * Every signal but those that a fault or a refused system call raises.  The
- * kernel ends the process at once if one of these is blocked, and a sandbox may
- * do system calls for its program in a SIGSYS handler.
+ * Every signal but those.  The kernel ends the process at once if one of these
+ * is blocked, and a sandbox may do system calls for its program in a SIGSYS
+ * handler.
  */
 static inline void
 obm_most_signals(sigset_t *set)
 {
+	size_t i;
+
 	(void)sigfillset(set);
-	(void)sigdelset(set, SIGSEGV);
-	(void)sigdelset(set, SIGBUS);
-	(void)sigdelset(set, SIGILL);
-	(void)sigdelset(set, SIGFPE);
-#ifdef SIGSYS
-	(void)sigdelset(set, SIGSYS);
-#endif
-#ifdef SIGTRAP
-	(void)sigdelset(set, SIGTRAP);
-#endif
+	for (i = 0; i < OBM_FAULT_SIGNALS; i++)
+		(void)sigdelset(set, obm_fault_signals[i]);
 }
-
-/*
- * The message of an error, in one write(2), unless stderr takes nothing for a
- * tenth of a second (a full pipe, a stopped terminal): writing would wait then,
- * for good if nobody reads, while the program's other threads go on (OBM FIX
- * #76).  Still possible: another writer takes the last room in between.
- */
-static inline void
-obm_error_message(const char *msg, size_t len)
-{
-	struct pollfd p = { STDERR_FILENO, POLLOUT, 0 };
-	int i, r;
-
-	for (i = 0; i < 10; i++) {	/* a signal may end a step early */
-		r = poll(&p, 1, 10);
-		if (r > 0 && (p.revents & (POLLERR | POLLHUP)) != 0 &&
-		    (p.revents & POLLNVAL) == 0)
-			return;		/* nobody reads: SIGPIPE */
-		if (r > 0 || (r == -1 && errno != EINTR)) {
-			(void)!obm_write(STDERR_FILENO, msg, len);
-			return;		/* poll() may not be able to say */
-		}
-#if OBM_HAVE_SEND
-		/* a socket in part full: Linux from a quarter on, Solaris */
-		if (send(STDERR_FILENO, msg, len, MSG_DONTWAIT |
-		    MSG_NOSIGNAL) > 0)
-			return;
-#endif
-	}
-}
-
-/*
- * Signal this thread; returns an error number.  Not with pthread_kill(): in a
- * child made past the C library's fork(), FreeBSD's does nothing and says that
- * it did, and NetBSD's finds no such thread.  musl's raise() uses the ID that
- * it remembers, too, there one of the parent's threads: an error in the child
- * ended the parent.  Hence the system call, where there is one.
- */
-static inline int
-obm_raise(int sig)
-{
-#if defined(OBM_TEST_HOOKS)
-	int refused = obm_test_pthread_call("obm_raise");
-
-	if (refused != 0)
-		return refused;
-#endif
-#if defined(SYS_tgkill) && defined(SYS_gettid)
-	return syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid),
-	    sig) == 0 ? 0 : errno;
-#else
-	int r = raise(sig);
-
-	return r == -1 ? errno : r;	/* some return the error itself */
-#endif
-}
-
-OBM_THREAD_VAR(int, obm_ending);	/* this thread is in obm_abort() */
 
 /*
  * The end of the program after an error, with its message, if there is one.
- * Cancellation must be disabled: the message is written with write(2), a
- * cancellation point, and a request that is pending would end the thread there,
- * with a lock held, not the program.
- *
- * OBM FIX (#76): this does itself what OpenBSD's abort() does, and calls the C
- * library's only if that did not end the program.  POSIX lets abort() write out
- * first what stdio still holds, and FreeBSD's, NetBSD's and Solaris' do.  While
- * nobody took that data (a full pipe), or, on Solaris, another thread or fork()
- * had a lock of stdio's, the program did not end, and its other threads went on
- * after an error in the heap.
+ * In obm_random.c, for the same reason as obm_in_self: both files use it.
  */
-static inline __attribute__((__noreturn__)) void
-obm_abort(const char *msg, size_t len)
-{
-	struct sigaction dfl;
-	sigset_t set, old;
-	int i, r, blocked, once = !obm_tget(obm_ending);
-
-	if (!obm_threads_ready()) {	/* poll(2) is a cancellation point */
-		(void)!obm_write(STDERR_FILENO, msg, len);
-		abort();
-	}
-	obm_tset(obm_ending, 1);
-	/*
-	 * No signal handler runs from here on until SIGABRT is on its way: it
-	 * could jump out of the error, and signals would shorten the wait for
-	 * a slow reader.
-	 */
-	obm_most_signals(&set);
-	(void)sigemptyset(&old);
-	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
-	if (len != 0)
-		obm_error_message(msg, len);
-	/*
-	 * Darwin's kernel refuses to signal a thread with a cancellation
-	 * request pending (ESRCH, even with cancellation disabled), and its
-	 * abort() then traps: SIGTRAP, not SIGABRT (cancel_during_error).
-	 * Such a thread signals the process instead, and gives another
-	 * thread time to take the signal: abort() right away trapped first,
-	 * now and then.  It waits for that error only: a sandbox may refuse
-	 * the first with another one, or both, and then waiting would only
-	 * let the other threads go on after an error (OBM FIX #73).
-	 */
-	r = obm_raise(0);
-	if (r == ESRCH && blocked)
-		(void)pthread_sigmask(SIG_SETMASK, &old, NULL);
-	if (r == ESRCH && kill(getpid(), SIGABRT) == 0) {
-		struct timespec ts = { 0, 10 * 1000 * 1000 };
-
-		for (i = 0; i < 100; i++)	/* a second at most */
-			(void)nanosleep(&ts, NULL);
-		once = 0;
-	}
-	/*
-	 * The program's own handler comes first, but only once: one that ran
-	 * into an error itself is back here.  SIGABRT is sent while it is
-	 * blocked, so that without a handler it ends the program before any
-	 * other waiting signal is looked at.  Nothing of this if the program
-	 * had it blocked: this may be the handler already, for its own abort()
-	 * or a crash, and called once more it would wait for a lock that it has
-	 * itself.
-	 */
-	if (once && sigismember(&old, SIGABRT) != 1) {
-		r = obm_raise(SIGABRT);
-		if (blocked)
-			(void)pthread_sigmask(SIG_SETMASK, &old, NULL);
-		if (r != 0)
-			(void)kill(getpid(), SIGABRT);
-	}
-	/* ignored, blocked, or the handler returned */
-	memset(&dfl, 0, sizeof(dfl));
-	dfl.sa_handler = SIG_DFL;
-	(void)sigemptyset(&dfl.sa_mask);
-	(void)sigaction(SIGABRT, &dfl, NULL);
-	(void)sigdelset(&set, SIGABRT);
-	(void)pthread_sigmask(SIG_SETMASK, &set, NULL);
-	if (obm_raise(SIGABRT) != 0)
-		(void)kill(getpid(), SIGABRT);
-	/*
-	 * Solaris' libc holds signals back while fork handlers run, and once
-	 * it did so for one that the program catches, blocks all others.
-	 */
-	(void)kill(getpid(), SIGKILL);
-	abort();
-}
+OBM_HIDDEN void	obm_abort(const char *, size_t) __attribute__((__noreturn__));
 
 /*
  * Data that different threads write (each pool's mutex and descriptor)

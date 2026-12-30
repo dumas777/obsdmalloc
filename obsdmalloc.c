@@ -1769,14 +1769,23 @@ obm_test_pthread_call(const char *fn)
 }
 
 /* Test hook (hidden): nanosleep() fails from now on, as in some sandboxes. */
-OBM_HIDDEN void	obm_test_no_abort(void);
+OBM_HIDDEN void	obm_test_no_abort(int);
 int obm_abort_exits;
 
-/* From now on the C library's abort() is not reached: _exit(9) instead. */
+/*
+ * From now on the C library's abort() is not reached.  1: _exit(9) instead; 2:
+ * a trap that comes again when a handler returns, as in glibc before 2.41.
+ */
 void
-obm_test_no_abort(void)
+obm_test_no_abort(int how)
 {
-	obm_abort_exits = 1;
+	obm_abort_exits = how;
+}
+
+void
+obm_test_old_abort(void)
+{
+	__builtin_trap();
 }
 
 OBM_HIDDEN void	obm_test_no_sleep(void);

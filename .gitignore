@@ -12,6 +12,7 @@ core
 /tests/conf_test
 /tests/pagesize_test
 /tests/spawn_test
+/tests/own_names
 /tests/spawn_control
 /tests/arc4_fork_control
 /tests/fork_handler_control

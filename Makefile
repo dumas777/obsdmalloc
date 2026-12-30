@@ -462,6 +462,11 @@ tests/spawnlib.so: tests/spawn_test.c
 	$(CC) $(CFLAGS) $(TEST_CFLAGS) -DSPAWN_LIB -fPIC -shared $(LDFLAGS) \
 	    -o $@ tests/spawn_test.c $(HARDEN_LINK)
 
+# linked with the library: its calls must not reach the program's functions
+tests/own_names: tests/own_names.c tests/no_core.h tests/libobm_hooks.a
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/own_names.c \
+	    tests/libobm_hooks.a $(TEST_LIBS)
+
 tests/cxx_test: tests/cxx_test.cc tests/obm_ext.h tests/no_core.h
 	$(CXX) $(CXXFLAGS) -std=c++17 -fno-builtin -Wall $(LDFLAGS) -o $@ \
 	    tests/cxx_test.cc $(TEST_LIBS) $(CXX_EH_LIBS)
@@ -571,7 +576,7 @@ TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
 		tests/fuzz_ops tests/random_test tests/random_test_fallback \
 		tests/random_mode tests/obmtest_nopie tests/suid_check \
 		tests/spawn_test tests/spawn_control tests/fuzz_ops_prefix \
-		tests/fuzz_ops_nomem
+		tests/fuzz_ops_nomem tests/own_names
 # Options users set (an administrator's /etc/obsdmalloc.conf): the suite
 # once with every security option on (S = CFGJ, no cache; U), tests that
 # check a default skipped; and a short fuzz under each set.  make fuzz
@@ -676,6 +681,7 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_branch.sh libobsdmalloc.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	LD_PRELOAD=$$lib ./tests/cxx_test || rc=1; \
+	./tests/own_names || rc=1; \
 	if LD_PRELOAD=$$lib ./tests/fuzz_ops -j 4 -t 3 \
 	    -o tests/fuzz-crash-preload.bin >/dev/null 2>&1; \
 	then printf '%-24s ok\n' fuzz_ops_preload; \

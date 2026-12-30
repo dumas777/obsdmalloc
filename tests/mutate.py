@@ -710,94 +710,111 @@ MUTANTS = [
     ('aligned_realloc_copies_canary', 'obsdmalloc.c',
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
-    ('abort_waits_in_vain', 'obm_port.h',
-     [('\tif (r == ESRCH && kill(getpid(), SIGABRT) == 0) {\n',
-       '\tif (r == ESRCH && (kill(getpid(), SIGABRT) == 0 || 1)) {\n')],
+    ('abort_waits_in_vain', 'obm_random.c',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+       '\tif (r != 0 && (kill(getpid(), SIGABRT) || 1) && r == ESRCH)\n')],
      'static:static_abort_at_once', []),
-    ('abort_waits_any_error', 'obm_port.h',
-     [('\tif (r == ESRCH && kill(getpid(), SIGABRT) == 0) {\n',
-       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0) {\n')],
+    ('abort_waits_any_error', 'obm_random.c',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0)\n')],
      'static:static_abort_at_once', []),
-    ('abort_refused_not_sent', 'obm_port.h',
-     [('\t\tif (r != 0)\n\t\t\t(void)kill(getpid(), SIGABRT);\n', '')],
-     'static:static_abort_refused', []),
-    ('abort_refused_sent_once', 'obm_port.h',
-     [('\tif (obm_raise(SIGABRT) != 0)\n\t\t(void)kill(getpid(), SIGABRT);\n',
-       '\t(void)obm_raise(SIGABRT);\n')],
-     'static:static_abort_at_once', []),
+    ('abort_refused_not_sent', 'obm_random.c',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+       '\tif (0)\n')], 'static:static_abort_refused', []),
     # the C library's abort() may wait for stdio, for good
-    ('abort_left_to_libc', 'obm_port.h',
-     [('\tr = obm_raise(0);\n', '\tabort();\n\tr = obm_raise(0);\n')],
+    ('abort_left_to_libc', 'obm_random.c',
+     [('\tif (!again && obm_handler_may_run(&old)) {\n',
+       '\tabort();\n\tif (!again && obm_handler_may_run(&old)) {\n')],
      'static:static_error_without_abort', []),
-    ('abort_handler_kept', 'obm_port.h',
+    ('abort_handler_kept', 'obm_random.c',
      [('\t(void)sigaction(SIGABRT, &dfl, NULL);\n', '')],
      'static:static_error_without_abort', []),
-    ('abort_blocked', 'obm_port.h',
-     [('\t(void)pthread_sigmask(SIG_SETMASK, &set, NULL);\n', '')],
+    ('abort_blocked', 'obm_random.c',
+     [('\tobm_send_abort(&set);\n', '\tobm_send_abort(NULL);\n')],
      'static:static_error_without_abort', []),
     # called again, a crash handler waits for a lock that it has itself
-    ('abort_opened_for_handler', 'obm_port.h',
-     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n', '\tif (once) {\n'),
-      ('\t\tif (blocked)\n\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, '
-       'NULL);\n', '\t\t(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);\n')],
+    ('abort_opened_for_handler', 'obm_random.c',
+     [('\tif (sigismember(blocked, SIGABRT) == 1)\n', '\tif (0)\n'),
+      ('\t\tobm_send_abort(blocked ? &old : NULL);\n',
+       '\t\t(void)sigdelset(&old, SIGABRT);\n\t\tobm_send_abort(&old);\n')],
      'static:error_ends_program', []),
+    ('abort_in_crash_handler', 'obm_random.c',
+     [('\t\tif (sigismember(blocked, obm_fault_signals[i]) == 1)\n',
+       '\t\tif (0)\n')], 'static:error_ends_program', []),
     # another signal's handler, let through for nothing, jumps out
-    ('abort_blocked_opens_others', 'obm_port.h',
-     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n',
-       '\tif (once) {\n')], 'static:error_ends_program', []),
+    ('abort_blocked_opens_others', 'obm_random.c',
+     [('\tif (sigismember(blocked, SIGABRT) == 1)\n', '\tif (0)\n'),
+      ('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
+    ('abort_ignored_opens_others', 'obm_random.c',
+     [('\treturn sigaction(SIGABRT, NULL, &sa) != 0 ||\n',
+       '\treturn sigaction(SIGABRT, NULL, &sa) == 0 ||\n'),
+      ('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
     # another signal's handler runs first, and jumps out
-    ('abort_after_other_signals', 'obm_port.h',
-     [('\t\tr = obm_raise(SIGABRT);\n\t\tif (blocked)\n'
-       '\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, NULL);\n',
-       '\t\tif (blocked)\n'
-       '\t\t\t(void)pthread_sigmask(SIG_SETMASK, &old, NULL);\n'
-       '\t\tr = obm_raise(SIGABRT);\n')],
-     'static:error_ends_program', []),
-    ('error_leaves_signals_open', 'obm_port.h',
+    ('abort_waiting_signals_first', 'obm_random.c',
+     [('\t\tobm_forget_signals();\n', '')], 'static:error_ends_program', []),
+    ('error_leaves_signals_open', 'obm_random.c',
      [('\tblocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;\n',
-       '\tblocked = 0;\n')], 'static:error_message_arrives', []),
-    ('abort_signals_only', 'obm_port.h',
-     [('\t(void)kill(getpid(), SIGKILL);\n\tabort();\n',
-       '\t(void)kill(getpid(), SIGKILL);\n\tfor (;;)\n\t\t(void)pause();\n')],
+       '\tblocked = 0;\n')],
+     'static:error_ends_program,error_message_arrives', []),
+    ('abort_signals_only', 'obm_random.c',
+     [('\t\t(void)sigaction(obm_fault_signals[i], &dfl, NULL);\n\tabort();\n',
+       '\t\t;\n\tfor (;;)\n\t\t(void)pause();\n')],
      'static:error_ends_pid1', []),
+    # glibc before 2.41: abort() ends in a trap that a handler may catch
+    ('abort_trap_caught', 'obm_random.c',
+     [('\t\t(void)sigaction(obm_fault_signals[i], &dfl, NULL);\n\tabort();\n',
+       '\t\t;\n\tabort();\n')], 'static:static_old_abort_ends_pid1', []),
     # musl: an error in a bare clone(2)'s child ends its parent
-    ('raw_fork_error_to_parent', 'obm_port.h',
+    ('raw_fork_error_to_parent', 'obm_random.c',
      [('#if defined(SYS_tgkill) && defined(SYS_gettid)\n', '#if 0\n')],
      'static:raw_fork_error_spares_parent', []),
+    ('no_entropy_to_parent', 'obm_random.c',
+     [('\t\tRNG_ABORT("the system gives no random bytes");\n',
+       '\t\t(void)raise(SIGKILL);\n')], 'static:static_no_entropy',
+     ['-DOBM_SYSTEM_ARC4RANDOM=0']),
     # FreeBSD: the signal never arrives in such a child
-    ('raw_fork_error_unsent', 'obm_port.h',
+    ('raw_fork_error_unsent', 'obm_random.c',
      [('\tint r = raise(sig);\n',
        '\tint r = pthread_kill(pthread_self(), sig);\n')],
      'static:raw_fork_error_spares_parent', []),
     # an error in the program's SIGABRT handler: until the stack runs out
-    ('abort_handler_again', 'obm_port.h',
-     [('\tif (once && sigismember(&old, SIGABRT) != 1) {\n',
-       '\tif (1 && sigismember(&old, SIGABRT) != 1) {\n')],
-     'static:error_ends_program', []),
-    ('error_waits_for_stderr', 'obm_port.h',
+    ('abort_handler_again', 'obm_random.c',
+     [('\tint blocked, again = obm_tget(obm_ending);\n',
+       '\tint blocked, again = 0;\n')], 'static:error_ends_program', []),
+    # as if each file had a flag of its own
+    ('abort_handler_again_random', 'obm_random.c',
+     [('\tobm_tset(obm_ending, 1);\n',
+       '\tif (strstr(msg, "random") == NULL)\n\t\tobm_tset(obm_ending, 1);\n')],
+     'static:static_random_error_ends', ['-DOBM_SYSTEM_ARC4RANDOM=0']),
+    ('error_waits_for_stderr', 'obm_random.c',
      [('\t\tobm_error_message(msg, len);\n',
        '\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n')],
      'static:error_ends_program', []),
-    ('stderr_check_interrupted', 'obm_port.h',
+    ('stderr_check_interrupted', 'obm_random.c',
      [('\t\tif (r > 0 || (r == -1 && errno != EINTR)) {\n',
        '\t\tif (r != 0) {\n')], 'static:static_error_without_abort', []),
-    ('message_to_nobody', 'obm_port.h',
-     [('\t\tif (r > 0 && (p.revents & (POLLERR | POLLHUP)) != 0 &&\n',
-       '\t\tif (0 && (p.revents & (POLLERR | POLLHUP)) != 0 &&\n')],
-     'static:error_ends_program', []),
-    ('message_in_pieces', 'obm_port.h',
+    ('message_in_pieces', 'obm_random.c',
      [('\t\t\t(void)!obm_write(STDERR_FILENO, msg, len);\n\t\t\treturn;',
        '\t\t\t(void)!obm_write(STDERR_FILENO, msg, 5);\n'
        '\t\t\t(void)!obm_write(STDERR_FILENO, msg + 5, len - 5);\n'
        '\t\t\treturn;')], 'static:error_message_arrives', []),
+    ('message_to_socket_lost', 'obm_random.c',
+     [('\t\tif (obm_send_now(STDERR_FILENO, msg, len) > 0)\n', '\t\tif (0)\n')],
+     'static:error_message_arrives', []),
+    # a program's own poll() or send() gets the library's call
+    ('poll_by_name', 'obm_random.c',
+     [('#if defined(SYS_poll)\n', '#if 0\n'),
+      ('#elif defined(SYS_ppoll) && defined(__linux__)\n', '#elif 0\n'),
+      ('#elif defined(SYS_pollsys)\t\t/* Solaris, illumos */\n', '#elif 0\n')],
+     'names', []),
+    ('send_by_name', 'obm_random.c',
+     [('#if defined(SYS_sendto)\n', '#if 0\n')],
+     'names', []),
     # a long program name leaves no room for what is wrong
     ('message_prefix_whole', 'obsdmalloc.c',
      [('\t\tlen = obm_fmt(buf, sizeof(buf) / 2, "%s(%d) in %s(): ",\n',
        '\t\tlen = obm_fmt(buf, sizeof(buf) - 1, "%s(%d) in %s(): ",\n')],
      'static:error_long_name', []),
-    ('message_to_socket_lost', 'obm_port.h',
-     [('#if OBM_HAVE_SEND\n', '#if 0\n')],
-     'static:error_message_arrives', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
        '\tobm_tset(obm_in_error, in_error + 1);')],
@@ -1282,8 +1299,9 @@ ZONE_MUTANTS = [
      'static:fork_handlers_allocate', []),
     # an error in a thread with a cancellation request pending: the program's
     # handler, which another thread runs there, is cut short by SIGKILL
-    ('zone_abort_cancelled', 'obm_port.h',
-     [('\tr = obm_raise(0);\n', '\tr = obm_raise(0) * 0;\n')],
+    ('zone_abort_cancelled', 'obm_random.c',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && 0)\n')],
      'runner:cancel_during_error_handler', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
@@ -1375,10 +1393,18 @@ NORMAL = {
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to trust'),
     'abort_signals_only': ('notest', None, 'see its test'),
+    'abort_trap_caught': ('notest', None, 'see its test'),
+    'message_prefix_whole': ('notest', None, 'see its test'),
     'message_in_pieces': ('probe', lambda: no_packet_pipes(),
         'pipes have no packet mode here'),
     'message_to_socket_lost': ('probe', lambda: poll_knows_sockets(),
         'poll() here says that a socket takes data when it does'),
+    'poll_by_name': ('probe', lambda: no_number('SYS_poll', 'SYS_ppoll',
+                                               'SYS_pollsys'),
+        'this system has no number for poll(2)'),
+    'send_by_name': ('probe', lambda: sends_by_name(),
+        'the library does not use send(2) here, or this system has no number '
+        'for it'),
     'raw_fork_error_to_parent': ('probe',
         lambda: raise_knows_children(),
         'the C library signals the right thread in a child that it did not '
@@ -1602,6 +1628,28 @@ def poll_knows_sockets():
         if '#define OBM_HAVE_SEND 1' not in f.read():
             return True             # the change makes no difference
     return probe('probe_socket', SOCKET_C) == 0
+
+
+def no_number(*names):
+    """no such system call"""
+    cond = ' || '.join('defined(%s)' % n for n in names)
+    return probe('probe_number', '''
+#include <sys/syscall.h>
+int main(void) {
+#if %s
+	return 1;
+#else
+	return 0;
+#endif
+}
+''' % cond) == 0
+
+
+def sends_by_name():
+    with open(os.path.join(REPO, 'obm_config.h')) as f:
+        if '#define OBM_HAVE_SEND 1' not in f.read():
+            return True             # the change makes no difference
+    return no_number('SYS_sendto')
 
 
 RAISE_C = '''
@@ -1885,6 +1933,11 @@ def check(name, path, edits, how, extra):
                     for t in tests.split(',')):
                 return True
         return False
+    if how == 'names':
+        exe = os.path.join(OUT, name + '-own_names')
+        sh(CC + TEST_FLAGS + ['-o', exe, 'tests/own_names.c'] + objs +
+           ['-lpthread'])
+        return run([exe], {}) != 0
     if how == 'fuzz':
         so = shared(name, objs)
         crash = os.path.join(OUT, name + '-crash.bin')

@@ -141,6 +141,22 @@ One more independent review read only the code that ends the program, and tried 
 
 The tests are new cases in `error_ends_program` and the new `error_message_arrives`. Running them on the other systems showed one more: in a child made past the C library's `fork()`, FreeBSD's `pthread_kill()` does nothing and reports success, and NetBSD's finds no such thread. An error there would have ended the child only through `SIGKILL`. The library uses `raise()` there now (test `raw_fork_error_spares_parent`).
 
+### The review of the rewritten fix
+
+The changes for 31 to 35 were read once more by another new instance, with 15 small programs. It found nothing of high or medium severity. One finding (38) was new in the rewritten code; the others were there before.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 37 | Low | A crash handler installed with plain `signal()` has only the signal of the crash blocked, not `SIGABRT`. After an error in malloc it was still called a second time, and waited for its own lock. With glibc's own malloc that happens too. | The handler has no turn either if the signal of a fault is blocked |
+| 38 | Low | The library called `poll()` and `send()` by name. A program may have functions of its own with these names, and then got the library's call: if its `poll()` was its event loop, the program did not end after an error. | By number, where the system has one (all systems tested), test `own_names` |
+| 39 | Low | An error of the random generator and one of the allocator each counted for themselves whether the program's `SIGABRT` handler had run, so it could run twice. | One flag for both. `static_random_error_ends` counts the runs: it had passed before |
+| 40 | Low | Signals that came while the message waited were let through together with `SIGABRT`, even if the program ignores that one. A handler that jumps out of the library kept the program going. | Such signals are thrown away before the program's own handler runs, and without one nothing but `SIGABRT` is let through |
+| 41 | Low | Without random bytes from the system, the library ended the program with `raise(SIGKILL)`. With musl, in a child made by a bare `clone(2)`, that ended the healthy parent. | The same way out as after any other error, with a message, test `static_no_entropy` |
+| 42 | Informational | In glibc before 2.41, `abort()` ends in a trap, over and over. If the program is process 1 of a container, and its handler for the trap's signal returns, it did not end. By reading, and with a stand-in for that `abort()`. | The signals of faults get their default action first, test `static_old_abort_ends_pid1` |
+| 43 | Informational | The known limit about threads that a handler waits for was described too narrowly. | `SECURITY.md` says it in full |
+
+`error_message_arrives` now also looks at a terminal and at a file.
+
 ## Limits of this review
 
 Only x86_64 Linux with glibc was run. The code for the BSDs, Solaris, illumos, GNU/Hurd and Darwin was only read, and in part. No set-user-ID test with root, no statistical test of the random numbers. `OBM_SYSTEM_ARC4RANDOM=1` was only read.
