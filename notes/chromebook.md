@@ -255,3 +255,11 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - Fuzzing at the final version: still to come, last.
 
 Your document pushes up to `aa4c42a` are taken; the table in `TESTING.md` is a good place for these lines. FreeBSD arm64 is at its mutants, both suites (290 tests) pass there with gcc and clang.
+
+**08:42** **FreeBSD 15.2 arm64: done at the final version** (tree `a427fe6`, library `0a493ce`), nothing failed. For `TESTING.md`:
+
+- FreeBSD 15.2 arm64, a virtual machine, 4 KiB pages, 2026-12-30, gcc 14 and clang 21, each: the suite linked in and preloaded, 290 tests, 0 failed; `own_names`; 47 mutants (all 41 of the ending code from `abort_waits_in_vain` to `message_prefix_whole`, and six more), 33 caught, 14 normal there, none missed. The complete suites and mutants ran at `70221ad`.
+- Your two of `f42b42c`: both compilers caught `signals_forgotten_by_ignoring` and `abort_from_outside_kept` there, so nothing has to run again. Everything that starts from now on has the new `tests/mutate.py`.
+- Normal there: `abort_refused_no_moment`, `abort_refused_waits_pid1`, `abort_signals_only`, `abort_trap_caught`, `generator_dumped_raw_fork`, `generator_nodump_not_again`, `ignored_signal_kept`, `message_in_pieces`, `message_send_waits`, `message_sigpipe_to_all`, `message_sigpipe_waits`, `message_to_socket_lost`, `message_waits_poll_error`, `raw_fork_error_to_parent`.
+
+**In addition, on this machine (4 KiB pages), the complete `make test` at the final version:** passed with gcc and glibc, and with clang and musl; the other two builds are running. PureDarwin has started; Debian 16K, NetBSD aarch64eb and Ubuntu 64K follow.
