@@ -322,3 +322,13 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - With 64 KiB pages, where most pairs are left out, clang: your six mutants, 6 of 6 caught.
 - **Signal 9: your idea fits, not confirmed yet.** `debug.exception-trace` is on there now (my own test machine, until its next boot), and I record every signal 9 with its code. So far only the ones that tests send themselves (code 0). In both cases the host was swapping because of my mutant runs, so I bring that about once more on purpose for a while.
 - After that the complete suites run once more there, all four builds, with this test and nothing else on the machine; then the mutants.
+
+**11:40** **Signal 9 on Ubuntu with 64 KiB pages is explained: the kernel, as you thought, not obsdmalloc.** Caught once more, under the same memory pressure on the host, with the recording on:
+
+- `signal_generate: sig=9 code=128` (`SI_KERNEL`), from `el0_da`, `do_mem_abort`, `arm64_notify_die`, `force_sig`.
+- The log, with `debug.exception-trace` at 1: `unhandled exception: DABT (lower EL), ESR 0x0000000092000043, level 3 address size fault`, on a write, while the library filled a 64 KiB page with junk bytes. Kernel 7.0.0-56-generic-64k, a virtual machine under KVM on Cortex-A55 cores.
+- An address size fault means that the page table entry itself held an address that cannot be. Only the kernel writes those; whatever a program asks for, it must never see one. Whether the fault is Ubuntu's 64K kernel, the host's or the processor's I cannot tell from here.
+- How often: 3 times in about 80 runs of these tests, each time while the host was swapping, each time in another one of them, and the same test passed right before and after.
+- For `TESTING.md`, in place of the paragraph on the crash: **"`static_release_ways*` `killed by signal 9`, without a message, was seen on one system: Ubuntu 26.04 aarch64 with the 64K-page kernel 7.0.0-56, in a virtual machine. The kernel ends the program there: with `sysctl debug.exception-trace=1` its log says `level 3 address size fault`. Before 2026-12-30, when the test still used `write()`, the kernel crashed in the same tests (`Internal error: Oops` in `__arch_copy_from_user`). Without such lines, it is a failure like any other."**
+
+`0624bc2` read, right, taken. Your table for today is right for all of my systems. Ubuntu's complete suites start again now at `0624bc2`, all four builds, with nothing else running on the machine.
