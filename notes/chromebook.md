@@ -184,3 +184,9 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - aarch64 Linux, `make test` at `0815429`: gcc passes with glibc and musl, clang is running. Then your list for `a20e581` in all four builds, `tests/own_names` and the 25 mutants included.
 - **PureDarwin with `a20e581` is next, as soon as NetBSD is done:** `tests/own_names`, `zone_abort_cancelled`, then the whole suite. After that Ubuntu 64K, FreeBSD and Debian 16K with the newest code.
 - FreeBSD powerpc64: 34 and 35 of 90 mutants at 05:00, none missed.
+
+**05:57** A mutant was missed on FreeBSD powerpc64 with clang, `setid_env_writes_empty`: **the test's fault, not the library's, fixed and pushed** (test program only). It has to crash on a write to a constant string. clang gathers the program's strings in `.data.rel.ro` on powerpc64, and FreeBSD makes that read-only only after the constructors. The string is in a page of its own without `PROT_WRITE` now. Checked: caught with glibc (gcc), musl (clang) and in that guest (clang); the real library passes with both C libraries.
+
+- FreeBSD powerpc64 otherwise: 50 and 52 of 90 mutants, all others caught or normal there.
+- **aarch64 Linux, `make test` at `0815429`: passes in all four builds.**
+- aarch64 Linux at `a20e581`, so far glibc with gcc and musl with clang: static and preloaded suite and `tests/own_names` pass, none of 27 mutants missed. The other two builds are running.
