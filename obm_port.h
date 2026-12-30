@@ -729,6 +729,12 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 	    pthread_setcancelstate(s, o))
 #define pthread_atfork(p, a, c)	\
 	(obm_test_pthread_call("pthread_atfork"), pthread_atfork(p, a, c))
+/* these fail as they do in a sandbox that refuses them */
+#define pthread_kill(t, s)	\
+	(obm_test_pthread_call("pthread_kill") != 0 ? EPERM : \
+	    pthread_kill(t, s))
+#define kill(p, s)	\
+	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
 #else
 #define OBM_PTHREAD_SELF()	pthread_self()
 #endif
@@ -821,15 +827,17 @@ obm_abort(void)
 	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
 	 * not SIGABRT (cancel_during_error).  Such a thread signals the
 	 * process instead, and gives another thread time to take the
-	 * signal: abort() right away trapped first, now and then.
+	 * signal: abort() right away trapped first, now and then.  A sandbox
+	 * may refuse both: then nothing comes, and waiting would only let
+	 * the other threads go on after an error (OBM FIX #73).
 	 */
 	if (obm_threads_ready() && pthread_kill(pthread_self(), 0) != 0) {
 		struct timespec ts = { 0, 10 * 1000 * 1000 };
 		int i;
 
-		(void)kill(getpid(), SIGABRT);
-		for (i = 0; i < 100; i++)	/* at most a second */
-			(void)nanosleep(&ts, NULL);
+		if (kill(getpid(), SIGABRT) == 0)
+			for (i = 0; i < 100; i++)	/* a second at most */
+				(void)nanosleep(&ts, NULL);
 	}
 	abort();
 }

@@ -701,6 +701,10 @@ MUTANTS = [
     ('aligned_realloc_copies_canary', 'obsdmalloc.c',
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
+    ('abort_waits_in_vain', 'obm_port.h',
+     [('\t\tif (kill(getpid(), SIGABRT) == 0)\n',
+       '\t\tif (kill(getpid(), SIGABRT) == 0 || 1)\n')],
+     'static:static_abort_at_once', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
        '\tobm_tset(obm_in_error, in_error + 1);')],
@@ -1118,7 +1122,7 @@ ZONE_MUTANTS = [
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
     ('zone_abort_cancelled', 'obm_port.h',
-     [('\t\t(void)kill(getpid(), SIGABRT);\n', '\t\t;\n')],
+     [('\t\tif (kill(getpid(), SIGABRT) == 0)\n', '\t\tif (0)\n')],
      'runner:cancel_during_error', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',

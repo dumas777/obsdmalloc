@@ -1710,7 +1710,7 @@ obm_test_threads_late(int late)
 #endif
 }
 
-static const char *volatile obm_call_fn;
+static _Atomic(const char *) obm_call_fn;
 static void (*volatile obm_call_do)(void);
 static volatile int obm_call_fails;
 
@@ -1719,12 +1719,13 @@ obm_test_on_pthread_call(const char *fn, void (*f)(void), int fails)
 {
 	obm_call_do = f;
 	obm_call_fails = fails;
-	obm_call_fn = fn;
+	atomic_store(&obm_call_fn, fn);
 }
 
 int
 obm_test_pthread_call(const char *fn)
 {
+	const char *want;
 	int fails;
 
 	if (obm_self_setting_up || obm_self_late) {
@@ -1732,10 +1733,12 @@ obm_test_pthread_call(const char *fn)
 		    "set up\n", obm_progname(), fn);
 		abort();
 	}
-	if (obm_call_fn == NULL || strcmp(obm_call_fn, fn) != 0)
+	want = atomic_load(&obm_call_fn);	/* other threads clear it */
+	if (want == NULL || strcmp(want, fn) != 0)
 		return 0;
 	fails = obm_call_fails;
-	obm_call_fn = NULL;
+	if (!atomic_compare_exchange_strong(&obm_call_fn, &want, NULL))
+		return 0;		/* another thread's call was first */
 	if (obm_call_do != NULL)
 		obm_call_do();		/* may ask for another call */
 	return fails;

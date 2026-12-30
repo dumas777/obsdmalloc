@@ -2594,6 +2594,53 @@ t_cancel_during_error(void)
 	sleep(1);			/* not reached if the error aborted */
 }
 
+/*
+ * A sandbox may refuse to send signals (systemd's SystemCallFilter=~@process
+ * with an error number does).  The library then waited a second for a signal
+ * that never came, and the program's other threads went on after a detected
+ * error.  Three tries: the machine may be busy.
+ */
+static void
+kill_is_refused(void)
+{
+	obm_test_on_pthread_call("kill", NULL, 1);
+}
+
+static void
+t_static_abort_at_once(void)
+{
+	struct timespec t0, t1;
+	double ms, least = 1e9;
+	int i, status;
+	pid_t pid;
+	char *p;
+
+	for (i = 0; i < 3; i++) {
+		p = malloc(32);
+		CHECK(p != NULL && clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			obm_test_on_pthread_call("pthread_kill",
+			    kill_is_refused, 1);
+			free(p);
+			free(p);
+			_exit(1);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+		ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 +
+		    (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+		if (ms < least)
+			least = ms;
+		free(p);
+	}
+	if (least >= 1000)
+		fprintf(stderr, "it took %.0f ms at least\n", least);
+	CHECK(least < 1000);
+}
+
 /* C23 requires a valid alignment; 0 is not one. */
 static void
 t_free_aligned_sized_zero(void)
@@ -6641,6 +6688,26 @@ t_static_fork_not_wiped(void)
  * one of them may put the allocator in order, and the other waits until that
  * is done.  It took a pool that was then set up anew under it.
  */
+/*
+ * Wait until *flag is set, but no longer than ms.  By the clock: usleep(2000)
+ * takes 20 ms where the system's clock ticks 100 times a second (NetBSD).
+ */
+static void
+wait_for(atomic_int *flag, long ms)
+{
+	struct timespec t0, t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0)
+		return;
+	while (!atomic_load(flag)) {
+		usleep(2000);
+		if (clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
+		    (t.tv_sec - t0.tv_sec) * 1000L +
+		    (t.tv_nsec - t0.tv_nsec) / 1000000L >= ms)
+			break;
+	}
+}
+
 static atomic_int first_is_in, first_is_done, second_is_done;
 static uint32_t second_lost;
 static const char *first_waits_at;	/* the first thread, in its reset */
@@ -6649,12 +6716,9 @@ static unsigned int second_pool;
 static void
 first_is_there(void)
 {
-	int i;
-
 	atomic_store(&first_is_in, 1);
 	/* the second would take a moment to get into its pool */
-	for (i = 0; i < 100 && !atomic_load(&second_is_done); i++)
-		usleep(2000);
+	wait_for(&second_is_done, 500);
 	atomic_store(&first_is_in, 2);
 }
 
@@ -6664,6 +6728,7 @@ first_is_there(void)
  * see.  Such a child ends with ALLOCATED_STATUS, and the test tries another.
  */
 #define ALLOCATED_STATUS	78
+#define NOT_BETWEEN		76	/* fork() came back after the reset */
 #define ALLOCATED_TRIES		20
 #define ALLOCATED	"pthread_create() allocates here, so that the child is " \
 			"in order before another thread runs"
@@ -6690,8 +6755,7 @@ second_in_child(void *arg)
 	 * It never comes, or was here already, where pthread_create()
 	 * allocated: then the two do not meet.
 	 */
-	for (i = 0; i < 100 && !atomic_load(&first_is_in); i++)
-		usleep(2000);
+	wait_for(&first_is_in, 200);
 	if (atomic_load(&first_is_in) != 1)
 		_exit(ALLOCATED_STATUS);
 	obm_test_set_thread_pool(second_pool);
@@ -6702,9 +6766,7 @@ second_in_child(void *arg)
 	if (second_pool != 1)		/* the first one uses that */
 		obm_test_mark_busy(1);	/* at work in there */
 	atomic_store(&second_is_done, 1);
-	/* until the first has done all it does; not for a fixed time */
-	for (i = 0; i < 1000 && !atomic_load(&first_is_done); i++)
-		usleep(2000);
+	wait_for(&first_is_done, 5000);	/* it has done all it does */
 	if (second_pool != 1)
 		obm_test_mark_busy(0);
 	for (i = 0; p != NULL && i < 100; i++)
@@ -6820,11 +6882,8 @@ static int grandchild_status;
 static void
 wait_for_grandchild(void)
 {
-	int i;
-
 	atomic_store(&reset_goes_on, 1);
-	for (i = 0; i < 1000 && !atomic_load(&grandchild_done); i++)
-		usleep(2000);
+	wait_for(&grandchild_done, 2000);
 	atomic_store(&reset_goes_on, 2);
 }
 
@@ -6832,16 +6891,14 @@ static void *
 forks_meanwhile(void *arg)
 {
 	pid_t pid;
-	int i;
 
-	for (i = 0; i < 1000 && !atomic_load(&reset_goes_on); i++)
-		usleep(2000);
+	wait_for(&reset_goes_on, 2000);
 	pid = fork();
 	if (pid == 0) {
 		alarm(10);
 		obm_test_on_pthread_call(NULL, NULL, 0);
 		free(malloc(100));
-		_exit(atomic_load(&reset_goes_on) != 1 ? 78 :
+		_exit(atomic_load(&reset_goes_on) != 1 ? NOT_BETWEEN :
 		    obm_test_lost() == (uint32_t)1 << 1 ? 0 : 79);
 	}
 	if (pid < 0 || waitpid(pid, &grandchild_status, 0) != pid)
@@ -6852,6 +6909,42 @@ forks_meanwhile(void *arg)
 
 static pthread_t forking_thread;
 
+/*
+ * Start a thread in the new child, and have f called at that pthread call when
+ * the library's handler puts the child in order.  Not if pthread_create() or
+ * the new thread has allocated and so done that already: allocated_early.
+ */
+static pthread_t handler_thread;
+static int creating;
+static atomic_int allocated_early;
+static const char *then_at;
+static void (*then_do)(void);
+
+static void
+first_reset(void)
+{
+	if (!creating && pthread_equal(pthread_self(), handler_thread))
+		obm_test_on_pthread_call(then_at, then_do, 0);
+	else
+		atomic_store(&allocated_early, 1);
+}
+
+static void
+thread_then_reset(void *(*thread)(void *), const char *at, void (*f)(void))
+{
+	atfork_child_does = NULL;	/* not in a grandchild too */
+	handler_thread = pthread_self();
+	then_at = at;
+	then_do = f;
+	obm_test_on_pthread_call("pthread_sigmask", first_reset, 0);
+	creating = 1;
+	if (pthread_create(&forking_thread, NULL, thread, NULL) != 0)
+		_exit(3);
+	creating = 0;
+	if (atomic_load(&allocated_early))
+		_exit(ALLOCATED_STATUS);
+}
+
 static void
 early_child_forks(void)
 {
@@ -6859,10 +6952,8 @@ early_child_forks(void)
 	if (early_lost != 0)
 		return;
 	alarm(15);
-	if (pthread_create(&forking_thread, NULL, forks_meanwhile, NULL) != 0)
-		_exit(3);
-	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
-	    wait_for_grandchild, 0);
+	thread_then_reset(forks_meanwhile,
+	    "pthread_mutex_init(&arc4random_mtx)", wait_for_grandchild);
 }
 
 static void
@@ -6871,29 +6962,37 @@ t_static_fork_during_reset(void)
 	pthread_t t, again;
 	uintptr_t a[9];
 	pid_t pid;
-	int status;
+	int status, tries = 0;
 
 	free(malloc(10));
 	obm_test_sealed_areas(a);
 	if (a[7] == 0)
 		skip("the C library's arc4random is used");
-	/* its stack is used again in the child, without an allocation */
+	/*
+	 * Two stacks to use again without an allocation: the next thread here
+	 * takes one, and the child's thread the other.
+	 */
 	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, lives_a_moment, NULL) == 0);
 	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
 	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
 	while (!atomic_load(&pool_taken))
 		usleep(1000);
 	obm_test_set_thread_pool(2);
 	atfork_child_does = early_child_forks;
+again:
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		if (early_lost != 0)
 			_exit(77);	/* the library's handler was first */
+		if (atomic_load(&allocated_early))
+			_exit(ALLOCATED_STATUS);
 		pthread_join(forking_thread, NULL);
 		if (WIFEXITED(grandchild_status) &&
-		    WEXITSTATUS(grandchild_status) == 78)
-			_exit(78);
+		    WEXITSTATUS(grandchild_status) == NOT_BETWEEN)
+			_exit(NOT_BETWEEN);
 		if (grandchild_status != 0)
 			fprintf(stderr, "grandchild's status %#x: a pool in "
 			    "use at the first fork() counts as good\n",
@@ -6908,10 +7007,15 @@ t_static_fork_during_reset(void)
 		fprintf(stderr, "the library's fork handler runs first here\n");
 		leave_pool_taken(SKIP_STATUS);
 	}
-	if (WIFEXITED(status) && WEXITSTATUS(status) == 78) {
-		fprintf(stderr, "no fork() gets in between here: either it "
-		    "waits for the first one to end, or pthread_create() "
-		    "allocates\n");
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == NOT_BETWEEN) {
+		fprintf(stderr, "no fork() gets in between here: it waits "
+		    "until the first one has ended\n");
 		leave_pool_taken(SKIP_STATUS);
 	}
 	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
@@ -7191,10 +7295,7 @@ static atomic_int other_got_in, second_resets;
 static void *
 allocates_meanwhile(void *arg)
 {
-	int i;
-
-	for (i = 0; i < 1000 && !atomic_load(&reset_goes_on); i++)
-		usleep(2000);
+	wait_for(&reset_goes_on, 2000);
 	obm_test_set_thread_pool(3);
 	free(malloc(100));
 	atomic_store(&other_got_in, 1);
@@ -7210,13 +7311,10 @@ second_reset(void)
 static void
 gives_others_time(void)
 {
-	int i;
-
 	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
 	    second_reset, 0);
 	atomic_store(&reset_goes_on, 1);
-	for (i = 0; i < 1000 && !atomic_load(&other_got_in); i++)
-		usleep(2000);
+	wait_for(&other_got_in, 2000);
 }
 
 static void
@@ -7225,13 +7323,8 @@ early_child_not_wiped(void)
 	early_lost = obm_test_lost();
 	if (early_lost != 0)
 		return;
-	if (pthread_create(&forking_thread, NULL, allocates_meanwhile,
-	    NULL) != 0)
-		_exit(3);
-	if (obm_test_lost() != 0)
-		_exit(ALLOCATED_STATUS);
-	obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
-	    gives_others_time, 0);
+	thread_then_reset(allocates_meanwhile,
+	    "pthread_mutex_lock(&arc4random_mtx)", gives_others_time);
 }
 
 static void
@@ -7249,8 +7342,11 @@ t_static_fork_not_wiped_threads(void)
 	if (!obm_test_reservoir_wiped())
 		skip("this kernel cannot clear memory in fork children, and "
 		    "does not say that it can");
+	/* as in static_fork_during_reset */
 	CHECK(pthread_create(&again, NULL, lives_a_moment, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, lives_a_moment, NULL) == 0);
 	CHECK(pthread_join(again, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
 	CHECK(pthread_create(&t, NULL, takes_pool_1, NULL) == 0);
 	while (!atomic_load(&pool_taken))
 		usleep(1000);
@@ -7264,6 +7360,8 @@ again:
 		alarm(20);
 		if (early_lost != 0)
 			_exit(77);	/* the library's handler was first */
+		if (atomic_load(&allocated_early))
+			_exit(ALLOCATED_STATUS);
 		CHECK(atomic_load(&reset_goes_on));
 		pthread_join(forking_thread, NULL);
 		CHECK(atomic_load(&other_got_in));
@@ -8353,6 +8451,7 @@ static const struct test tests[] = {
 	    "bad pool index" },
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
+	{ "static_abort_at_once", t_static_abort_at_once, NULL, E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,
 	    "double free" },
 	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
