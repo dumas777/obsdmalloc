@@ -6802,18 +6802,21 @@ lives_a_moment(void *arg)
 static void
 two_threads_in_new_child(const char *waits_at, unsigned int pool)
 {
-	pthread_t t, two[2];
+	pthread_t t, some[3];
 	pid_t pid;
 	int i, status, tries = 0;
 
 	first_waits_at = waits_at;
 	second_pool = pool;
 	free(malloc(10));
-	/* their stacks are used again in the child, without an allocation */
-	for (i = 0; i < 2; i++)
-		CHECK(pthread_create(&two[i], NULL, lives_a_moment, NULL) == 0);
-	for (i = 0; i < 2; i++)
-		CHECK(pthread_join(two[i], NULL) == 0);
+	/*
+	 * Three stacks to use again without an allocation: the next thread
+	 * here takes one, and the child's two threads the others.
+	 */
+	for (i = 0; i < 3; i++)
+		CHECK(pthread_create(&some[i], NULL, lives_a_moment, NULL) == 0);
+	for (i = 0; i < 3; i++)
+		CHECK(pthread_join(some[i], NULL) == 0);
 	if (!obm_test_reservoir_wiped())
 		skip("this kernel cannot clear memory in fork children, which "
 		    "is how the library notices");
