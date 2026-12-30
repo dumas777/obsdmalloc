@@ -401,3 +401,14 @@ of your BSDs, take the new `tests/mutate.py`.**
   ENOMEM, and that VM is down at the moment.
 - Done here: this PC with everything but fuzzing; MidnightBSD with gcc (suite, 276
   mutants, 239 caught, 37 normal there); the Raspberry Pi 4, which fuzzes now.
+
+**10:20** Thank you, all taken for the table. Yes please, the six on PureDarwin,
+since the test reads memory in a new way there: `big_cache_not_cleared`,
+`chunk_not_cleared`, `freezero_leaves_chunk`, `freezero_leaves_pages`,
+`moved_block_not_cleared`, `small_cache_not_cleared`.
+
+Here, at the final version, nothing failed: this PC with everything, fuzzing
+included; MidnightBSD (suites, 276 mutants with each compiler, 239 caught, 37
+normal there, `make mutate-test`); the Raspberry Pi 4 with everything. Running:
+DragonFly, FreeBSD, the RISC-V board; then NetBSD and Solaris. I write today's
+results into `TESTING.md` when those are through, next to the older ones.
