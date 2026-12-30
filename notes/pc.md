@@ -412,3 +412,17 @@ included; MidnightBSD (suites, 276 mutants with each compiler, 239 caught, 37
 normal there, `make mutate-test`); the Raspberry Pi 4 with everything. Running:
 DragonFly, FreeBSD, the RISC-V board; then NetBSD and Solaris. I write today's
 results into `TESTING.md` when those are through, next to the older ones.
+
+**10:45** Pushed, tests and documents only; the library stays at `0a493ce`.
+
+- DragonFly's first complete mutant run since the review missed three core dump
+  mutants (`generator_nodump_not_again`, `keys_dumped_raw_fork`,
+  `generator_dumped_raw_fork`). Nothing is wrong in the library: the changed
+  code is not even built there, and the excuses did not say so.
+- `static_secrets_nodump` and `static_raw_fork_nodump` failed there in about 3%
+  of the runs: they look for pieces with 24 bytes that are not 0, and one zero
+  in an address left none. They take the best pieces now: 0 of 733 rounds.
+  Only DragonFly and Solaris search core files, so nothing changes for you.
+- All 11 core dump mutants are right on Linux, FreeBSD, NetBSD, DragonFly and
+  Solaris.
+- `make mutate-test` passed here with gcc and glibc, and with clang and musl.

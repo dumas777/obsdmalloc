@@ -1531,8 +1531,13 @@ NORMAL = {
     'conceal_new_records_not_again': ('unreached', NODUMP_WITNESS,
         NODUMP_REASON),
     'conceal_walk_unchecked': ('notest', None, NODUMP_REASON),
-    'keys_dumped_raw_fork': ('notest', None, NODUMP_REASON),
-    'generator_dumped_raw_fork': ('notest', None, NODUMP_REASON),
+    'keys_dumped_raw_fork': ('unreached',
+        [('\t\t\tobm_nodump_again(1);\n', '\t\t\tabort();\n')],
+        NODUMP_REASON + ', or its test was skipped'),
+    'generator_dumped_raw_fork': ('unreached',
+        [(GENERATOR_NOTICED + '\t\t_rs_nodump_again();\n',
+          GENERATOR_NOTICED + '#if OBM_NODUMP_AGAIN\n\t\tabort();\n#endif\n')],
+        NODUMP_REASON + ', or its test was skipped'),
     'generator_nodump_not_again': ('unreached',
         [(GENERATOR_FORKED + '\t\t_rs_nodump_again();\n', GENERATOR_FORKED +
           '#if OBM_NODUMP_AGAIN\n\t\tif (rs_wipeonfork)\n\t\t\tabort();\n'

@@ -5140,25 +5140,42 @@ fill_secrets(void)
 			_exit(1);
 }
 
+/* 32 bytes of what fill_secrets() wrote; how many are not 0 */
+static int
+secret_part(unsigned char *part, off_t at)
+{
+	int j, k = 0;
+
+	CHECK(pread(secrets_fd, part, 32, at) == 32);
+	for (j = 0; j < 32; j++)
+		k += part[j] != 0;
+	return k;
+}
+
 static void
 look_secrets(const unsigned char *core, size_t len)
 {
 	unsigned char part[32];
 	size_t at, j;
 	off_t off = 0;
-	int i, k, parts, found;
+	int i, k, parts, found, most, min;
 
 	CHECK(core_has_mark(core, len, 0));
 	for (i = 0; i < SECRET_AREAS; i++) {
-		parts = found = 0;
-		/* a few parts of each that are not mostly zeros */
+		parts = found = most = 0;
+		for (at = 0; at + 32 <= secret_areas[i].len; at += 32)
+			if ((k = secret_part(part, off + (off_t)at)) > most)
+				most = k;
+		/*
+		 * A few parts of each that are not mostly zeros.  Now and then
+		 * none has as many other bytes as usual, since a byte of a key
+		 * or an address may be 0, too: then those that have the most.
+		 */
+		CHECK(secret_areas[i].len == 0 || most >= 8);
+		min = most < secret_areas[i].min ? most : secret_areas[i].min;
 		for (at = 0; at + 32 <= secret_areas[i].len && parts < 4;
 		    at += 32) {
-			CHECK(pread(secrets_fd, part, 32, off + (off_t)at) ==
-			    32);
-			for (j = 0, k = 0; j < 32; j++)
-				k += part[j] != 0;
-			if (k < secret_areas[i].min)
+			if (secret_part(part, off + (off_t)at) < min)
 				continue;
 			parts++;
 			for (j = 0; j + 32 <= len; j++)
