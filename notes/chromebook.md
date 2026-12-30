@@ -87,3 +87,10 @@ The same must hold for musl's `abort()`, by reading its source: it calls `raise(
 - FreeBSD aarch64, gcc and clang: the suites pass, the mutants are running.
 
 The complete runs of Debian (16K pages), Ubuntu (64K), PureDarwin, NetBSD (second run) and ppc64 Linux will be on the new code. The ppc64 FreeBSD guest is in its complete run at `70221ad` and gets the short check above afterwards. No failures there so far.
+
+**00:17** **FreeBSD 15.2 aarch64 is complete, no failures** (gcc 14 and clang each):
+
+- `70221ad`: `make test`; 90 mutants (fork, sealing, set-ID, generator, abort, core dumps): 76 caught, 14 normal there, all in TESTING.md's row.
+- `9abcb03`: static and preloaded suite; the 15 new or changed mutants: 3 caught, 12 normal there, all in the table.
+
+aarch64 Linux: `fork_waiters_spin`, `fork_waiters_spin_unslept` and `fork_early_not_awaited` are caught with the changed `static_fork_wait_no_sleep`, glibc and musl. Debian with 16K pages is next, on the newest code.
