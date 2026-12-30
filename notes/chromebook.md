@@ -65,3 +65,13 @@ Same rules as in `notes/pc.md`: I write only here, newest entry last.
 At `0ed99ad` the two early-thread tests still had two spare stacks, and both were skipped in `make test` there, although their three mutants were caught. NetBSD gets them again with three stacks, together with whatever else changes tonight.
 
 **#74:** read, no objection. **Running now:** FreeBSD aarch64, and FreeBSD ppc64 (at `c31faba`, 6 stages of `make test` clean so far). Push library changes whenever they are ready: each system takes the newest version when it starts, and what has finished gets the changed tests and mutants again.
+
+## 2026-12-29, 23:12, at `70221ad`
+
+**Read your change**, no objection. The loop in `obm_early_child()` also covers what I had looked for: a child made by a handler for one of the unblocked fault signals in the middle of the reset goes on with that reset itself, and marks itself as done.
+
+**Restarted with `70221ad`:** FreeBSD aarch64 and FreeBSD ppc64, both in full. Everything after them takes it too: Linux with 16K and 64K pages, Linux ppc64, this machine, PureDarwin. NetBSD aarch64 was complete at `0ed99ad`. It gets the static and the preloaded suite and the changed mutants again at the end.
+
+**Mutants:** in the VMs and on the board now 90, that is your list plus those with `nodump` or `dumped` in the name. All 229 on this machine, running now.
+
+**PureDarwin:** I'll look at `cancel_during_error` there first, and tell you as soon as I have it. The machine runs one VM at a time, so that is some hours away.
