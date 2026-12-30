@@ -88,13 +88,13 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | NetBSD | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
 | DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants |
 | Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion`, `generator_nodump_not_again`, the three set-ID mutants, nearly all early-fork mutants |
-| illumos | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `recursion` |
+| illumos | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `recursion` (sometimes caught), the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants, `fork_takes_init_lock`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
+| GNU/Hurd | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory`, `malloc0_lost_keeps_memory`, the nine core dump mutants, nearly all early-fork mutants |
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
-The table does not repeat the mutants of this list, most of which only one or two systems can catch. They and the three groups at its end are new since 2026-12-29. illumos and GNU/Hurd had their last complete run before that: expect about the same there as on their nearest relative.
+The table does not repeat the mutants of this list, most of which only one or two systems can catch. They and the three groups at its end are new since 2026-12-29.
 
 - `raw_fork_error_to_parent` shows only where the C library's `pthread_kill()` takes a thread ID that it remembers, also in a child made by a bare `clone(2)`: with musl.
 - `raw_fork_error_unsent` is its counterpart, and shows only where `pthread_kill()` does nothing in such a child and reports success: FreeBSD.
@@ -103,12 +103,12 @@ The table does not repeat the mutants of this list, most of which only one or tw
 - `message_sigpipe_to_all` needs one that sends `SIGPIPE` to the whole process: NetBSD. `message_send_waits` needs one where `send()` with `MSG_DONTWAIT` alone waits: NetBSD again.
 - `message_waits_poll_error` needs a `poll()` that reports an error for a full socket: Linux. `sigtimedwait_missing_ignored` needs a `sigtimedwait()`: all but Darwin and OpenBSD. `abort_from_outside_kept` and `signals_forgotten_by_ignoring` need one that really takes the signal away (not GNU/Hurd's), and a system that keeps a signal for the process and the same one for the thread apart: not DragonFly BSD, which delivers them as one. `ignored_signal_kept` is the other way round: only GNU/Hurd keeps an ignored signal waiting until it is let in.
 - `message_sigpipe_waits` needs a `poll()` that does not say `POLLHUP` for a pipe that nobody reads: Linux.
-- `poll_by_name` and `send_by_name` need a system that has numbers for these calls. All systems tested so far have them.
-- `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' cuts it to 127 bytes.
+- `poll_by_name` and `send_by_name` need a system that has numbers for these calls. GNU/Hurd has none, Solaris and illumos have none for `send()`.
+- `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' and illumos' cut it to 127 bytes.
 - `abort_signals_only`, `abort_trap_caught` and `abort_refused_waits_pid1` need a program that is process 1 of a container, where Linux ignores even `SIGKILL` from the process itself. Their tests are skipped where the system has no such thing, or does not let a user make one (some sandboxes, and inside a `chroot`).
 - **The three set-ID mutants** are `setid_stale_errno`, `setid_errno_changed` and `at_secure_missing`. They change how the library asks `getauxval()` whether a program runs with somebody else's rights. Where the C library has `issetugid()` (musl, the BSDs, Solaris), it asks that instead.
 - **The nine core dump mutants** are `nodump_not_again`, `conceal_nodump_not_again`, `conceal_table_not_again`, `conceal_info_not_again`, `conceal_new_records_not_again`, `conceal_walk_unchecked`, `generator_nodump_not_again`, `keys_dumped_raw_fork` and `generator_dumped_raw_fork`. A fork child asks again that secrets stay out of core dumps, which only a system needs that forgets it at a `fork()`: Solaris. (Linux catches them through a test that takes the marks away. Solaris misses `generator_nodump_not_again`: its kernel cannot clear memory in fork children, and there the generator is marked again at its first use too.)
-- **The early-fork mutants** are those whose names start with `fork_early_` or `raw_fork_`, and `fork_child_reset_twice`, `fork_child_trusts_wipe`, `fork_busy_cleared_early`, `fork_word_cleared`, `fork_waiters_spin`, `fork_waiters_spin_unslept`, `fork_handler_signals_open`, `fork_signals_stay_blocked` and `fork_faults_blocked`. They are about a child that allocates before the library's own `fork()` handler has run in it. That cannot happen where this handler always comes first (FreeBSD), and much of it cannot be tried where the kernel does not clear memory in fork children (Solaris), or where the C library allows no second `fork()` meanwhile (NetBSD, Solaris, Darwin).
+- **The early-fork mutants** are those whose names start with `fork_early_` or `raw_fork_`, and `fork_child_reset_twice`, `fork_child_trusts_wipe`, `fork_busy_cleared_early`, `fork_word_cleared`, `fork_waiters_spin`, `fork_waiters_spin_unslept`, `fork_handler_signals_open`, `fork_signals_stay_blocked` and `fork_faults_blocked`. They are about a child that allocates before the library's own `fork()` handler has run in it. That cannot happen where this handler always comes first (FreeBSD), and much of it cannot be tried where the kernel does not clear memory in fork children (Solaris), where the C library allows no second `fork()` meanwhile (NetBSD, Solaris, Darwin), or where a child made past its `fork()` crashes (illumos).
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 
@@ -183,9 +183,11 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
+| illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 (gcc), clang running | to come |
+| GNU/Hurd: Debian, x86_64 | 289 tests | all 276: 215 / 61 | to come |
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
-"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. OpenIndiana and GNU/Hurd are still running. OmniOS and ppc64le have not had a complete run with these fixes yet.
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. OmniOS is still running. ppc64le has not had a complete run with these fixes yet.
 
 ### Until 2026-12-29
 
