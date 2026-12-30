@@ -89,8 +89,9 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
-One mutant and three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd, Darwin) had their last complete run before that. Expect about the same there as on their nearest relative:
+Two mutants and three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd, Darwin) had their last complete run before that. Expect about the same there as on their nearest relative:
 
+- `raw_fork_error_to_parent` shows only where the C library's `pthread_kill()` takes a thread ID that it remembers, also in a child made by a bare `clone(2)`: with musl.
 - `abort_signals_only` needs a program that is process 1 of a container, where Linux ignores even `SIGKILL` from the process itself. Its test is skipped where the system has no such thing, or does not let a user make one (some sandboxes, and inside a `chroot`).
 - **The three set-ID mutants** are `setid_stale_errno`, `setid_errno_changed` and `at_secure_missing`. They change how the library asks `getauxval()` whether a program runs with somebody else's rights. Where the C library has `issetugid()` (musl, the BSDs, Solaris), it asks that instead.
 - **The nine core dump mutants** are `nodump_not_again`, `conceal_nodump_not_again`, `conceal_table_not_again`, `conceal_info_not_again`, `conceal_new_records_not_again`, `conceal_walk_unchecked`, `generator_nodump_not_again`, `keys_dumped_raw_fork` and `generator_dumped_raw_fork`. A fork child asks again that secrets stay out of core dumps, which only a system needs that forgets it at a `fork()`: Solaris. (Linux catches them through a test that takes the marks away. Solaris misses `generator_nodump_not_again`: its kernel cannot clear memory in fork children, and there the generator is marked again at its first use too.)

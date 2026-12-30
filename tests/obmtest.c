@@ -2891,6 +2891,40 @@ t_error_ends_pid1(void)
 }
 #endif
 
+#ifdef HAVE_RAW_FORK
+/*
+ * An error in a child made past the C library's fork() ends that child, not its
+ * parent.  musl's raise(), pthread_kill() and abort() signal the thread ID that
+ * the library remembers, which there is one of the parent's.
+ */
+static void
+t_raw_fork_error_spares_parent(void)
+{
+	pid_t parent, child;
+	int status;
+
+	free(malloc(1));
+	parent = fork();
+	CHECK(parent >= 0);
+	if (parent == 0) {
+		child = raw_fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			makes_error();
+			_exit(3);
+		}
+		CHECK(waitpid(child, &status, 0) == child);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+		_exit(0);
+	}
+	CHECK(waitpid(parent, &status, 0) == parent);
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "the parent was ended by signal %d\n",
+		    WTERMSIG(status));
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 static void
 t_static_random_error_ends(void)
 {
@@ -2926,10 +2960,10 @@ t_static_abort_at_once(void)
 		if (pid == 0) {
 			/* ESRCH: Darwin, the one case for a signal to all */
 			if (i < 3)
-				obm_test_on_pthread_call("pthread_kill",
+				obm_test_on_pthread_call("obm_raise",
 				    kill_is_refused, ESRCH);
 			else
-				obm_test_on_pthread_call("pthread_kill",
+				obm_test_on_pthread_call("obm_raise",
 				    NULL, EPERM);
 			signal(SIGABRT, returns_from_signal);
 			free(p);
@@ -2971,7 +3005,7 @@ now_wait_for_kill(void)
 static void
 refuse_the_signal_too(void)
 {
-	obm_test_on_pthread_call("pthread_kill", now_wait_for_kill, EPERM);
+	obm_test_on_pthread_call("obm_raise", now_wait_for_kill, EPERM);
 }
 
 static void
@@ -2985,7 +3019,7 @@ t_static_abort_refused(void)
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
-		obm_test_on_pthread_call("pthread_kill",
+		obm_test_on_pthread_call("obm_raise",
 		    refuse_the_signal_too, EPERM);
 		free(p);
 		free(p);
@@ -9350,6 +9384,10 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "static_random_error_ends", t_static_random_error_ends, NULL, E_OK,
 	    NULL },
+#ifdef HAVE_RAW_FORK
+	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
+	    E_OK, NULL },
+#endif
 #ifdef CLONE_NEWPID
 	{ "error_ends_pid1",	t_error_ends_pid1,	NULL,	E_OK, NULL },
 #endif

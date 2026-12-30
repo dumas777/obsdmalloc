@@ -744,15 +744,7 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 	    pthread_setcancelstate(s, o))
 #define pthread_atfork(p, a, c)	\
 	(obm_test_pthread_call("pthread_atfork"), pthread_atfork(p, a, c))
-/* these fail as they do in a sandbox that refuses them, or with any error */
-static inline int
-obm_test_pthread_kill(pthread_t t, int sig)
-{
-	int r = obm_test_pthread_call("pthread_kill");
-
-	return r != 0 ? r : pthread_kill(t, sig);
-}
-#define pthread_kill(t, s)	obm_test_pthread_kill(t, s)
+/* this fails as it does in a sandbox that refuses it; so does obm_raise() */
 #define kill(p, s)	\
 	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
 /* refused as well, every time, once obm_test_no_sleep() was called */
@@ -862,6 +854,29 @@ obm_stderr_stuck(void)
 	return 1;
 }
 
+/*
+ * Signal this thread; returns an error number.  Not with pthread_kill() where
+ * the system can do it by thread ID: musl's uses the ID that it remembers, and
+ * in a child made past its fork() (a bare clone(2)) that is one of the parent's
+ * threads.  An error in the child ended the parent.
+ */
+static inline int
+obm_raise(int sig)
+{
+#if defined(OBM_TEST_HOOKS)
+	int r = obm_test_pthread_call("obm_raise");
+
+	if (r != 0)
+		return r;
+#endif
+#if defined(SYS_tgkill) && defined(SYS_gettid)
+	return syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid),
+	    sig) == 0 ? 0 : errno;
+#else
+	return pthread_kill(pthread_self(), sig);
+#endif
+}
+
 OBM_THREAD_VAR(int, obm_ending);	/* this thread is in obm_abort() */
 
 /*
@@ -896,7 +911,7 @@ obm_abort(void)
 	 * the first with another one, or both, and then waiting would only
 	 * let the other threads go on after an error (OBM FIX #73).
 	 */
-	if (pthread_kill(pthread_self(), 0) == ESRCH &&
+	if (obm_raise(0) == ESRCH &&
 	    kill(getpid(), SIGABRT) == 0) {
 		struct timespec ts = { 0, 10 * 1000 * 1000 };
 
@@ -917,7 +932,7 @@ obm_abort(void)
 		if (i == 1)	/* ignored, or the handler returned */
 			(void)sigaction(SIGABRT, &dfl, NULL);
 		(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);
-		if (pthread_kill(pthread_self(), SIGABRT) != 0)
+		if (obm_raise(SIGABRT) != 0)
 			(void)kill(getpid(), SIGABRT);
 	}
 	/*

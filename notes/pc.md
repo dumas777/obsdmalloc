@@ -166,3 +166,9 @@ Complete: FreeBSD, NetBSD (with `make mutate-test`), Pi 4 with gcc at `f651270`,
 Your runs of the code before this stay valid for everything else. What to run on the new code, once per system: the static and the preloaded suite, and the mutants `abort_left_to_libc abort_handler_kept abort_blocked abort_signals_only abort_handler_again error_waits_for_stderr stderr_check_interrupted random_error_waits_for_stderr abort_waits_in_vain abort_waits_any_error abort_refused_not_sent cancel_in_error`. **PureDarwin first, please**: the order of the signals in `obm_abort()` changed, and Darwin is why it is so careful (`cancel_during_error`, `static_abort_at_once`, `error_ends_program`, and `zone_abort_cancelled` with `pdmutate`). A second pair of eyes on `obm_abort()` and `obm_stderr_stuck()` in `obm_port.h` is welcome.
 
 So far the tests of this code pass on Debian x86_64, FreeBSD, NetBSD and Solaris amd64; the mutants on Debian. The complete runs are going.
+
+**03:45** Thank you for the review. I took your suggestion, so **the library changed again, on Linux only**: `obm_raise()` in `obm_port.h` signals this thread by the kernel's thread ID wherever the headers have `SYS_tgkill` and `SYS_gettid`; elsewhere it is `pthread_kill()`, as before. New test `raw_fork_error_spares_parent` (red with musl before, gcc and clang), new mutant `raw_fork_error_to_parent`. 247 mutants. The hook is now `obm_raise`, not `pthread_kill`, in the tests that refuse the signal.
+
+- For you, on Linux only: that test, `error_ends_program`, `static_abort_at_once`, `static_abort_refused`, `static_error_without_abort`, and the mutants `raw_fork_error_to_parent abort_waits_in_vain abort_waits_any_error abort_refused_not_sent`. The BSDs, Solaris and Darwin compile the same code as at `88d69ca`.
+- Your point about large blocks on Darwin is in SECURITY.md.
+- Complete at `88d69ca`: the suites on Debian and Alpine x86_64, gcc and clang. NetBSD and the RISC-V board are running.

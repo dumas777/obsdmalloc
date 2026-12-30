@@ -96,7 +96,7 @@ Another new instance then reviewed the finished `fork()` code: what each thread 
 | 19 | Low | Such a child, made while malloc took a new seed, could draw the same random bytes as its parent. In v0.1.0 too, by reading. | OBM 75, test `static_raw_fork_random` |
 | 20 | Low | The fix OBM 73 did not cover a sandbox that refuses signals to threads only, if the program catches, ignores or blocks `SIGABRT`. | OBM 73 extended, test `static_abort_at_once` |
 | 21 | Informational | A child made with a bare `clone(2)` needs one more system call at its first allocation, which a sandbox may not allow. | Documented |
-| 22 | Informational | With musl, an error in a child made with a bare `clone(2)` ends the parent too, as any `abort()` there does. In v0.1.0 too. | Documented |
+| 22 | Informational | With musl, an error in a child made with a bare `clone(2)` ends the parent too, as any `abort()` there does. In v0.1.0 too. | Documented at first. Solved with OBM 76, test `raw_fork_error_spares_parent` |
 
 It also noted that threads which wait for a new child to be put in order only yielded the CPU. With a higher real-time priority than the thread that does the work, on the same CPU, they would never have let it go on. They now sleep after a moment.
 

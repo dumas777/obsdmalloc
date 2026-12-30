@@ -715,12 +715,12 @@ MUTANTS = [
        '\t    (kill(getpid(), SIGABRT) == 0 || 1)) {\n')],
      'static:static_abort_at_once', []),
     ('abort_waits_any_error', 'obm_port.h',
-     [('\tif (pthread_kill(pthread_self(), 0) == ESRCH &&\n',
-       '\tif (pthread_kill(pthread_self(), 0) != 0 &&\n')],
+     [('\tif (obm_raise(0) == ESRCH &&\n',
+       '\tif (obm_raise(0) != 0 &&\n')],
      'static:static_abort_at_once', []),
     ('abort_refused_not_sent', 'obm_port.h',
-     [('\t\tif (pthread_kill(pthread_self(), SIGABRT) != 0)\n\t\t\t(void)kill(',
-       '\t\tif (pthread_kill(pthread_self(), SIGABRT) == ESRCH)\n\t\t\t(void)kill(')],
+     [('\t\tif (obm_raise(SIGABRT) != 0)\n\t\t\t(void)kill(',
+       '\t\tif (obm_raise(SIGABRT) == ESRCH)\n\t\t\t(void)kill(')],
      'static:static_abort_refused', []),
     # the C library's abort() may wait for stdio, for good
     ('abort_left_to_libc', 'obm_port.h',
@@ -736,6 +736,10 @@ MUTANTS = [
      [('\t(void)kill(getpid(), SIGKILL);\n\tabort();\n',
        '\t(void)kill(getpid(), SIGKILL);\n\tfor (;;)\n\t\t(void)pause();\n')],
      'static:error_ends_pid1', []),
+    # musl: an error in a bare clone(2)'s child ends its parent
+    ('raw_fork_error_to_parent', 'obm_port.h',
+     [('#if defined(SYS_tgkill) && defined(SYS_gettid)\n', '#if 0\n')],
+     'static:raw_fork_error_spares_parent', []),
     # an error in the program's SIGABRT handler: until the stack runs out
     ('abort_handler_again', 'obm_port.h',
      [('\tfor (i = again; i < 2; i++) {\n',
@@ -1234,8 +1238,8 @@ ZONE_MUTANTS = [
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
     ('zone_abort_cancelled', 'obm_port.h',
-     [('\tif (pthread_kill(pthread_self(), 0) == ESRCH &&\n',
-       '\tif (0 && pthread_kill(pthread_self(), 0) == ESRCH &&\n')],
+     [('\tif (obm_raise(0) == ESRCH &&\n',
+       '\tif (0 && obm_raise(0) == ESRCH &&\n')],
      'runner:cancel_during_error', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
@@ -1327,6 +1331,10 @@ NORMAL = {
         'the kernel cannot wipe memory in fork children, so there is '
         'nothing to trust'),
     'abort_signals_only': ('notest', None, 'see its test'),
+    'raw_fork_error_to_parent': ('probe',
+        lambda: raise_knows_children(),
+        'the C library signals the right thread in a child that it did not '
+        'make itself, or the system cannot signal by thread ID'),
     'fork_takes_init_lock': ('notest', None, 'see its test'),
     'fork_early_child_waits': ('notest', None, 'see its test'),
     'fork_early_all_reset': ('notest', None, 'see its test'),
@@ -1489,6 +1497,33 @@ main(void)
 
 def no_mseal():
     return probe('probe_mseal', MSEAL_C) == 0
+
+
+RAISE_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+#if defined(SYS_tgkill) && defined(SYS_gettid) && defined(SYS_clone)
+	int status;
+	pid_t pid = (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+	if (pid == 0) {
+		pthread_kill(pthread_self(), SIGTERM);	/* musl: the parent */
+		_exit(1);
+	}
+	return waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status);
+#else
+	return 0;		/* the library uses pthread_kill() itself */
+#endif
+}
+'''
+
+
+def raise_knows_children():
+    return probe('probe_raise', RAISE_C) == 0
 
 
 def early_abort_exits():
