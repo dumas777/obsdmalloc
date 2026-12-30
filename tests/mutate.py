@@ -672,7 +672,7 @@ MUTANTS = [
      'static:static_release_ways', []),
     ('conceal_not_cleared', 'obsdmalloc.c',
      [('\tif (pool->mmap_flag)\n\t\tclear = 1;\n', '')],
-     'static:static_release_ways', []),
+     'static:static_munmap_fails', []),
     ('freezero_leaves_chunk', 'obsdmalloc.c',
      [('\t\tif (clear && sz > 0)\t\t\t/* OBM FIX (#72) */\n'
        '\t\t\tobm_explicit_bzero(p, sz);\n', '\t\tif (clear && argsz > 0)\n'
@@ -1204,6 +1204,8 @@ NORMAL = {
     'fork_signals_stay_blocked': ('unreached', RAW_CHILD_WITNESS,
         RAW_CHILD_REASON),
     'fork_busy_cleared_early': ('notest', None, 'see its test'),
+    'fork_handler_signals_open': ('notest', None, 'see its test'),
+    'fork_faults_blocked': ('notest', None, 'see its test'),
     'fork_word_cleared': ('notest', None, 'see its test'),
     'raw_fork_child_waits': ('notest', None, 'see its test'),
     'fork_child_reset_twice': ('notest', None, 'see its test'),

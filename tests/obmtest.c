@@ -4951,7 +4951,7 @@ t_static_munmap_fails(void)
 	 * itself (Linux: if locked; Solaris, which lets only root lock
 	 * memory: if shared).
 	 */
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 3; k++) {
 		p = malloc_conceal(3 * pg);
 		CHECK(p != NULL);
 		(void)mlock(p, 1);
@@ -4966,13 +4966,17 @@ t_static_munmap_fails(void)
 		}
 		close(fd[0]);
 		/* all of the block, even if told to clear less: OBM FIX (#50) */
-		freezero(p, k == 0 ? 3 * pg : 10);
+		if (k < 2)
+			freezero(p, k == 0 ? 3 * pg : 10);
+		else
+			free(p);
 		for (i = 0; i < 3 * pg; i++)
 			if (((volatile unsigned char *)p)[i] != 0)
 				break;
 		if (i < 3 * pg)
-			fprintf(stderr, "byte %zu is still there after "
-			    "freezero(p, %zu)\n", i, k == 0 ? 3 * pg : 10);
+			fprintf(stderr, "byte %zu is still there after %s\n",
+			    i, k == 0 ? "freezero() of all of it" : k == 1 ?
+			    "freezero() of 10 bytes" : "free()");
 		CHECK(i == 3 * pg);
 		close(fd[1]);
 		CHECK(waitpid(child, &r, 0) == child && r == 0);
@@ -6269,7 +6273,7 @@ handler_forks(int sig)
  * fork_handler_control, which is next to this program or in tests/.
  */
 static int
-fork_itself_hangs(void)
+fork_control(char *arg)
 {
 	static const char name[] = "fork_handler_control";
 	const char *slash = strrchr(progpath, '/');
@@ -6286,13 +6290,30 @@ fork_itself_hangs(void)
 	if (pid == 0) {
 		unsetenv("LD_PRELOAD");
 		unsetenv("DYLD_INSERT_LIBRARIES");
-		execl(path, path, (char *)NULL);
+		execl(path, path, arg, (char *)NULL);
 		_exit(127);
 	}
 	CHECK(waitpid(pid, &status, 0) == pid);
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
 		fprintf(stderr, "cannot run %s\n", path);
+	return status;
+}
+
+static int
+fork_itself_hangs(void)
+{
+	int status = fork_control(NULL);
+
 	return WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM;
+}
+
+static int
+fork_itself_refuses(void)
+{
+	static char arg[] = "direct";
+	int status = fork_control(arg);
+
+	return WIFEXITED(status) && WEXITSTATUS(status) == 3;
 }
 
 static void
@@ -6328,6 +6349,8 @@ forks_in_handlers(void)
 	}
 }
 
+#define REFUSED_STATUS	80	/* all is well, but the inner fork() failed */
+
 static void
 may_hang(void (*test)(void))
 {
@@ -6349,6 +6372,9 @@ may_hang(void (*test)(void))
 	    fork_itself_hangs())
 		skip("fork() while a handler of another fork() runs hangs here "
 		    "with the system's malloc too");
+	if (WIFEXITED(status) && WEXITSTATUS(status) == REFUSED_STATUS &&
+	    fork_itself_refuses())
+		skip("the C library refuses fork() in a fork handler here");
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
@@ -6434,7 +6460,7 @@ t_fork_handlers_signals(void)
 }
 
 /* A fork handler that forks itself: it waited for the outer fork()'s lock. */
-static volatile sig_atomic_t inner_forks;
+static volatile sig_atomic_t inner_forks, inner_refused;
 
 static void
 forks_once(void)
@@ -6448,6 +6474,8 @@ forks_once(void)
 		free(malloc(100));
 		_exit(0);
 	}
+	if (pid < 0)
+		inner_refused = 1;
 	if (pid > 0 && waitpid(pid, &status, 0) == pid && status == 0)
 		inner_forks++;
 }
@@ -6468,11 +6496,14 @@ forks_in_fork_handlers(void)
 		CHECK(pid >= 0);
 		free(malloc(100));
 		if (pid == 0)
-			_exit(failures != 0 || (i == 2 && inner_forks != 1));
+			_exit(failures != 0 || (i == 2 && inner_forks != 1 &&
+			    !inner_refused));
 		CHECK(waitpid(pid, &status, 0) == pid);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-		CHECK(i == 2 || inner_forks == 1);
+		CHECK(i == 2 || inner_forks == 1 || inner_refused);
 	}
+	if (inner_refused && failures == 0)
+		_exit(REFUSED_STATUS);
 }
 
 /*
@@ -6624,9 +6655,21 @@ first_is_there(void)
 		usleep(2000);
 }
 
+/*
+ * pthread_create() may allocate in the child, always or (NetBSD) now and then:
+ * then the child is in order before a new thread runs, and there is nothing to
+ * see.  Such a child ends with ALLOCATED_STATUS, and the test tries another.
+ */
+#define ALLOCATED_STATUS	78
+#define ALLOCATED_TRIES		20
+#define ALLOCATED	"pthread_create() allocates here, so that the child is " \
+			"in order before another thread runs"
+
 static void *
 first_in_child(void *arg)
 {
+	if (obm_test_lost() != 0)
+		_exit(ALLOCATED_STATUS);
 	obm_test_set_thread_pool(1);
 	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
 	    first_is_there, 0);
@@ -6690,7 +6733,7 @@ t_static_fork_early_threads(void)
 {
 	pthread_t t, two[2];
 	pid_t pid;
-	int i, status;
+	int i, status, tries = 0;
 
 	free(malloc(10));
 	/* their stacks are used again in the child, without an allocation */
@@ -6706,6 +6749,7 @@ t_static_fork_early_threads(void)
 		usleep(1000);
 	obm_test_set_thread_pool(2);
 	atfork_child_does = early_child_threads;
+again:
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
@@ -6722,6 +6766,12 @@ t_static_fork_early_threads(void)
 	}
 	alarm(20);
 	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
 		fprintf(stderr, "the library's fork handler runs first here\n");
 		leave_pool_taken(SKIP_STATUS);
@@ -6747,6 +6797,7 @@ wait_for_grandchild(void)
 	atomic_store(&reset_goes_on, 1);
 	for (i = 0; i < 1000 && !atomic_load(&grandchild_done); i++)
 		usleep(2000);
+	atomic_store(&reset_goes_on, 2);
 }
 
 static void *
@@ -6762,7 +6813,7 @@ forks_meanwhile(void *arg)
 		alarm(10);
 		obm_test_on_pthread_call(NULL, NULL, 0);
 		free(malloc(100));
-		_exit(!atomic_load(&reset_goes_on) ? 78 :
+		_exit(atomic_load(&reset_goes_on) != 1 ? 78 :
 		    obm_test_lost() == (uint32_t)1 << 1 ? 0 : 79);
 	}
 	if (pid < 0 || waitpid(pid, &grandchild_status, 0) != pid)
@@ -6779,7 +6830,7 @@ early_child_forks(void)
 	early_lost = obm_test_lost();
 	if (early_lost != 0)
 		return;
-	alarm(20);
+	alarm(15);
 	if (pthread_create(&forking_thread, NULL, forks_meanwhile, NULL) != 0)
 		_exit(3);
 	obm_test_on_pthread_call("pthread_mutex_init(&arc4random_mtx)",
@@ -6823,15 +6874,22 @@ t_static_fork_during_reset(void)
 		CHECK(obm_test_lost() == (uint32_t)1 << 1);
 		_exit(failures != 0);
 	}
-	alarm(30);
+	alarm(50);	/* the child 15 s, fork_itself_hangs() 10 */
 	CHECK(waitpid(pid, &status, 0) == pid);
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
 		fprintf(stderr, "the library's fork handler runs first here\n");
 		leave_pool_taken(SKIP_STATUS);
 	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 78) {
-		fprintf(stderr, "pthread_create() allocates here, so that the "
-		    "child is in order before another thread runs\n");
+		fprintf(stderr, "no fork() gets in between here: either it "
+		    "waits for the first one to end, or pthread_create() "
+		    "allocates\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
+	    fork_itself_hangs()) {
+		fprintf(stderr, "fork() while a handler of another fork() runs "
+		    "hangs here with the system's malloc too\n");
 		leave_pool_taken(SKIP_STATUS);
 	}
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -6868,9 +6926,35 @@ allocates_or_forks(int sig)
 	errno = saved;
 }
 
+/*
+ * Does the C library itself hold signals back while the handlers run (Solaris,
+ * illumos)?  Then nothing here depends on what obsdmalloc blocks.
+ */
+static volatile sig_atomic_t libc_defers;
+#define LIBC_DEFERS	"the C library itself holds signals back while fork() " \
+			"runs its handlers here"
+
+/* sig was raised, and its handler has not run although the mask allows it */
+static int
+held_back(int sig, int seen)
+{
+	sigset_t now;
+
+	return !seen && sigprocmask(SIG_SETMASK, NULL, &now) == 0 &&
+	    !sigismember(&now, sig);
+}
+
+static void
+raise_usr1_first(void)
+{
+	raise(SIGUSR1);
+	libc_defers = held_back(SIGUSR1, usr1_seen);
+}
+
 static void
 raise_usr1(void)
 {
+	alarm(10);	/* the handler's fork() may hang: fork_itself_hangs() */
 	raise(SIGUSR1);
 	usr1_too_early = usr1_seen;	/* handled within the reset */
 }
@@ -6879,17 +6963,29 @@ static void
 t_static_fork_reset_signal(void)
 {
 	struct sigaction sa;
-	int how, status;
+	int how, status, no_forks = 0;
 	pid_t pid;
 
 	free(malloc(100));
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = allocates_or_forks;
 	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	atfork_child_does = raise_usr1_first;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(libc_defers ? 77 : 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		skip(LIBC_DEFERS);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	atfork_child_does = NULL;
 	for (how = 0; how < 4; how++) {
 		usr1_forks = how & 1;
 		if (how == 2)
 			obm_test_not_wiped();
+		if (usr1_forks && no_forks)
+			continue;
 		obm_test_on_pthread_call(
 		    "pthread_mutex_init(&obm_mutexes[i].s.m)", raise_usr1, 0);
 		pid = fork();
@@ -6908,11 +7004,20 @@ t_static_fork_reset_signal(void)
 		}
 		obm_test_on_pthread_call(NULL, NULL, 0);
 		CHECK(waitpid(pid, &status, 0) == pid);
+		if (usr1_forks && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGALRM && fork_itself_hangs()) {
+			no_forks = 1;
+			continue;
+		}
 		if (status != 0)
 			fprintf(stderr, "case %d: child's status %#x\n", how,
 			    (unsigned)status);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
+	if (no_forks && failures == 0)
+		skip("only a handler that allocates was tried: fork() while a "
+		    "handler of another fork() runs hangs here with the "
+		    "system's malloc too");
 }
 
 /*
@@ -6933,8 +7038,17 @@ fault_handler(int sig)
 static void
 raise_fault(void)
 {
+	fault_seen = 0;
 	raise(fault_sig);
 	fault_waited = !fault_seen;
+}
+
+/* the same in this program's own fork handler: the C library's doing */
+static void
+raise_fault_first(void)
+{
+	raise_fault();
+	libc_defers = held_back(fault_sig, fault_seen);
 }
 
 static void
@@ -6956,6 +7070,7 @@ t_static_fork_reset_fault(void)
 	free(malloc(100));
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = fault_handler;
+	atfork_child_does = raise_fault_first;
 	for (how = 0; how < 2; how++) {
 		if (how == 1)
 			obm_test_not_wiped();
@@ -6970,10 +7085,13 @@ t_static_fork_reset_fault(void)
 			if (pid == 0) {
 				alarm(10);
 				free(malloc(100));
-				_exit(!fault_seen ? 2 : fault_waited);
+				_exit(!fault_seen ? 2 : libc_defers ? 77 :
+				    fault_waited);
 			}
 			obm_test_on_pthread_call(NULL, NULL, 0);
 			CHECK(waitpid(pid, &status, 0) == pid);
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+				skip(LIBC_DEFERS);
 			if (status != 0)
 				fprintf(stderr, "signal %d, case %d: child's "
 				    "status %#x\n", fault_sig, how,
@@ -7073,9 +7191,14 @@ gives_others_time(void)
 static void
 early_child_not_wiped(void)
 {
+	early_lost = obm_test_lost();
+	if (early_lost != 0)
+		return;
 	if (pthread_create(&forking_thread, NULL, allocates_meanwhile,
 	    NULL) != 0)
 		_exit(3);
+	if (obm_test_lost() != 0)
+		_exit(ALLOCATED_STATUS);
 	obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
 	    gives_others_time, 0);
 }
@@ -7086,7 +7209,7 @@ t_static_fork_not_wiped_threads(void)
 	uintptr_t a[9];
 	pthread_t t, again;
 	pid_t pid;
-	int status;
+	int status, tries = 0;
 
 	free(malloc(10));
 	obm_test_sealed_areas(a);
@@ -7103,12 +7226,14 @@ t_static_fork_not_wiped_threads(void)
 	obm_test_set_thread_pool(2);
 	obm_test_not_wiped();
 	atfork_child_does = early_child_not_wiped;
+again:
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		alarm(20);
-		if (!atomic_load(&reset_goes_on))
-			_exit(77);
+		if (early_lost != 0)
+			_exit(77);	/* the library's handler was first */
+		CHECK(atomic_load(&reset_goes_on));
 		pthread_join(forking_thread, NULL);
 		CHECK(atomic_load(&other_got_in));
 		CHECK(atomic_load(&second_resets) == 0);
@@ -7117,6 +7242,12 @@ t_static_fork_not_wiped_threads(void)
 	}
 	alarm(30);
 	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == ALLOCATED_STATUS) {
+		if (++tries < ALLOCATED_TRIES)
+			goto again;
+		fprintf(stderr, ALLOCATED "\n");
+		leave_pool_taken(SKIP_STATUS);
+	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
 		fprintf(stderr, "the library's fork handler runs first here\n");
 		leave_pool_taken(SKIP_STATUS);

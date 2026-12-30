@@ -42,6 +42,12 @@ No test is expected to fail on any supported system. These are normal:
 - **`check_branch_protection ok (only within the library ...)`**: the library is built with the processor's branch protection, but the processor uses it only for files marked for it, and the linker marks a file only if the C library's start-up files are marked too. Your distribution's are not (Debian 13's on x86_64, for example), so nothing linked there is. **`skipped (this compiler has no branch protection ...)`**: compilers have it for x86_64 and aarch64 only. **`skipped (this compiler accepts ..., but makes no landing pads)`**: NetBSD 11.1's own gcc takes the option and does nothing with it, in any program. clang does it there.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
+- **Tests about `fork()` skipped.** They call `fork()` or raise signals at unusual moments, and the systems differ in what they allow. Each skip is measured, most of them with a small program that does not use obsdmalloc:
+  - `(fork() while a handler of another fork() runs hangs here with the system's malloc too)`: NetBSD 11.1.
+  - `(the C library refuses fork() in a fork handler here)`, `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
+  - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
+  - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
+- **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
 
@@ -70,18 +76,18 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | System | Not caught, normally |
 |---|---|
 | Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
-| Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants, `seal_old_headers` |
+| Linux before 6.10, or a sandbox or container that refuses `mseal` | the nine sealing mutants, `seal_old_headers` |
 | Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
 | FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
 | MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| NetBSD | `conceal_madvise`, the eight sealing mutants, `seal_old_headers` |
-| DragonFly BSD | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| Solaris 11.4 | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
-| illumos | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `recursion` |
-| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
+| NetBSD | `conceal_madvise`, the nine sealing mutants, `seal_old_headers` |
+| DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
+| illumos | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `recursion` |
+| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
+| GNU/Hurd | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
 
-The eight sealing mutants are `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
+The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 
