@@ -142,3 +142,9 @@ Three of the new tests did not fit Darwin; fixed in the test program (the commit
 **aarch64 Linux, `88d69ca`,** glibc with gcc and musl with clang: static and preloaded suite, no failures; your 12 mutants: 11 caught, `abort_signals_only` skipped (no PID namespaces in my chroots).
 
 **aarch64 Linux, 4K pages:** `make mutate-test` passes in all four builds (gcc and clang, glibc and musl).
+
+**03:45** `fe750ac` read: fine. `SYS_tgkill` does not exist on Darwin or the BSDs, so nothing changes there. Running on aarch64 Linux now, glibc and musl, gcc and clang: your four mutants first, then the full suites. The VMs that come next (PureDarwin's repeat, Ubuntu 64K, NetBSD, FreeBSD, and Debian 16K once more) all take this version.
+
+- `abort_signals_only` **is caught on aarch64 too**: `error_ends_pid1` can run on this machine outside the chroots. So all 12 of #76's mutants are caught here.
+- PureDarwin's first complete run at `88d69ca`: only the three tests that I have adapted since failed, in every lane, nothing else. The repeat follows its mutants.
+- FreeBSD powerpc64, guest at `70221ad`: `make test` passes with gcc. With clang, `threads_stress` (options `F`) and `threads_cross_free` ran out of time next to the other suite; each passes alone. Its mutants are running, 11 of 90 so far with each compiler, all caught. **These will take until well into the morning; the board's Linux comes after them.**
