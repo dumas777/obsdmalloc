@@ -166,8 +166,8 @@ all: libobsdmalloc.so libobsdmalloc.a
 # OBM_PROBE_<name> in obm_port.h is a tiny program, and obm_config.h
 # records which of them this compiler can build and link.  NONE must
 # work, or the probes mean nothing.
-OBM_PROBES =	SEND ISSETUGID GETAUXVAL GETPROGNAME INVOCATION_NAME PROGNAME \
-		ARC4RANDOM USABLE_CONST SBRK DL_ITERATE_PHDR HURD_IO
+OBM_PROBES =	SEND SIGTIMEDWAIT ISSETUGID GETAUXVAL GETPROGNAME \
+		INVOCATION_NAME PROGNAME ARC4RANDOM USABLE_CONST SBRK DL_ITERATE_PHDR HURD_IO
 OBM_PROBE_CC =	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) \
 		-Werror=implicit-function-declaration -DOBM_PROBE
 

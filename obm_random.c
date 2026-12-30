@@ -82,14 +82,19 @@ obm_poll(struct pollfd *p, int ms)
 }
 
 #if OBM_HAVE_SEND
+#if defined(MSG_NBIO)		/* NetBSD: send(2) waits without it */
+#define OBM_MSG_NOW	(MSG_DONTWAIT | MSG_NBIO | MSG_NOSIGNAL)
+#else
+#define OBM_MSG_NOW	(MSG_DONTWAIT | MSG_NOSIGNAL)
+#endif
+
 static inline ssize_t
 obm_send_now(int fd, const char *msg, size_t len)
 {
 #if defined(SYS_sendto)
-	return (ssize_t)syscall(SYS_sendto, fd, msg, len,
-	    MSG_DONTWAIT | MSG_NOSIGNAL, NULL, 0);
+	return (ssize_t)syscall(SYS_sendto, fd, msg, len, OBM_MSG_NOW, NULL, 0);
 #else
-	return send(fd, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+	return send(fd, msg, len, OBM_MSG_NOW);
 #endif
 }
 #endif
@@ -100,6 +105,11 @@ obm_send_now(int fd, const char *msg, size_t len)
  * tenth of a second (a full pipe, a stopped terminal): writing would wait then,
  * for good if nobody reads, while the program's other threads go on (OBM FIX
  * #76).  Still possible: another writer takes the last room in between.
+ *
+ * Nor if nobody reads any more (POLLHUP; Linux says POLLERR for a pipe): the
+ * write()'s SIGPIPE is for the whole process on NetBSD, and ended the program in
+ * another thread.  POLLERR without POLLOUT may also be a full socket with
+ * something in its error queue: a write() would wait.
  */
 static void
 obm_error_message(const char *msg, size_t len)
@@ -109,15 +119,22 @@ obm_error_message(const char *msg, size_t len)
 
 	for (i = 0; i < 10; i++) {	/* a signal may end a step early */
 		r = obm_poll(&p, 10);
+		if (r > 0 && (p.revents & POLLHUP) != 0)
+			return;
+#if OBM_HAVE_SEND
+		/* a socket in part full: Linux says so from a quarter on */
+		if (r == 0 || (r > 0 &&
+		    (p.revents & (POLLOUT | POLLNVAL)) == 0)) {
+			if (obm_send_now(STDERR_FILENO, msg, len) > 0)
+				return;
+			if (r > 0 && errno != ENOTSOCK)
+				return;
+		}
+#endif
 		if (r > 0 || (r == -1 && errno != EINTR)) {
 			(void)!obm_write(STDERR_FILENO, msg, len);
 			return;		/* poll() may not be able to say */
 		}
-#if OBM_HAVE_SEND
-		/* a socket in part full: Linux from a quarter on, Solaris */
-		if (obm_send_now(STDERR_FILENO, msg, len) > 0)
-			return;
-#endif
 	}
 }
 
@@ -155,9 +172,12 @@ obm_raise(int sig)
  * pending (ESRCH, even with cancellation disabled), and its abort() then traps:
  * SIGTRAP, not SIGABRT (cancel_during_error).  Such a thread signals the
  * process instead, and gives another thread time to take the signal: abort()
- * right away trapped first, now and then.  It waits for that error only: a
- * sandbox may refuse the first with another one, or both, and then waiting
- * would only let the other threads go on after an error (OBM FIX #73).
+ * right away trapped first, now and then.  It waits so long for that error
+ * only: a sandbox may refuse the first with another one, or both, and then
+ * waiting would only let the other threads go on after an error (OBM FIX #73).
+ * But a moment, if the second was sent: SIGKILL came before the thread that
+ * the system had chosen took SIGABRT, and the program ended without a core
+ * file, as if somebody had killed it.
  */
 static void
 obm_send_abort(const sigset_t *after)
@@ -167,16 +187,21 @@ obm_send_abort(const sigset_t *after)
 
 	if (after != NULL)
 		(void)pthread_sigmask(SIG_SETMASK, after, NULL);
-	if (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)
-		for (i = 0; i < 100; i++)	/* a second at most */
+	if (r != 0 && kill(getpid(), SIGABRT) == 0)	/* a second at most */
+		for (i = r == ESRCH ? 100 : 1; i > 0; i--)
 			(void)nanosleep(&ts, NULL);
 }
 
 /*
- * Forget the signals that wait: one whose handler jumps out would come before
- * the program's handler for SIGABRT.  Ignoring a signal for a moment does that
- * (POSIX), and unlike one that stays blocked, it can come again: a crash
- * handler may use alarm() to end itself.  128: no system has more signals.
+ * Take the signals that wait, and forget them: one whose handler jumps out
+ * would come before the program's handler for SIGABRT.  They do not stay
+ * blocked: a crash handler may use alarm() to end itself, or the program have a
+ * timer that ends it when it hangs.
+ *
+ * Without sigtimedwait(), ignoring a signal for a moment does the same (POSIX),
+ * with two flaws: Linux does not start an interval timer again whose signal was
+ * thrown away like that, and a child that another thread makes in that moment
+ * goes on ignoring it.  128: no system has more signals.
  */
 static void
 obm_forget_signals(void)
@@ -184,6 +209,26 @@ obm_forget_signals(void)
 	struct sigaction ignore, was;
 	sigset_t waiting;
 	int i;
+#if OBM_HAVE_SIGTIMEDWAIT
+	struct timespec none = { 0, 0 };
+	int r;
+
+	/* as many as may wait in a queue; more keep coming only by intent */
+	for (i = 0; i < 10000; i++) {
+		(void)sigemptyset(&waiting);
+		(void)sigpending(&waiting);
+		(void)sigdelset(&waiting, SIGABRT);
+#if defined(OBM_TEST_HOOKS)
+		if (obm_test_pthread_call("sigtimedwait") != 0)
+			break;
+#endif
+		r = sigtimedwait(&waiting, NULL, &none);
+		if (r == -1 && errno == EAGAIN)
+			return;
+		if (r == -1 && errno != EINTR)
+			break;		/* GNU/Hurd has it in name only */
+	}
+#endif
 
 	memset(&ignore, 0, sizeof(ignore));
 	ignore.sa_handler = SIG_IGN;

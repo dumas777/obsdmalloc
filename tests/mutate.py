@@ -711,16 +711,36 @@ MUTANTS = [
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
     ('abort_waits_in_vain', 'obm_random.c',
-     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
-       '\tif (r != 0 && (kill(getpid(), SIGABRT) || 1) && r == ESRCH)\n')],
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0)\t/* a second at most */\n',
+       '\tif (r != 0 && (kill(getpid(), SIGABRT) || 1))\n')],
      'static:static_abort_at_once', []),
     ('abort_waits_any_error', 'obm_random.c',
-     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
-       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0)\n')],
+     [('r == ESRCH ? 100 : 1;', '100;')],
      'static:static_abort_at_once', []),
     ('abort_refused_not_sent', 'obm_random.c',
-     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0)\t/* a second at most */\n',
        '\tif (0)\n')], 'static:static_abort_refused', []),
+    ('abort_refused_no_moment', 'obm_random.c',
+     [('r == ESRCH ? 100 : 1;', 'r == ESRCH ? 100 : 0;')],
+     'static:static_abort_refused_thread', []),
+    ('signals_forgotten_by_ignoring', 'obm_random.c',
+     [('\tfor (i = 0; i < 10000; i++) {\n', '\tfor (i = 0; i < 0; i++) {\n')],
+     'static:error_ends_program', []),
+    ('sigtimedwait_missing_ignored', 'obm_random.c',
+     [('\t\t\tbreak;\t\t/* GNU/Hurd has it in name only */\n', '\t\t\treturn;\n'),
+      ('"sigtimedwait") != 0)\n\t\t\tbreak;\n',
+       '"sigtimedwait") != 0)\n\t\t\treturn;\n')],
+     'static:static_error_no_sigtimedwait', []),
+    ('message_sigpipe_to_all', 'obm_random.c',
+     [('\t\tif (r > 0 && (p.revents & POLLHUP) != 0)\n\t\t\treturn;\n', '')],
+     'static:error_ends_program', []),
+    ('message_waits_poll_error', 'obm_random.c',
+     [('\t\t\tif (r > 0 && errno != ENOTSOCK)\n\t\t\t\treturn;\n', '')],
+     'static:error_ends_program', []),
+    ('message_send_waits', 'obm_random.c',
+     [('(MSG_DONTWAIT | MSG_NBIO | MSG_NOSIGNAL)',
+       '(MSG_DONTWAIT | MSG_NOSIGNAL)')],
+     'static:error_ends_program', []),
     # the C library's abort() may wait for stdio, for good
     ('abort_left_to_libc', 'obm_random.c',
      [('\tif (!again && obm_handler_may_run(&old)) {\n',
@@ -1300,7 +1320,7 @@ ZONE_MUTANTS = [
     # an error in a thread with a cancellation request pending: the program's
     # handler, which another thread runs there, is cut short by SIGKILL
     ('zone_abort_cancelled', 'obm_random.c',
-     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH)\n',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0)\t/* a second at most */\n',
        '\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && 0)\n')],
      'runner:cancel_during_error_handler', []),
     # _Thread_local per-thread variables: the loader mallocs their block
@@ -1399,6 +1419,21 @@ NORMAL = {
         'pipes have no packet mode here'),
     'message_to_socket_lost': ('probe', lambda: poll_knows_sockets(),
         'poll() here says that a socket takes data when it does'),
+    'abort_refused_no_moment': ('probe', lambda: kill_is_at_once(),
+        'a signal to the whole process arrives here before kill() returns'),
+    'signals_forgotten_by_ignoring': ('probe', lambda: timers_go_on(),
+        'interval timers go on here when their signal is ignored for a '
+        'moment, or there is no sigtimedwait()'),
+    'sigtimedwait_missing_ignored': ('probe', lambda: no_sigtimedwait(),
+        'there is no sigtimedwait() here, so the other way is the only one'),
+    'message_sigpipe_to_all': ('probe', lambda: sigpipe_to_thread(),
+        'SIGPIPE goes to the thread that wrote here, or poll() says something '
+        'else of a pipe that nobody reads'),
+    'message_waits_poll_error': ('probe', lambda: no_poll_error(),
+        'poll() here does not report an error for a full socket, or the '
+        'library does not use send(2)'),
+    'message_send_waits': ('probe', lambda: dontwait_is_enough(),
+        'MSG_DONTWAIT is enough here, or the library does not use send(2)'),
     'poll_by_name': ('probe', lambda: no_number('SYS_poll', 'SYS_ppoll',
                                                'SYS_pollsys'),
         'this system has no number for poll(2)'),
@@ -1619,14 +1654,216 @@ int main(void) {
 '''
 
 
+KILL_NOW_C = '''
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "%s/tests/no_core.h"
+static void *t(void *a) {
+	kill(getpid(), SIGABRT);
+	kill(getpid(), SIGKILL);
+	return a;
+}
+int main(void) {
+	int i, status;
+	pthread_t p;
+	for (i = 0; i < 100; i++) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			no_core();
+			if (pthread_create(&p, NULL, t, NULL) == 0)
+				for (;;)
+					pause();
+			_exit(1);
+		}
+		if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT)
+			return 1;
+	}
+	return 0;
+}
+''' % REPO
+
+TIMER_C = '''
+#include "%s/obm_port.h"
+#include <sys/time.h>
+static volatile sig_atomic_t ticks;
+static void tick(int s) { (void)s; ticks++; }
+int main(void) {
+#if OBM_HAVE_SIGTIMEDWAIT
+	struct itimerval v = { { 0, 20000 }, { 0, 20000 } };
+	struct timespec ts = { 0, 100 * 1000 * 1000 };
+	struct sigaction ignore, sa;
+	sigset_t s;
+	int i;
+	memset(&ignore, 0, sizeof(ignore));
+	ignore.sa_handler = SIG_IGN;
+	(void)sigemptyset(&ignore.sa_mask);
+	sa = ignore;
+	sa.sa_handler = tick;
+	(void)sigaction(SIGALRM, &sa, NULL);
+	(void)sigemptyset(&s);
+	(void)sigaddset(&s, SIGALRM);
+	(void)sigprocmask(SIG_BLOCK, &s, NULL);
+	(void)setitimer(ITIMER_REAL, &v, NULL);
+	(void)nanosleep(&ts, NULL);
+	(void)sigaction(SIGALRM, &ignore, NULL);
+	(void)sigaction(SIGALRM, &sa, NULL);
+	(void)sigprocmask(SIG_UNBLOCK, &s, NULL);
+	for (i = 0; i < 20 && ticks < 2; i++)
+		(void)nanosleep(&ts, NULL);
+	return ticks < 2;
+#else
+	return 0;		/* that is what the library does here */
+#endif
+}
+''' % REPO
+
+SIGPIPE_C = '''
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+static void *t(void *a) { for (;;) pause(); return a; }
+int main(void) {
+	struct timespec ts = { 0, 200 * 1000 * 1000 };
+	struct pollfd p = { -1, POLLOUT, 0 };
+	int fds[2], status;
+	pthread_t other;
+	sigset_t s;
+	pid_t pid;
+	if (pipe(fds) != 0 || close(fds[0]) != 0)
+		return 1;
+	p.fd = fds[1];
+	if (poll(&p, 1, 0) != 1 || (p.revents & POLLHUP) == 0)
+		return 0;
+	pid = fork();
+	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
+		if (pthread_create(&other, NULL, t, NULL) != 0)
+			_exit(1);
+		(void)sigemptyset(&s);
+		(void)sigaddset(&s, SIGPIPE);
+		(void)pthread_sigmask(SIG_BLOCK, &s, NULL);
+		(void)nanosleep(&ts, NULL);
+		(void)!write(fds[1], "", 1);
+		(void)nanosleep(&ts, NULL);
+		_exit(0);
+	}
+	return waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0;
+}
+'''
+
+# exits with 1 if poll() says POLLERR of a full socket, and not that it has room
+POLL_ERROR_C = '''
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+#ifdef SO_TIMESTAMPING
+	static char b[4096];
+	int i, when = 1 << 1 | 1 << 4 | 1 << 11;
+	int in = socket(AF_INET, SOCK_STREAM, 0);
+	int out = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in to;
+	socklen_t n = sizeof(to);
+	struct pollfd p = { -1, POLLOUT, 0 };
+	memset(&to, 0, sizeof(to));
+	to.sin_family = AF_INET;
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(in, (struct sockaddr *)&to, n) != 0 || listen(in, 1) != 0 ||
+	    getsockname(in, (struct sockaddr *)&to, &n) != 0 ||
+	    connect(out, (struct sockaddr *)&to, n) != 0 ||
+	    setsockopt(out, SOL_SOCKET, SO_TIMESTAMPING, &when, sizeof(when)))
+		return 0;
+	(void)fcntl(out, F_SETFL, O_NONBLOCK);
+	for (i = 0; i < 10; i++) {
+		while (write(out, b, sizeof(b)) > 0)
+			;
+		while (write(out, b, 1) > 0)
+			;
+		usleep(20000);
+	}
+	p.fd = out;
+	return poll(&p, 1, 0) == 1 && (p.revents & POLLOUT) == 0;
+#else
+	return 0;
+#endif
+}
+'''
+
+# exits with 1, or is killed, if send(MSG_DONTWAIT) waits
+DONTWAIT_C = '''
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(void) {
+	static char b[4096];
+	int fds[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+		return 0;
+	(void)fcntl(fds[1], F_SETFL, O_NONBLOCK);
+	while (write(fds[1], b, sizeof(b)) > 0)
+		;
+	while (write(fds[1], b, 1) > 0)
+		;
+	(void)fcntl(fds[1], F_SETFL, 0);
+	(void)alarm(2);
+	return send(fds[1], b, 60, MSG_DONTWAIT | MSG_NOSIGNAL) != -1;
+}
+'''
+
+
+def kill_is_at_once():
+    return probe('probe_kill_now', KILL_NOW_C) == 0
+
+
+def timers_go_on():
+    return probe('probe_timer', TIMER_C) == 0
+
+
+def sigpipe_to_thread():
+    return probe('probe_sigpipe', SIGPIPE_C) == 0
+
+
+def no_send():
+    """the library does not use send(2)"""
+    return probe('probe_send', '#include "%s/obm_port.h"\n'
+                 'int main(void) { return OBM_HAVE_SEND; }\n' % REPO) == 0
+
+
+def no_sigtimedwait():
+    return probe('probe_sigtimedwait', '#include "%s/obm_port.h"\n'
+                 'int main(void) { return OBM_HAVE_SIGTIMEDWAIT; }\n'
+                 % REPO) == 0
+
+
+def no_poll_error():
+    return no_send() or probe('probe_poll_error', POLL_ERROR_C) == 0
+
+
+def dontwait_is_enough():
+    return no_send() or probe('probe_dontwait', DONTWAIT_C) == 0
+
+
 def no_packet_pipes():
     return probe('probe_packet', PACKET_C) == 0
 
 
 def poll_knows_sockets():
-    with open(os.path.join(REPO, 'obm_config.h')) as f:
-        if '#define OBM_HAVE_SEND 1' not in f.read():
-            return True             # the change makes no difference
+    if no_send():
+        return True                 # the change makes no difference
     return probe('probe_socket', SOCKET_C) == 0
 
 
@@ -1646,9 +1883,8 @@ int main(void) {
 
 
 def sends_by_name():
-    with open(os.path.join(REPO, 'obm_config.h')) as f:
-        if '#define OBM_HAVE_SEND 1' not in f.read():
-            return True             # the change makes no difference
+    if no_send():
+        return True                 # the change makes no difference
     return no_number('SYS_sendto')
 
 

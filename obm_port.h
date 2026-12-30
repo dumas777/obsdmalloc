@@ -100,6 +100,9 @@
 #ifndef OBM_HAVE_SEND
 #define OBM_HAVE_SEND		0	/* send(2) with MSG_DONTWAIT, in libc */
 #endif
+#ifndef OBM_HAVE_SIGTIMEDWAIT
+#define OBM_HAVE_SIGTIMEDWAIT	0	/* sigtimedwait(2): not Darwin */
+#endif
 #ifndef OBM_HAVE_SBRK
 #define OBM_HAVE_SBRK		0	/* sbrk(2): not FreeBSD aarch64, riscv */
 #endif
@@ -218,6 +221,14 @@ int main(void)
 }
 #elif defined(OBM_PROBE_SEND)
 int main(void) { return send(2, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0; }
+#elif defined(OBM_PROBE_SIGTIMEDWAIT)
+int main(void)
+{
+	struct timespec none = { 0, 0 };
+	sigset_t set;
+
+	return sigemptyset(&set) == 0 && sigtimedwait(&set, NULL, &none) == -1;
+}
 #elif defined(OBM_PROBE_SBRK)
 int main(void) { return sbrk(0) == (void *)-1; }
 #elif defined(OBM_PROBE_DL_ITERATE_PHDR)
@@ -262,6 +273,18 @@ int main(void) { return 0; }
 #else
 #define OBM_THREADS_LATE	0
 #endif
+#endif
+
+/*
+ * Solaris 11.4's send(2) waits for room in a full local socket, MSG_DONTWAIT or
+ * not (measured; with TCP it does not).  A quirk that no build can see, so by
+ * name, and also decided before the system is forgotten.  Its poll(2) nearly
+ * always says of a socket in part full that there is room; where it does not,
+ * the message is lost.
+ */
+#if defined(__sun)
+#undef OBM_HAVE_SEND
+#define OBM_HAVE_SEND		0
 #endif
 
 /*

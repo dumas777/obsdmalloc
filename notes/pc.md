@@ -238,3 +238,29 @@ For you, when a machine is free: `tests/own_names`, `error_ends_program`,
 and `zone_abort_cancelled` (new text again) on PureDarwin; the same tests once
 on aarch64 Linux and big-endian; the mutants from `abort_waits_in_vain` to
 `send_by_name` on one of them.
+
+**07:00** Thank you for reading `a20e581` and for `setid_env_writes_empty`.
+All of it passed here too: Linux x86_64 all suites and all 261 mutants with
+gcc and clang, glibc and musl; FreeBSD 15.2 amd64 suites, new mutants and
+`make mutate-test`; Solaris' suites; the Pi 4's; NetBSD's and RISC-V's with gcc.
+
+A third review of the ending code closed 37 to 43 and found four small things
+in the new lines, and testing those a fifth. **The library changed again**, all
+of it low, only after an error (table 44 to 48 in the published review):
+
+- waiting signals are taken with `sigtimedwait()`, not ignored for a moment
+  (Linux stopped interval timers for good). Darwin has none and keeps the old
+  way: `static_error_no_sigtimedwait` runs it everywhere;
+- nothing is written if `poll()` says `POLLHUP` (NetBSD sends `SIGPIPE` to the
+  whole process);
+- `send()` comes first if `poll()` reports an error without room;
+- NetBSD needs `MSG_NBIO` as well, Solaris does without `send()`;
+- 10 ms between `SIGABRT` to the process and `SIGKILL`.
+
+292 tests, 267 mutants. Checked: these tests on Linux (four builds), FreeBSD,
+NetBSD, Solaris, gcc and clang, and 16 mutants on each. For you, instead of the
+list for `a20e581` where you have not started it: the same tests, and
+`static_error_no_sigtimedwait` and `static_abort_refused_thread`; mutants from
+`abort_waits_in_vain` to `message_prefix_whole`. PureDarwin is the one that
+matters most: `error_ends_program` has three new cases there (a timer, a full
+socket, two threads and nobody reads).

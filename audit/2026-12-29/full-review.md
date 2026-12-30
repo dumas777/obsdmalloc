@@ -157,6 +157,20 @@ The changes for 31 to 35 were read once more by another new instance, with 15 sm
 
 `error_message_arrives` now also looks at a terminal and at a file.
 
+### The third review
+
+The changes for 37 to 43 were read once more, with 16 small programs. All of them are closed, but the new code had four flaws of its own (44 to 47). Trying the test for 45 on the other systems showed 48.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 44 | Low | Signals that waited were thrown away by ignoring them for a moment. Linux does not start an interval timer again after that, so a timer that ends a program when its crash handler hangs did not come any more. And a child that another thread made in that moment went on ignoring the signal (14 of 291,641 children, in a program that did nothing but fork). | `sigtimedwait()` takes them, where there is one |
+| 45 | Low | `poll()` can report an error for a full socket, not that it has room (Linux, with something in the socket's error queue). The message was written then, and waited for good. | `send()` without waiting comes first in that case |
+| 46 | Low | Where a sandbox refuses a signal to one thread, the error of a second thread sent `SIGABRT` to the process, and `SIGKILL` at once: 95 of 100 programs ended by the second, without a core file. | It waits 10 ms if the first was sent, test `static_abort_refused_thread` |
+| 47 | Low | On NetBSD, the `SIGPIPE` of a write to a pipe that nobody reads goes to the whole process. In a program with threads another one took it, and the program ended by `SIGPIPE`, without its handler for `SIGABRT`. Suspected by the review, seen in the test. | Nothing is written if `poll()` says that nobody reads |
+| 48 | Low | `send()` with `MSG_DONTWAIT` waits for room in a full local socket on NetBSD and Solaris, so an error did not end a program with such a `stderr`. | NetBSD has a second flag for it (`MSG_NBIO`). On Solaris the library does without `send()` |
+
+The tests are new cases in `error_ends_program`: a timer that ends a hanging program, a full socket, and a second thread while nobody reads. `static_error_no_sigtimedwait` runs the other way of 44.
+
 ## Limits of this review
 
 Only x86_64 Linux with glibc was run. The code for the BSDs, Solaris, illumos, GNU/Hurd and Darwin was only read, and in part. No set-user-ID test with root, no statistical test of the random numbers. `OBM_SYSTEM_ARC4RANDOM=1` was only read.

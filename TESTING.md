@@ -91,11 +91,14 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
-Nine mutants and three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd) had their last complete run before that. Expect about the same there as on their nearest relative:
+Fifteen mutants and three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd) had their last complete run before that. Expect about the same there as on their nearest relative:
 
 - `raw_fork_error_to_parent` shows only where the C library's `pthread_kill()` takes a thread ID that it remembers, also in a child made by a bare `clone(2)`: with musl.
 - `raw_fork_error_unsent` is its counterpart, and shows only where `pthread_kill()` does nothing in such a child and reports success: FreeBSD.
-- `message_in_pieces` needs pipes in packet mode (Linux). `message_to_socket_lost` needs a system whose `poll()` says that a socket in part full takes nothing: Linux, and Solaris.
+- `message_in_pieces` needs pipes in packet mode (Linux). `message_to_socket_lost` needs a system whose `poll()` says that a socket in part full takes nothing: Linux.
+- `abort_refused_no_moment` needs a system where `kill()` can return before the signal has arrived in the process: Linux. `signals_forgotten_by_ignoring` needs one that stops an interval timer whose signal is ignored for a moment: Linux, too.
+- `message_sigpipe_to_all` needs one that sends `SIGPIPE` to the whole process: NetBSD. `message_send_waits` needs one where `send()` with `MSG_DONTWAIT` alone waits: NetBSD again.
+- `message_waits_poll_error` needs a `poll()` that reports an error for a full socket: Linux. `sigtimedwait_missing_ignored` needs `sigtimedwait()`: all but Darwin and OpenBSD.
 - `poll_by_name` and `send_by_name` need a system that has numbers for these calls. All systems tested so far have them.
 - `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' cuts it to 127 bytes.
 - `abort_signals_only` and `abort_trap_caught` need a program that is process 1 of a container, where Linux ignores even `SIGKILL` from the process itself. Their tests are skipped where the system has no such thing, or does not let a user make one (some sandboxes, and inside a `chroot`).
