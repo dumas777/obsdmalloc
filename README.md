@@ -189,7 +189,7 @@ The full test suites, mutation testing and the fuzzers that work there have run,
 | Debian GNU/Hurd | x86_64 |
 | Darwin, in part (see [below](#darwin)) | arm64 |
 
-When, with which versions, and what could not be run: [TESTING.md](TESTING.md#where-it-has-been-tested).
+When, with which versions, and what could not be run: [TESTING.md](TESTING.md#where-it-has-been-tested). What the security reviews found, and what was done about it: [SECURITY.md](SECURITY.md).
 
 ## Darwin
 

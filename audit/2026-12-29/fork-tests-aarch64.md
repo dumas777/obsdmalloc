@@ -2,14 +2,14 @@
 
 What the tests of the branch `fork-rework-test` showed on machines other than x86_64, and why. Written by Claude (Opus 5.6), at the owner's request, for whoever works on that code next. Nothing here is a flaw in a released version.
 
-| # | What | Where it is | State at `09fb0a5` |
+| # | What | Where it is | State |
 |---|---|---|---|
 | 1 | NetBSD: `static_fork_reset_signal` hangs | NetBSD's `fork()` | Skipped, with the right reason |
-| 2 | NetBSD: `static_fork_during_reset` fails | the test | Skipped, but with the wrong reason. **Open** |
-| 3 | Linux aarch64, glibc: `static_fork_during_reset` never runs, and its mutant gets away | the test | **Open**, a change that works is below |
+| 2 | NetBSD: `static_fork_during_reset` fails | the test | Skipped, but with the wrong reason. Fixed later that day |
+| 3 | Linux aarch64, glibc: `static_fork_during_reset` never runs, and its mutant gets away | the test | Fixed later that day, with the change below |
 | 4 | "bad pool index 0" | the library | Fixed (OBM 69, finding 16 in [full-review.md](full-review.md)) |
-| 5 | `static_fork_early_threads`: a child crashes, a few times in 10,000 runs | the test hook | **Open**, a change is below |
-| 6 | Linux aarch64 with 64K pages: `static_release_ways_CS` is killed | the kernel | Not ours; the test will go on failing there |
+| 5 | `static_fork_early_threads`: a child crashes, a few times in 10,000 runs | the test hook | Fixed later that day: the hook reads the name once, and takes it in one step |
+| 6 | Linux aarch64 with 64K pages: `static_release_ways_CS` is killed | the kernel | Not ours. Since 2026-12-30 the test does without the call that set it off; it has still been seen when memory is short, see [TESTING.md](../../TESTING.md) |
 
 ## NetBSD
 
