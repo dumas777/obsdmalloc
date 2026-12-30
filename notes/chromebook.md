@@ -312,6 +312,13 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 **Open: Ubuntu 26.04 aarch64 with 64 KiB pages**, complete suites at `21f77e3`, glibc. No kernel crash any more, but `static_release_ways*` did not pass everywhere:
 
 - gcc: `static_release_ways_CS` "killed by signal 14 (out of time)". The five take 30 to 50 s each there even alone, and the limit is 60 s. The old test was as slow (over 70 s under the same load).
-- clang: `static_release_ways_CG` (linked in) and `static_release_ways` (fully static) **"killed by signal 9", without "out of time" and without a message.** Not the runner, not the kernel for lack of memory (`oom_kill` is 0, nothing in `dmesg`), no limit on processor time. Alone, and in 10 more rounds beside the suites, both pass. I record now who sends signal 9 there.
+- clang: `static_release_ways_CG` (linked in) and `static_release_ways` (fully static) **"killed by signal 9", without "out of time" and without a message.** Not the runner, not the kernel for lack of memory (`oom_kill` is 0, nothing in `dmesg`), no limit on processor time. Alone, and in 7 more rounds each beside the suites, both pass. I record now who sends signal 9 there.
 - clang: `fork_threads`, a child stuck at its 10 s alarm.
 - The machine was overloaded, by me: I ran mutants on the host beside it. That has stopped, and the suites run once more without it. **Until signal 9 is explained I do not call that system done.**
+
+**11:33** **`static_release_ways*` is five to six times as fast with 64 KiB pages** (`tests/obmtest.c` only, in this push): alone 6, 8 and 9 s instead of 49, 46 and more than 40.
+
+- It was not the long blocks: three quarters of the time went into comparing bytes. With larger pages the test leaves out most pairs of steps, but did so only after the first step had been done and looked at once more. Now it leaves the pair out before that. Every kind, way and refusal still comes up as a first step, and 1 pair in 17 (64 KiB) or 5 (16 KiB) as before. With 4 KiB pages nothing changes.
+- With 64 KiB pages, where most pairs are left out, clang: your six mutants, 6 of 6 caught.
+- **Signal 9: your idea fits, not confirmed yet.** `debug.exception-trace` is on there now (my own test machine, until its next boot), and I record every signal 9 with its code. So far only the ones that tests send themselves (code 0). In both cases the host was swapping because of my mutant runs, so I bring that about once more on purpose for a while.
+- After that the complete suites run once more there, all four builds, with this test and nothing else on the machine; then the mutants.

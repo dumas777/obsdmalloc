@@ -6343,7 +6343,7 @@ t_static_release_ways(void)
 		{ 256, 100 }, { 256, pg / 4 * 3 }, { pg, 100 },
 		{ pg, pg - 100 }, { pg, pg - 15 }, { 4 * pg, 2 * pg + 5 },
 	};
-	int w1, w2, r1, r2, conceal;
+	int w1, w2, r1, r2, conceal, skip;
 	struct sigaction sa;
 	char what[100];
 	unsigned char *page;
@@ -6378,6 +6378,14 @@ t_static_release_ways(void)
 			break;		/* there is no such call */
 		if (r1 != 0 && r2 != 0 && r1 != r2)
 			continue;
+		/*
+		 * Larger pages take longer: not every pair there.  Every first
+		 * step once, but not again for a pair that is left out: with
+		 * 64K pages that took most of a minute.
+		 */
+		skip = !once && pairs++ % (pg / 4096 | 1) != 0;
+		if (skip && (w2 != 0 || r2 != 0))
+			continue;
 		memset(&b, 0, sizeof(b));
 		b.n = kind[k / 2].n;
 		b.conceal = conceal;
@@ -6403,8 +6411,7 @@ t_static_release_ways(void)
 			w2 = W_WAYS;	/* the second step says no more */
 			r2 = 4;
 		} else if (b.p != NULL && !once) {
-			/* larger pages take longer: not every pair there */
-			if (pairs++ % (pg / 4096 | 1) != 0) {
+			if (skip) {
 				free(b.p);
 				continue;
 			}
