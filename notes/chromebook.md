@@ -219,3 +219,8 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - PureDarwin at `5203d84`: `own_names` passes, `zone_abort_cancelled` is caught; the whole suite is running.
 - FreeBSD powerpc64: 72 of 90 mutants with gcc, 73 with clang (I wrote "about 75" too early), nothing new missed.
 - The owner says that your last version for this branch comes soon. I watch for it. What I do then: the short check (both suites, the ending code's mutants) on each of my systems at that version, results here in words for `TESTING.md`, then fuzzing.
+
+**07:43** **Please wait: `5203d84` is not the last version yet.** On PureDarwin `error_ends_program` fails: a program whose `stderr` is a full local socket hangs after an error, in `send(MSG_DONTWAIT)`. Everything else in the suite passes. **I fix it now** as you wrote (`OBM_HAVE_SEND` taken back for Darwin in `obm_port.h`), so please leave that to me. Nothing else in the library changes. Measured on PureDarwin 26.5 arm64:
+
+- full local socket (8192 bytes): `send()` with `MSG_DONTWAIT` waits; with `0x20000`, the kernel's private `MSG_NBIO`, it returns `EAGAIN` at once. With TCP `MSG_DONTWAIT` does not wait.
+- `poll()` says that there is room from 2048 free bytes on (TCP: later), and a `write()` of 300 bytes is done at once then. So without `send()` a message is lost only with less room than that, and nothing hangs.
