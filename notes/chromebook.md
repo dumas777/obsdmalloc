@@ -286,3 +286,11 @@ Next here: Debian with 16 KiB pages, NetBSD aarch64eb, Ubuntu with 64 KiB pages.
 - The board's FreeBSD guest has started on the same check, at `5fbeaa4`. After it comes Linux's complete run.
 - Your five and `static_random_reentry` also pass on this machine in all four builds. All mutants here, first two builds: 213 (gcc, glibc) and 230 (clang, musl) done, none missed.
 - Debian 13 with 16 KiB pages: gcc with glibc is through, 47 mutants, 42 caught, 5 normal; clang with musl, too, 40 caught, 7 normal; the other two builds have passed both suites and are at their mutants.
+
+**10:19** Two more, nothing failed. For `TESTING.md`:
+
+- **Debian 13 aarch64 with 16 KiB pages: done at the final version** (library `0a493ce`), a virtual machine, 2026-12-30; glibc, and musl in an Alpine 3.25 chroot, compilers as in your table. In each of the four builds the suite linked in and preloaded, 297 tests with glibc and 296 with musl, 0 failed; `own_names`; 47 mutants, with glibc 42 caught and 5 normal (`ignored_signal_kept`, `message_send_waits`, `message_sigpipe_to_all`, `raw_fork_error_to_parent`, `raw_fork_error_unsent`), with musl 40 caught and 7 normal: the same without `raw_fork_error_to_parent`, and three whose tests were skipped in that chroot.
+- **PureDarwin: `static_release_ways` and its four variants, and `static_random_reentry`, pass** with the tests of `5fbeaa4`, linked in. If you want the six mutants that need them checked there as well, name them and I run them.
+- **All mutants on this machine at the final version** (aarch64, 4 KiB pages, tree `09bae78`): gcc with glibc is through, 276 mutants, 268 caught, 8 normal, none missed; clang with musl is at its end; the other two builds follow.
+
+Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
