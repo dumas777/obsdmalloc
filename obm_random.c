@@ -571,6 +571,41 @@ _rs_nodump_again(void)
 #endif
 }
 
+#ifdef OBM_TEST_HOOKS
+/* Test hook (hidden): call f once, when the state is half cleared. */
+OBM_HIDDEN void	obm_test_random_half_cleared(void (*)(void));
+static void (*rs_half_cleared)(void);
+
+void
+obm_test_random_half_cleared(void (*f)(void))
+{
+	rs_half_cleared = f;
+}
+#endif
+
+/*
+ * What MAP_INHERIT_ZERO would have done.  The key and the buffered bytes
+ * first, the counts that vouch for them last: if anything could draw in
+ * between, and what it left there were then cleared in part, zeros would pass
+ * for random bytes the other way round.  Nothing can today (signals are
+ * blocked, or a handler that allocates is refused); arc4random-musl, where a
+ * signal handler could, had that bug.
+ */
+static void
+_rs_forget(void)
+{
+	obm_explicit_bzero(rsx, sizeof(*rsx));
+#ifdef OBM_TEST_HOOKS
+	if (rs_half_cleared != NULL) {
+		void (*f)(void) = rs_half_cleared;
+
+		rs_half_cleared = NULL;
+		f();
+	}
+#endif
+	obm_explicit_bzero(rs, sizeof(*rs));
+}
+
 static void
 _rs_forkdetect(void)
 {
@@ -582,9 +617,7 @@ _rs_forkdetect(void)
 	if (rs_forked || pid != rs_pid) {
 		rs_forked = 0;
 		rs_pid = pid;
-		/* what MAP_INHERIT_ZERO would have done */
-		memset(rs, 0, sizeof(*rs));
-		memset(rsx, 0, sizeof(*rsx));
+		_rs_forget();
 		_rs_nodump_again();
 	}
 }
@@ -609,8 +642,7 @@ obm_random_forked(void)
 		rs = NULL;
 		rsx = NULL;
 	} else {
-		obm_explicit_bzero(rs, sizeof(*rs));
-		obm_explicit_bzero(rsx, sizeof(*rsx));
+		_rs_forget();
 		_rs_nodump_again();
 	}
 	/* before the threads library is ready, nobody has used the lock */
@@ -867,5 +899,13 @@ void
 obm_test_random_state(uintptr_t *out)
 {
 	out[0] = out[1] = out[2] = out[3] = 0;
+}
+
+OBM_HIDDEN void	obm_test_random_half_cleared(void (*)(void));
+
+void
+obm_test_random_half_cleared(void (*f)(void))
+{
+	(void)f;
 }
 #endif /* !OBM_SYSTEM_ARC4RANDOM */

@@ -52,8 +52,8 @@ TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
 EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
 # obm_random.c: a fork child's generator is cleared, by the fork handler, and
 # by the check of the process ID
-GENERATOR_FORKED = '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n'
-GENERATOR_NOTICED = '\t\tmemset(rsx, 0, sizeof(*rsx));\n'
+GENERATOR_FORKED = '\t} else {\n\t\t_rs_forget();\n'
+GENERATOR_NOTICED = '\t\trs_pid = pid;\n\t\t_rs_forget();\n'
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']
@@ -223,10 +223,15 @@ MUTANTS = [
     # OBM FIX (#26): the fork handler zeroes the generator's state at once;
     # built as without the kernel's wipe (Solaris), which would hide it
     ('random_forked_lazy', 'obm_random.c',
-     [('\t} else {\n\t\tobm_explicit_bzero(rs, sizeof(*rs));\n'
-       '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n', '\t} else {\n')],
+     [(GENERATOR_FORKED, '\t} else {\n')],
      'static:static_fork_random_cleared',
      ['-DOBM_RANDOM_FALLBACK'] + EMBRANDOM),
+    ('random_forget_order', 'obm_random.c',
+     [('\tobm_explicit_bzero(rsx, sizeof(*rsx));\n#ifdef',
+       '\tobm_explicit_bzero(rs, sizeof(*rs));\n#ifdef'),
+      ('#endif\n\tobm_explicit_bzero(rs, sizeof(*rs));\n}',
+       '#endif\n\tobm_explicit_bzero(rsx, sizeof(*rsx));\n}')],
+     'static:static_fork_random_order', EMBRANDOM),
     ('pool_rng_shared', 'obsdmalloc.c',
      [('	if (obm_rng_buf(&r->rng, buf, n))',
        '	obm_arc4random_buf(buf, n);\n\tif (1)')],

@@ -141,3 +141,9 @@ and musl) and FreeBSD are complete at `3c2ca6b`, no failures; a complete Linux
 run of `9abcb03` is going, Solaris too. Speed against `1bc79ea`: four threads the
 same, one thread about 2% slower. Next here: 30 s fuzz runs, once the complete
 runs are done.
+
+## 2026-12-30, 01:10 (PC)
+
+- Small change in the library, `obm_random.c` only: the process-wide generator's state is now cleared key first, counts last (`_rs_forget()`). A precaution, no bug: nothing can draw in between today. New test `static_fork_random_order`, new mutant `random_forget_order`. 279 tests, 238 mutants. On your systems the static suite and these mutants are enough: `random_forget_order random_forked_lazy generator_nodump_not_again generator_dumped_raw_fork`.
+- Everything else you ran stays valid; no need to repeat complete runs for this.
+- Done here at `9abcb03`: the complete suites on Debian and Alpine x86_64, gcc and clang; NetBSD 11.1 amd64 complete at `3c2ca6b` (suites; 229 mutants with gcc and clang, 20 normal there). Mutants on Debian and Alpine, Solaris, the Pi 4 and the RISC-V board are still running.

@@ -265,6 +265,10 @@ int		obm_test_reservoir_wiped(void);
  */
 void		obm_test_random_state(uintptr_t *);
 #pragma weak obm_test_random_state
+void		obm_test_random_half_cleared(void (*)(void));
+#pragma weak obm_test_random_half_cleared
+void		obm_random_forked(void);
+#pragma weak obm_random_forked
 /* this program, as run (for tests that run it again) */
 static const char *progpath = "./tests/obmtest_static";
 
@@ -5956,6 +5960,48 @@ t_static_fork_random_cleared(void)
 	CHECK(!all_zero(s[2], s[3]));		/* the parent keeps its own */
 }
 
+/*
+ * ... and it is cleared in the safe order: the key and the buffered bytes
+ * first, the counts last.  The other way round, a draw in between would leave
+ * counts that vouch for a key of zeros (A4 FIX #10 in arc4random-musl).
+ */
+static uintptr_t half_state[4];
+static volatile int half_seen;
+
+static void
+half_cleared(void)
+{
+	half_seen = all_zero(half_state[2], half_state[3]) &&
+	    !all_zero(half_state[0], half_state[1]) ? 1 : 2;
+}
+
+static void
+t_static_fork_random_order(void)
+{
+	int status;
+	pid_t pid;
+
+	free(malloc(1));
+	obm_test_random_state(half_state);
+	if (half_state[1] == 0)
+		skip("this build uses the C library's arc4random");
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		/* the kernel may have cleared it already: fill it again */
+		memset((void *)half_state[0], 1, half_state[1]);
+		memset((void *)half_state[2], 1, half_state[3]);
+		obm_test_random_half_cleared(half_cleared);
+		obm_random_forked();
+		if (half_seen != 1)
+			_exit(1 + half_seen);
+		_exit(!(all_zero(half_state[0], half_state[1]) &&
+		    all_zero(half_state[2], half_state[3])));
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void
 t_static_fork_busy_pool_realloc(void)
 {
@@ -8923,6 +8969,8 @@ static const struct test tests[] = {
 	{ "static_thread_pool_range", t_static_thread_pool_range, NULL,
 	    E_ABORT, "bad pool index" },
 	{ "static_wipe_on_fork", t_static_wipe_on_fork, NULL, E_OK, NULL },
+	{ "static_fork_random_order", t_static_fork_random_order, NULL, E_OK,
+	    NULL },
 	{ "static_fork_random_cleared", t_static_fork_random_cleared, NULL,
 	    E_OK, NULL },
 	{ "static_sealed",	t_static_sealed,	NULL,	E_OK, NULL },
