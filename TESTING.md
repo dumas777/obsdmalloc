@@ -183,11 +183,12 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
-| illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 (gcc), clang running | to come |
+| illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 | to come |
+| illumos: OmniOS r151054 | 288 tests | running | to come |
 | GNU/Hurd: Debian, x86_64 | 289 tests | all 276: 215 / 61 | to come |
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
-"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. OmniOS is still running. ppc64le has not had a complete run with these fixes yet.
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. ppc64le has not had a complete run with these fixes yet.
 
 ### Until 2026-12-29
 
