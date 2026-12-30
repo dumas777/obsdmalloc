@@ -385,3 +385,19 @@ the thread as one, so `abort_from_outside_kept` cannot be noticed there. Both
 excuses are measured now, and right on Linux, FreeBSD, NetBSD, MidnightBSD,
 DragonFly, Solaris and GNU/Hurd. **If `make mutate-test` still has to run on one
 of your BSDs, take the new `tests/mutate.py`.**
+
+**09:03** Pushed, tests and documents only; the library stays at `0a493ce`.
+
+- `static_random_reentry` failed on GNU/Hurd in 2 of 7 runs: `alarm()` allocates
+  there, from the thread's own pool, and the test counted on a pool without a
+  seed. It now takes two others. 100 of 100 runs pass there.
+- `static_release_ways*` crashed on GNU/Hurd before they tested anything: they
+  gave closed memory to `write()`, which copies it in the program there. They
+  read it directly now and catch the signal. Checked on Linux (glibc and musl),
+  FreeBSD, NetBSD, DragonFly and Solaris; the 6 mutants that need them are
+  still caught. **PureDarwin and your big-endian systems: please run these five
+  once with the new `tests/obmtest.c`.**
+- Open: three of the five (`_CU`, `_CG`, `_CS`) then fail on GNU/Hurd with
+  ENOMEM, and that VM is down at the moment.
+- Done here: this PC with everything but fuzzing; MidnightBSD with gcc (suite, 276
+  mutants, 239 caught, 37 normal there); the Raspberry Pi 4, which fuzzes now.

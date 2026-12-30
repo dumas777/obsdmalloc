@@ -6107,26 +6107,33 @@ static const char *way_name[W_WAYS] = { "free", "freezero",
     "realloc to a little more", "realloc to double", "realloc to a page - 15" };
 #define SECRET	0x5a
 
-static int closed_errno;	/* what reading a closed page gives here */
+static sigjmp_buf out_of_peek;
+static volatile sig_atomic_t peeking;
 
-/* Read memory that may be closed or gone: -1 if it cannot be read. */
-static int
-peek(int *fd, uintptr_t at, unsigned char *buf, size_t n)
+static void
+page_is_closed(int sig)
 {
-	ssize_t got = write(fd[1], (const void *)at, n);
+	if (peeking)
+		siglongjmp(out_of_peek, 1);
+	signal(sig, SIG_DFL);	/* not peek()'s: an error, which comes again */
+}
 
-	if (got == -1) {
-		/*
-		 * Any other error would pass for a closed page.  Linux leaves
-		 * an empty entry in the pipe, which would fill it in the end.
-		 */
-		if (closed_errno == 0)
-			closed_errno = errno;
-		CHECK(errno == closed_errno);
-		CHECK(read(fd[0], buf, n) <= 0);
+/*
+ * Read memory that may be closed or gone: -1 if it cannot be read.  Not by
+ * giving it to write(): GNU/Hurd's copies it in the program, and crashes.
+ */
+static int
+peek(uintptr_t at, unsigned char *buf, size_t n)
+{
+	if (sigsetjmp(out_of_peek, 0) != 0) {
+		peeking = 0;
 		return -1;
 	}
-	CHECK(got == (ssize_t)n && read(fd[0], buf, n) == got);
+	peeking = 1;
+	atomic_signal_fence(memory_order_seq_cst);
+	memcpy(buf, (const void *)at, n);
+	atomic_signal_fence(memory_order_seq_cst);
+	peeking = 0;
 	return 0;
 }
 
@@ -6167,7 +6174,7 @@ struct relblock {
 
 /* What is wrong with the memory of block o, now that l is live?  NULL: nothing */
 static const char *
-left_behind(int *fd, const struct relblock *o, const struct relblock *l,
+left_behind(const struct relblock *o, const struct relblock *l,
     int cleared, uintptr_t *where)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, step, canary = 0, data = 0;
@@ -6191,7 +6198,7 @@ left_behind(int *fd, const struct relblock *o, const struct relblock *l,
 		    (at + pg < old + o->n || at > old + o->n + pg) &&
 		    (l->p == NULL || at + pg < end || at > end + pg))
 			continue;
-		if (peek(fd, at, buf, step) == -1) {
+		if (peek(at, buf, step) == -1) {
 			canary = data = 0;
 			continue;
 		}
@@ -6233,7 +6240,7 @@ left_behind(int *fd, const struct relblock *o, const struct relblock *l,
 
 /* One step; the block afterwards in b (p NULL: gone).  0: nothing to do */
 static int
-release_step(int *fd, struct relblock *b, int way, int refuse, char *what,
+release_step(struct relblock *b, int way, int refuse, char *what,
     size_t whatsz)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, keep, lock;
@@ -6296,7 +6303,7 @@ release_step(int *fd, struct relblock *b, int way, int refuse, char *what,
 	keep = b->n < o.n ? b->n : o.n;
 	if ((i = keep == 0 ? 0 : secret(b->p, o.n, keep, 0)) < keep)
 		snprintf(what, whatsz, "byte %zu of %zu is lost", i, b->n);
-	else if ((wrong = left_behind(fd, &o, b, cleared, &at)) != NULL) {
+	else if ((wrong = left_behind(&o, b, cleared, &at)) != NULL) {
 		snprintf(what, whatsz, "%s left at byte %ld", wrong,
 		    (long)(at - (uintptr_t)o.p));
 	}
@@ -6319,24 +6326,26 @@ t_static_release_ways(void)
 		{ 256, 100 }, { 256, pg / 4 * 3 }, { pg, 100 },
 		{ pg, pg - 100 }, { pg, pg - 15 }, { 4 * pg, 2 * pg + 5 },
 	};
-	int fd[2], w1, w2, r1, r2, conceal;
+	int w1, w2, r1, r2, conceal;
+	struct sigaction sa;
 	char what[100];
 	unsigned char *page;
 	struct relblock b;
 
-	CHECK(pipe(fd) == 0);
-	CHECK(fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0);
-	CHECK(fcntl(fd[1], F_SETFL, O_NONBLOCK) == 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = page_is_closed;
+	sa.sa_flags = SA_NODEFER;	/* peek() jumps out of it */
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
 	page = mmap(NULL, pg, PROT_NONE
 #ifdef PROT_MPROTECT
 	    | PROT_MPROTECT(PROT_READ | PROT_WRITE)	/* NetBSD: to be opened */
 #endif
 	    , MAP_PRIVATE | MAP_ANON, -1, 0);
 	CHECK(page != MAP_FAILED);
-	CHECK(peek(fd, (uintptr_t)page, (unsigned char *)what, 10) == -1);
-	CHECK(closed_errno != EAGAIN && closed_errno != EINTR);
+	CHECK(peek((uintptr_t)page, (unsigned char *)what, 10) == -1);
 	CHECK(mprotect(page, pg, PROT_READ) == 0);
-	CHECK(peek(fd, (uintptr_t)page, (unsigned char *)what, 10) == 0);
+	CHECK(peek((uintptr_t)page, (unsigned char *)what, 10) == 0);
 	free(malloc(1));
 	for (k = 0; k < 2 * sizeof(kind) / sizeof(kind[0]); k++)
 	for (w1 = 0; w1 < W_WAYS; w1++)
@@ -6363,7 +6372,7 @@ t_static_release_ways(void)
 		CHECK(q != NULL);
 		b.p = q;
 		what[0] = 0;
-		steps += (size_t)release_step(fd, &b, w1, r1, what,
+		steps += (size_t)release_step(&b, w1, r1, what,
 		    sizeof(what));
 		if (what[0] != 0) {
 			if (bad++ < 40)
@@ -6383,7 +6392,7 @@ t_static_release_ways(void)
 				continue;
 			}
 			b.aligned = 0;
-			steps += (size_t)release_step(fd, &b, w2, r2, what,
+			steps += (size_t)release_step(&b, w2, r2, what,
 			    sizeof(what));
 			if (what[0] != 0 && bad++ < 40)
 				fprintf(stderr, "%s%s%zu bytes, %s (%d), then "
@@ -9549,10 +9558,12 @@ t_static_fork_random_init_fails(void)
  * process-wide generator, which takes a lock too, waited for that lock for
  * ever, instead of the "recursive call" of the pools' locks.
  */
+static unsigned other_pool[2];
+
 static void
 allocates_elsewhere(void)
 {
-	obm_test_set_thread_pool(2);
+	obm_test_set_thread_pool(other_pool[1]);
 	free(malloc(100));		/* needs a seed as well */
 }
 
@@ -9560,6 +9571,7 @@ static void
 t_static_random_reentry(void)
 {
 	uintptr_t a[9];
+	int i, n, mine;
 	pid_t pid;
 
 	free(malloc(100));
@@ -9571,7 +9583,12 @@ t_static_random_reentry(void)
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		alarm(5);
-		obm_test_set_thread_pool(1);
+		/* not this thread's: GNU/Hurd's alarm() allocates */
+		mine = obm_test_thread_pool();
+		for (n = 0, i = 1; n < 2; i++)
+			if (i != mine)
+				other_pool[n++] = i;
+		obm_test_set_thread_pool(other_pool[0]);
 		obm_test_on_pthread_call(
 		    "pthread_mutex_unlock(&arc4random_mtx)",
 		    allocates_elsewhere, 0);
