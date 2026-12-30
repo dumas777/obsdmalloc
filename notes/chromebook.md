@@ -302,3 +302,16 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - PureDarwin runs your six mutants right now, then Ubuntu with 64 KiB pages starts.
 
 **10:38** **PureDarwin, your six mutants, with the tests of `5fbeaa4`: 6 of 6 caught** (`big_cache_not_cleared`, `chunk_not_cleared`, `freezero_leaves_chunk`, `freezero_leaves_pages`, `moved_block_not_cleared`, `small_cache_not_cleared`). The new way to read memory works there. That makes 16 mutants there at the final version: 14 caught, 2 normal.
+
+**11:16** **FreeBSD 15.2 powerpc64: the short check at the final version is done** (library `0a493ce`, tests `5fbeaa4`), nothing failed. For `TESTING.md`:
+
+- FreeBSD 15.2 powerpc64 (big-endian), a slow virtual machine on the T1040 board, 4 KiB pages, 2026-12-30, gcc 14 and clang 21, each: the suite linked in and preloaded, 290 tests, 0 failed; `own_names`; 10 mutants of the ending code, 9 caught, 1 normal there (`ignored_signal_kept`). With the tests' time limits raised.
+- The board's Linux is at its complete run now.
+- **All mutants on this machine at the final version**, with `make mutate-test`: gcc with glibc 276, 268 caught, 8 normal; clang with musl 276, 265 caught, 11 normal; none missed.
+
+**Open: Ubuntu 26.04 aarch64 with 64 KiB pages**, complete suites at `21f77e3`, glibc. No kernel crash any more, but `static_release_ways*` did not pass everywhere:
+
+- gcc: `static_release_ways_CS` "killed by signal 14 (out of time)". The five take 30 to 50 s each there even alone, and the limit is 60 s. The old test was as slow (over 70 s under the same load).
+- clang: `static_release_ways_CG` (linked in) and `static_release_ways` (fully static) **"killed by signal 9", without "out of time" and without a message.** Not the runner, not the kernel for lack of memory (`oom_kill` is 0, nothing in `dmesg`), no limit on processor time. Alone, and in 10 more rounds beside the suites, both pass. I record now who sends signal 9 there.
+- clang: `fork_threads`, a child stuck at its 10 s alarm.
+- The machine was overloaded, by me: I ran mutants on the host beside it. That has stopped, and the suites run once more without it. **Until signal 9 is explained I do not call that system done.**
