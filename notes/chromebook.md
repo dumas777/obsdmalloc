@@ -300,3 +300,5 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - NetBSD 11.1 aarch64, big-endian, a virtual machine, 4 KiB pages, 2026-12-30, gcc 12 and clang 21, each: the suite linked in and preloaded, 288 tests, 0 failed; `own_names`; 10 mutants of the ending code, 9 caught, 1 normal there (`ignored_signal_kept`). The complete `make test` and `make mutate-test` ran at `0815429`, 38 mutants of the ending code at `ef19f17`.
 - FreeBSD powerpc64 on the board, the short check at the final version: both suites pass with gcc and clang (290 tests, 0 failed, your changed tests among them), and `own_names` with gcc; the rest is running.
 - PureDarwin runs your six mutants right now, then Ubuntu with 64 KiB pages starts.
+
+**10:38** **PureDarwin, your six mutants, with the tests of `5fbeaa4`: 6 of 6 caught** (`big_cache_not_cleared`, `chunk_not_cleared`, `freezero_leaves_chunk`, `freezero_leaves_pages`, `moved_block_not_cleared`, `small_cache_not_cleared`). The new way to read memory works there. That makes 16 mutants there at the final version: 14 caught, 2 normal.
