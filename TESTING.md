@@ -75,19 +75,25 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 
 | System | Not caught, normally |
 |---|---|
-| Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
+| Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none with glibc; with musl the three set-ID mutants and `fork_busy_cleared_early` |
 | Linux before 6.10, or a sandbox or container that refuses `mseal` | the nine sealing mutants, `seal_old_headers` |
-| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
-| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
+| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap`, and with musl those of the first line |
+| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the three core dump mutants, some early-fork mutants |
 | MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| NetBSD | `conceal_madvise`, the nine sealing mutants, `seal_old_headers` |
+| NetBSD | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the three core dump mutants, some early-fork mutants |
 | DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
+| Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion`, the three set-ID mutants, nearly all early-fork mutants |
 | illumos | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `recursion` |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
 | GNU/Hurd | `conceal_madvise`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
+
+Three more groups are new since 2026-12-29, and the systems without them in the table (MidnightBSD, DragonFly BSD, illumos, GNU/Hurd, Darwin) had their last complete run before that. Expect about the same there as on their nearest relative:
+
+- **The three set-ID mutants** are `setid_stale_errno`, `setid_errno_changed` and `at_secure_missing`. They change how the library asks `getauxval()` whether a program runs with somebody else's rights. Where the C library has `issetugid()` (musl, the BSDs, Solaris), it asks that instead.
+- **The three core dump mutants** are `nodump_not_again`, `conceal_nodump_not_again` and `generator_nodump_not_again`. A fork child asks again that secrets stay out of core dumps, which only a system needs that forgets it at a `fork()`: Solaris. (Linux catches them through a test that takes the marks away.)
+- **The early-fork mutants** are those whose names start with `fork_early_` or `raw_fork_`, and `fork_child_reset_twice`, `fork_child_trusts_wipe`, `fork_busy_cleared_early`, `fork_word_cleared`, `fork_waiters_spin`, `fork_handler_signals_open`, `fork_signals_stay_blocked` and `fork_faults_blocked`. They are about a child that allocates before the library's own `fork()` handler has run in it. That cannot happen where this handler always comes first (FreeBSD), and much of it cannot be tried where the kernel does not clear memory in fork children (Solaris), or where the C library allows no second `fork()` meanwhile (NetBSD, Solaris).
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 

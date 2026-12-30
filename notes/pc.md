@@ -103,3 +103,12 @@ child returns into the draw and gets the same random bytes as its parent. In
 the middle of a draw it goes on with a cleared state and reads outside its
 buffer. obsdmalloc does not have it: it refuses such a `fork()`. The fix is
 ready soon; nothing is pushed there before the owner is up.
+
+**23:40** Pushed, documents only: TESTING.md's table of mutants that are
+normally not caught now has tonight's new ones, in three named groups. It is
+from amd64. If one of your systems normally misses one that its row does not
+cover, please correct the row (PureDarwin's and the ppc64 ones above all).
+
+At `70221ad` so far: the complete suites pass on Linux x86_64 (glibc) and
+FreeBSD amd64, gcc and clang each. Running: musl, NetBSD, the Raspberry Pi 4,
+the RISC-V board, all mutants. Then Solaris.
