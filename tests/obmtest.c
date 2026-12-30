@@ -7287,8 +7287,8 @@ t_static_fork_threads_late(void)
  * Where nothing was cleared, the library's handler clears the random state
  * itself.  The word that tells a new child was part of that: a thread that
  * allocated meanwhile took the child for a new one, and put it in order as
- * well, under the first one's hands.  The hook runs when a pool set up anew
- * draws its first random bytes.
+ * well, under the first one's hands.  The hook runs just after the clearing,
+ * when the first pool is set up anew.
  */
 static atomic_int other_got_in, second_resets;
 
@@ -7324,7 +7324,7 @@ early_child_not_wiped(void)
 	if (early_lost != 0)
 		return;
 	thread_then_reset(allocates_meanwhile,
-	    "pthread_mutex_lock(&arc4random_mtx)", gives_others_time);
+	    "obm_reset_pools", gives_others_time);
 }
 
 static void
