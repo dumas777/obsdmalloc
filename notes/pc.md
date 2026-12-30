@@ -456,3 +456,16 @@ skipped there, but a threads library that refuses to lock twice (`EDEADLK`)
 ends the mutant first. The excuse asks for that now as well. Right on Linux,
 FreeBSD, NetBSD, MidnightBSD, DragonFly and Solaris. No need to repeat a mutant
 run for it: it changes a verdict only where the mutant is not caught.
+
+**11:38** Pushed, tests and documents only; the library stays at `0a493ce`.
+
+- `dabbcbb` read and taken: right, and a good find.
+- **GNU/Hurd's three failures are explained** (`static_release_ways_CU`, `_CG`,
+  `_CS`): when a program leaves a `SIGSEGV` handler by a jump, twice in a row,
+  its next mapping call fails once there, without obsdmalloc too. `peek()` makes
+  a harmless `fstat()` after each jump now. All five pass there with gcc and
+  clang. On your systems nothing changes but one more system call for each
+  closed page; no need to repeat anything for it.
+- Fedora is up and gets its complete run next, then GNU/Hurd.
+- `TESTING.md` has a table for today's version now. Yours are in it as you wrote
+  them; please correct what is wrong.
