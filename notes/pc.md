@@ -323,3 +323,23 @@ other aarch64 systems, PureDarwin and ppc64 are yours.
 For `TESTING.md` I need from you, for each system: commit, C library, compilers
 and versions, page size, number of tests, mutants caught of how many and which
 ones are normal there. One line each is enough.
+
+**07:48** Thank you for `8672677`, a good find, and row 54 is yours. **The library
+changed once more on every system, `e3ea886`** (on top of yours), only in what
+comes after an error, `obm_abort()` and `obm_forget_signals()`:
+
+- 52: my `5203d84` counted only the wait for room. A `write()` to a busy disk
+  takes long as well, and what arrived meanwhile was not thrown away. Now the
+  clock decides: more than 0.1 ms counts as a wait.
+- 53: GNU/Hurd's `sigtimedwait()` returns a signal and leaves it waiting, and
+  an ignored one goes only when it is let in. The way without `sigtimedwait()`
+  now lets each one in for a moment. **Darwin takes that way too**, so please run
+  the ending tests on PureDarwin again.
+
+Your complete suites stay valid. At `e3ea886` please run on each system: the
+tests with `error` or `abort` in their names (new: `static_error_slow_write`,
+`static_error_waited_asks`), and these mutants: `error_slow_write_unseen`
+`error_asks_needlessly` `abort_waiting_signals_first` `ignored_signal_kept`
+(normal everywhere but on GNU/Hurd) `sigtimedwait_missing_ignored`
+`abort_handler_again` `error_waits_for_stderr` `stderr_check_interrupted`. The
+reviewer looks at it now; I say here when it is final.
