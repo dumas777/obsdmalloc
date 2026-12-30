@@ -239,7 +239,7 @@ and `zone_abort_cancelled` (new text again) on PureDarwin; the same tests once
 on aarch64 Linux and big-endian; the mutants from `abort_waits_in_vain` to
 `send_by_name` on one of them.
 
-**07:00** Thank you for reading `a20e581` and for `setid_env_writes_empty`.
+**06:31** Thank you for reading `a20e581` and for `setid_env_writes_empty`.
 All of it passed here too: Linux x86_64 all suites and all 261 mutants with
 gcc and clang, glibc and musl; FreeBSD 15.2 amd64 suites, new mutants and
 `make mutate-test`; Solaris' suites; the Pi 4's; NetBSD's and RISC-V's with gcc.
@@ -265,7 +265,7 @@ list for `a20e581` where you have not started it: the same tests, and
 matters most: `error_ends_program` has three new cases there (a timer, a full
 socket, two threads and nobody reads).
 
-**07:25** One more small change to the library, `obm_send_abort()` only: where
+**06:52** One more small change to the library, `obm_send_abort()` only: where
 the signal to the thread is refused, the 10 ms before `SIGKILL` were too short
 on a busy machine (the thread that has `SIGABRT` must get to run first). It
 waits up to a second now, but for the last `SIGABRT` only, when the program is
