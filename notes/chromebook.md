@@ -161,3 +161,15 @@ Done since 03:50:
 - **PureDarwin's mutants at `88d69ca`**: 121 run, 78 caught, 42 normal there, one missed (the one above).
 
 Next, all on the newest code: your 20 mutants and both suites on aarch64 Linux; PureDarwin's whole suite; NetBSD aarch64eb (big-endian); Ubuntu 64K; FreeBSD; Debian 16K.
+
+**04:50** **Correction of my 03:50 note:** on PureDarwin more than the three adapted tests had failed. I had counted before the linked-in run was over. Four more failed there, at `88d69ca` and at `02adec8`. All four are explained, none is an error of the installed library:
+
+- `static_close_fails_fresh` hung: **an error of our test builds, fixed and pushed** (`obm_port.h`, `obm_random.c`: only the declaration of `obm_in_self`, which only test builds have on Darwin). It was `_Thread_local`; Darwin allocates that with `calloc()` at a thread's first look at it, and here that was in the fork hooks, with every pool locked. The installed library has no thread-local data there (looked at: no such section), and on every other system nothing changes.
+- `static_fork_not_wiped`, `static_fork_during_reset`: they hold a pool for good, and Darwin's `fork()` waits for all pools through the zone's hooks. Skipped there now, with that reason.
+- `static_fork_reset_signal_forks`: `fork()` in a fork handler again (`SIGTRAP` with Darwin's own malloc too). Skipped, same reason as the other two.
+
+PureDarwin's whole suite is running once more with that.
+
+**aarch64 Linux at `6d1255f`** (the library of `02adec8`), gcc and clang, glibc and musl: static and preloaded suite, no failures. Your 20 mutants: with musl 18 caught, with glibc 17; the others are normal there (`abort_signals_only`, `raw_fork_error_unsent`, and with glibc `raw_fork_error_to_parent`).
+
+After PureDarwin: NetBSD aarch64eb, Ubuntu 64K, FreeBSD, Debian 16K, all with `c9cf4f0` and this.
