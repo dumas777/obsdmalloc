@@ -3510,6 +3510,12 @@ sigpending_is_asked(void)
 	_exit(33);
 }
 
+static void
+sigpending_counts(void)
+{
+	obm_test_on_pthread_call("sigpending", sigpending_is_asked, 0);
+}
+
 /* 1: the library asked; 0: it did not, and the program ended */
 static int
 error_asks(int full)
@@ -3528,7 +3534,11 @@ error_asks(int full)
 		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
 		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
 		signal(SIGABRT, returns_from_signal);
-		obm_test_on_pthread_call("sigpending", sigpending_is_asked, 0);
+		if (full)
+			sigpending_counts();
+		else	/* on a slow or busy machine, too, no time goes by */
+			obm_test_on_pthread_call("obm_abort",
+			    sigpending_counts, 1);
 		makes_error();
 		_exit(3);
 	}
@@ -3539,53 +3549,10 @@ error_asks(int full)
 	return 0;
 }
 
-/*
- * Whether a new process here can write a line to a pipe, and do what comes
- * around that, well within the tenth of a millisecond that the library allows.
- */
-static int
-writes_at_once(void)
-{
-	struct timespec t0, t1;
-	struct sigaction sa;
-	struct pollfd p;
-	sigset_t set, was;
-	int fds[2], status;
-	pid_t pid;
-
-	pid = fork();
-	CHECK(pid >= 0);
-	if (pid == 0) {
-		CHECK(pipe(fds) == 0);
-		p.fd = fds[1];
-		p.events = POLLOUT;
-		(void)sigfillset(&set);
-		CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
-		(void)sigprocmask(SIG_BLOCK, &set, &was);
-		(void)poll(&p, 1, 0);
-		(void)!write(fds[1], "an error of this length or so\n", 30);
-		(void)sigaction(SIGABRT, NULL, &sa);
-		CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
-		_exit((t1.tv_sec - t0.tv_sec) * 1000000000LL + t1.tv_nsec -
-		    t0.tv_nsec > 50 * 1000);
-	}
-	CHECK(waitpid(pid, &status, 0) == pid);
-	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
 static void
 t_static_error_asks_little(void)
 {
-	int i, at_once = 0;
-
-	for (i = 0; i < 100; i++) {	/* a busy machine may take its time */
-		if (!error_asks(0))
-			return;
-		at_once += writes_at_once();
-	}
-	if (at_once < 10)
-		skip("writing a line takes too long here for a difference");
-	CHECK(!"it always asks");
+	CHECK(!error_asks(0));
 }
 
 static void

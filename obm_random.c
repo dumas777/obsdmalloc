@@ -321,6 +321,10 @@ obm_abort(const char *msg, size_t len)
 	(void)sigemptyset(&old);
 	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	late = clock_gettime(CLOCK_MONOTONIC, &t0) != 0;
+#ifdef OBM_TEST_HOOKS
+	if (obm_test_pthread_call("obm_abort") != 0)
+		t0.tv_sec += 1000;	/* as if no time went by */
+#endif
 	if (len != 0 && obm_error_message(msg, len))
 		late = 1;
 	/*
