@@ -486,3 +486,10 @@ workaround or a reason in the documents.
   ask it, after a failure only. Where they passed until now, nothing changes.
 - Finished since the last note: Solaris' suites and its 41 mutants with gcc, all
   of DragonFly, `make mutate-test` here, Fedora's suite with gcc.
+
+**12:03** Pushed, `tests/mutate.py` only: an entry in `NORMAL` may be a list of
+reasons, one is enough. `fork_early_signals_open` needs that: on illumos its
+tests are skipped (libc holds signals back in fork handlers), on others the
+kernel cannot wipe. Changes a verdict only where that mutant is not caught;
+nothing to repeat for you. OmniOS is up too; it and OpenIndiana get complete
+runs, GNU/Hurd and Fedora are in theirs.

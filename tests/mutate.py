@@ -1381,6 +1381,7 @@ ZONE_MUTANTS = [
 #                   suite, or says when it runs that it is skipped here, and
 #                   why; and function(), if there is one, says so too
 #   ('probe', function, reason)   function() says so
+# or a list of these, where systems have different reasons: one is enough
 SEAL_WITNESS = [
     ('\tr = syscall(SYS_mseal, p, len, 0);\n',
      '\tr = syscall(SYS_mseal, p, len, 0);\n\tif (r == 0)\n\t\tabort();\n'),
@@ -1512,8 +1513,9 @@ NORMAL = {
     'fork_early_reentry_waits': ('unreached', RAW_CHILD_WITNESS,
         RAW_CHILD_REASON),
     'raw_fork_in_malloc': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),
-    'fork_early_signals_open': ('unreached', RAW_CHILD_WITNESS,
-        RAW_CHILD_REASON),
+    # Solaris, illumos: libc holds signals back meanwhile, the tests say
+    'fork_early_signals_open': [('notest', None, 'see its test'),
+        ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON)],
     'fork_signals_stay_blocked': ('unreached', RAW_CHILD_WITNESS,
         RAW_CHILD_REASON),
     'fork_busy_cleared_early': ('notest', None, 'see its test'),
@@ -2073,10 +2075,17 @@ def skipped_here(test, static):
 
 def normal_here(mutant):
     """Why no test can catch this mutant on this system, or None."""
+    why = NORMAL.get(mutant[0], [])
+    for w in why if isinstance(why, list) else [why]:
+        reason = excused(mutant, *w)
+        if reason:
+            return reason
+    return None
+
+
+def excused(mutant, kind, arg, reason):
+    """The reason, if this one holds on this system, or None."""
     name, path, _, how, extra = mutant
-    if name not in NORMAL:
-        return None
-    kind, arg, reason = NORMAL[name]
     if kind == 'unreached':
         holds = not check(name + '-reached', path, arg, how, extra)
     elif kind == 'notest':
