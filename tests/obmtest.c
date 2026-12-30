@@ -1337,6 +1337,9 @@ t_recallocarray_after_free(void)
 	(void)recallocarray(p, 32, 33, 1);
 }
 
+/* what the early fork handler below does in the child */
+static void (*volatile atfork_child_does)(void);
+
 /*
  * Which mappings stay out of core dumps: Linux says so in
  * /proc/self/smaps, FreeBSD in the sysctl kern.proc.vmmap.  Elsewhere
@@ -1474,16 +1477,18 @@ core_has_mark(const unsigned char *core, size_t len, int which)
 	return 0;
 }
 
-/* The same as above, read from the core file of a child that aborts. */
+/*
+ * Fork a child that calls fill() and aborts, in a directory of its own, and
+ * have look() search each core file there.
+ */
 static void
-t_conceal_nodump(void)
+search_core_files(void (*fill)(void),
+    void (*look)(const unsigned char *, size_t))
 {
-	static const size_t sizes[] = { 40, 2000, 3000, 5000, 1 << 20 };
-	enum { N = sizeof(sizes) / sizeof(sizes[0]) };
 	char dir[] = "/tmp/obmcoreXXXXXX", path[sizeof(dir) + 300];
 	struct rlimit rl;
 	struct dirent *e;
-	int i, fd, status, files = 0;
+	int fd, status, files = 0;
 	off_t len;
 	pid_t pid;
 	DIR *d;
@@ -1498,19 +1503,7 @@ t_conceal_nodump(void)
 		rl.rlim_cur = rl.rlim_max;
 		if (setrlimit(RLIMIT_CORE, &rl) != 0 || chdir(dir) != 0)
 			_exit(1);
-		for (i = 0; i < N; i++) {
-			char *p = malloc_conceal(sizes[i]);
-			char *q = malloc(sizes[i]);
-
-			if (p == NULL || q == NULL)
-				_exit(1);
-			core_mark((unsigned char *)q, i);
-			core_mark((unsigned char *)p, N + i);
-			p = realloc(p, sizes[i] * 3);	/* still concealed */
-			if (p == NULL)
-				_exit(1);
-			core_mark((unsigned char *)p, 2 * N + i);
-		}
+		fill();
 		signal(SIGABRT, SIG_DFL);
 		raise(SIGABRT);
 		_exit(1);
@@ -1532,19 +1525,68 @@ t_conceal_nodump(void)
 		core = mmap(NULL, (size_t)len, PROT_READ, MAP_PRIVATE, fd, 0);
 		close(fd);
 		unlink(path);
-		rmdir(dir);	/* also if a CHECK below fails */
+		rmdir(dir);	/* also if a CHECK in look() fails */
 		CHECK(core != MAP_FAILED);
-		for (i = 0; i < N; i++) {
-			CHECK(core_has_mark(core, (size_t)len, i));
-			CHECK(!core_has_mark(core, (size_t)len, N + i));
-			CHECK(!core_has_mark(core, (size_t)len, 2 * N + i));
-		}
+		look(core, (size_t)len);
 		munmap(core, (size_t)len);
 	}
 	closedir(d);
 	rmdir(dir);
 	if (files == 0)
 		skip("the system wrote no core file into /tmp");
+}
+
+enum { CORE_SIZES = 5 };
+
+static void
+fill_conceal(void)
+{
+	static const size_t sizes[CORE_SIZES] =
+	    { 40, 2000, 3000, 5000, 1 << 20 };
+	int i;
+
+	for (i = 0; i < CORE_SIZES; i++) {
+		char *p = malloc_conceal(sizes[i]);
+		char *q = malloc(sizes[i]);
+
+		if (p == NULL || q == NULL)
+			_exit(1);
+		core_mark((unsigned char *)q, i);
+		core_mark((unsigned char *)p, CORE_SIZES + i);
+		p = realloc(p, sizes[i] * 3);	/* still concealed */
+		if (p == NULL)
+			_exit(1);
+		core_mark((unsigned char *)p, 2 * CORE_SIZES + i);
+	}
+}
+
+static void
+look_conceal(const unsigned char *core, size_t len)
+{
+	int i;
+
+	/* from before the fork: Solaris' children do not inherit the mark */
+	CHECK(!core_has_mark(core, len, 3 * CORE_SIZES));
+	CHECK(!core_has_mark(core, len, 3 * CORE_SIZES + 1));
+
+	for (i = 0; i < CORE_SIZES; i++) {
+		CHECK(core_has_mark(core, len, i));
+		CHECK(!core_has_mark(core, len, CORE_SIZES + i));
+		CHECK(!core_has_mark(core, len, 2 * CORE_SIZES + i));
+	}
+}
+
+/* The same as above, read from the core file of a child that aborts. */
+static void
+t_conceal_nodump(void)
+{
+	unsigned char *small = malloc_conceal(40);
+	unsigned char *large = malloc_conceal(100000);
+
+	CHECK(small != NULL && large != NULL);
+	core_mark(small, 3 * CORE_SIZES);
+	core_mark(large, 3 * CORE_SIZES + 1);
+	search_core_files(fill_conceal, look_conceal);
 }
 #endif
 
@@ -3607,6 +3649,166 @@ t_static_secrets_nodump(void)
 	CHECK(not_dumped((void *)(a[4] + pg), a[5] - 2 * pg));
 	CHECK(a[7] == 0 || not_dumped((void *)(a[7] + pg), pg));
 	CHECK(not_dumped((void *)a[0], a[1]));
+}
+
+#if defined(MADV_DONTDUMP) && defined(MADV_DODUMP)
+/*
+ * Solaris' fork children do not inherit MADV_DONTDUMP: the keys and all memory
+ * from malloc_conceal() were in their core files.  Linux' children do, so a
+ * fork handler that runs before the library's takes the marks away.
+ */
+static struct {
+	char *p;
+	size_t len;
+} unmarked[8];
+static int unmark_errors;
+
+static void
+unmark_in_child(void)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		/* no allocation here: it would put the child in order */
+		if (unmarked[i].len != 0 && madvise(unmarked[i].p,
+		    unmarked[i].len, MADV_DODUMP) != 0)
+			unmark_errors++;
+}
+
+static void
+t_static_fork_nodump(void)
+{
+	static const size_t sizes[4] = { 40, 2000, 100000, 3 << 20 };
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 0;
+	uintptr_t a[9];
+	pid_t pid;
+	int i, status;
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	for (i = 0; i < 4; i++) {
+		char *p = malloc_conceal(sizes[i]);
+		char *lo = (char *)((uintptr_t)p & ~(pg - 1));
+
+		CHECK(p != NULL);
+		unmarked[n].p = lo;
+		unmarked[n++].len = ((size_t)(p - lo) + sizes[i] + pg - 1) &
+		    ~(pg - 1);
+	}
+	unmarked[n].p = (char *)a[0];
+	unmarked[n++].len = a[1];
+	unmarked[n].p = (char *)(a[4] + pg);
+	unmarked[n++].len = a[5] - 2 * pg;
+	if (a[7] != 0) {
+		unmarked[n].p = (char *)(a[7] + pg);
+		unmarked[n++].len = pg;
+	}
+	atfork_child_does = unmark_in_child;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(unmark_errors == 0);
+		for (i = 0; i < (int)n; i++) {
+			if (!not_dumped(unmarked[i].p, unmarked[i].len))
+				fprintf(stderr, "area %d would be in a core "
+				    "file\n", i);
+			CHECK(not_dumped(unmarked[i].p, unmarked[i].len));
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#define HAVE_FORK_NODUMP
+#endif
+#elif defined(HAVE_CORE_FILE)
+/*
+ * The child writes the three areas into a file straight from where they are;
+ * nothing of them may be in its core file.
+ */
+static struct secret_area {
+	const char *what;
+	uintptr_t at;
+	size_t len;
+} secret_areas[3];
+static int secrets_fd = -1;
+
+static void
+fill_secrets(void)
+{
+	unsigned char *p = malloc(100);
+	int i;
+
+	if (p == NULL)
+		_exit(1);
+	core_mark(p, 0);		/* ordinary memory is dumped */
+	for (i = 0; i < 3; i++)
+		if (secret_areas[i].len != 0 && write(secrets_fd,
+		    (void *)secret_areas[i].at, secret_areas[i].len) !=
+		    (ssize_t)secret_areas[i].len)
+			_exit(1);
+}
+
+static void
+look_secrets(const unsigned char *core, size_t len)
+{
+	unsigned char part[32];
+	size_t at, j;
+	off_t off = 0;
+	int i, k, parts, found;
+
+	CHECK(core_has_mark(core, len, 0));
+	for (i = 0; i < 3; i++) {
+		parts = found = 0;
+		/* a few parts of each that are not mostly zeros */
+		for (at = 0; at + 32 <= secret_areas[i].len && parts < 4;
+		    at += 32) {
+			CHECK(pread(secrets_fd, part, 32, off + (off_t)at) ==
+			    32);
+			for (j = 0, k = 0; j < 32; j++)
+				k += part[j] != 0;
+			if (k < 24)
+				continue;
+			parts++;
+			for (j = 0; j + 32 <= len; j++)
+				if (core[j] == part[0] &&
+				    memcmp(core + j, part, 32) == 0)
+					break;
+			if (j + 32 <= len) {
+				found++;
+				fprintf(stderr, "bytes %zu to %zu of %s are "
+				    "in the core file\n", at, at + 31,
+				    secret_areas[i].what);
+			}
+		}
+		CHECK(found == 0);
+		CHECK(secret_areas[i].len == 0 || parts > 0);
+		off += (off_t)secret_areas[i].len;
+	}
+}
+
+static void
+t_static_secrets_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[9];
+	FILE *f = tmpfile();
+
+	CHECK(f != NULL);
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	secrets_fd = fileno(f);
+	secret_areas[0].what = "the options page";
+	secret_areas[0].at = a[0];
+	secret_areas[0].len = a[1];
+	secret_areas[1].what = "the pools' random state";
+	secret_areas[1].at = a[4] + pg;
+	secret_areas[1].len = a[5] - 2 * pg;
+	secret_areas[2].what = "the process-wide random state";
+	secret_areas[2].at = a[7] + pg;
+	secret_areas[2].len = a[7] == 0 ? 0 : pg;
+	search_core_files(fill_secrets, look_secrets);
+	fclose(f);
 }
 #endif
 
@@ -6215,7 +6417,6 @@ static volatile size_t atfork_page;
 static volatile int atfork_raises;	/* fork_handler_forks */
 static void (*volatile atfork_prepare_does)(void);
 static void (*volatile atfork_parent_does)(void);
-static void (*volatile atfork_child_does)(void);
 
 static void
 atfork_prepare(void)
@@ -8422,8 +8623,11 @@ static const struct test tests[] = {
 	    "random state modified" },
 	{ "static_generator_spoiled", t_static_generator_spoiled, NULL,
 	    E_ABORT, "random generator's state modified" },
-#ifdef HAVE_NOT_DUMPED
+#if defined(HAVE_NOT_DUMPED) || defined(HAVE_CORE_FILE)
 	{ "static_secrets_nodump", t_static_secrets_nodump, NULL, E_OK, NULL },
+#endif
+#ifdef HAVE_FORK_NODUMP
+	{ "static_fork_nodump",	t_static_fork_nodump,	NULL,	E_OK, NULL },
 #endif
 	{ "static_setid_env",	t_static_setid_env,	NULL,	E_OK, NULL },
 	{ "static_setid_env_empty", t_static_setid_env_empty, NULL, E_OK, NULL },
@@ -8716,8 +8920,10 @@ main(int argc, char *argv[])
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
 				/* core dumps from expected aborts are noise */
-				if (strcmp(argv[1], "conceal_nodump") != 0)
-					no_core();	/* it may need one */
+				if (strcmp(argv[1], "conceal_nodump") != 0 &&
+				    strcmp(argv[1], "static_secrets_nodump") !=
+				    0)		/* these may need one */
+					no_core();
 				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
 				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);
 				tests[i].fn();

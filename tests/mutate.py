@@ -220,7 +220,7 @@ MUTANTS = [
     # built as without the kernel's wipe (Solaris), which would hide it
     ('random_forked_lazy', 'obm_random.c',
      [('\t} else {\n\t\tobm_explicit_bzero(rs, sizeof(*rs));\n'
-       '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n\t}\n', '\t}\n')],
+       '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n', '\t} else {\n')],
      'static:static_fork_random_cleared',
      ['-DOBM_RANDOM_FALLBACK'] + EMBRANDOM),
     ('pool_rng_shared', 'obsdmalloc.c',
@@ -835,8 +835,24 @@ MUTANTS = [
      [('\t\t\t(void)madvise(&malloc_readonly,\n'
        '\t\t\t    sizeof(malloc_readonly), MADV_DONTDUMP);\n', ''),
       ('\t\t\t(void)madvise((void *)&malloc_readonly,\n'
-       '\t\t\t    sizeof(malloc_readonly), MADV_NOCORE);\n', '')],
+       '\t\t\t    sizeof(malloc_readonly), MADV_NOCORE);\n', ''),
+      # a fork child would make good what is missing (OBM FIX #74)
+      ('\t\t(void)madvise((void *)&malloc_readonly,\n'
+       '\t\t    sizeof(malloc_readonly), MADV_DONTDUMP);\n',
+       '\t\t(void)0;\n')],
      'static:static_secrets_nodump', []),
+    ('nodump_not_again', 'obsdmalloc.c',
+     [('\t\tobm_nodump_again(lost & 1);\n',
+       '\t\tif (0) obm_nodump_again(lost & 1);\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_nodump_not_again', 'obsdmalloc.c',
+     [('\t\t(void)madvise(MASK_POINTER(p), len, MADV_DONTDUMP);\n',
+       '\t\t(void)len;\n')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('generator_nodump_not_again', 'obm_random.c',
+     [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
+       '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\t')],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
     ('at_secure_missing', 'obsdmalloc.c',
      [('\treturn missing ? -1 : secure;', '\t(void)missing;\n\treturn secure;')],
      'static:static_no_at_secure', []),
@@ -1161,6 +1177,10 @@ RAW_CHILD_WITNESS = [
 RAW_CHILD_REASON = ('the kernel cannot wipe memory in fork children, which is '
                     'how the library notices a child made past the C '
                     'library\'s fork()')
+NODUMP_WITNESS = [('\t\tobm_nodump_again(lost & 1);\n', '\t\tabort();\n')]
+NODUMP_REASON = ('fork children inherit what stays out of core dumps here, or '
+                 'nothing can be kept out')
+
 NORMAL = {
     'atfork': ('unreached',
         [('\tif (pthread_atfork(obm_atfork_prepare, NULL, ',
@@ -1229,6 +1249,12 @@ NORMAL = {
     'fork_child_reset_twice': ('notest', None, 'see its test'),
     'options_page_dumped': ('notest', None,
         'the system has no way to keep a mapping out of core dumps'),
+    'nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'conceal_nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
+    'generator_nodump_not_again': ('unreached',
+        [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
+          '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\tabort();')],
+        NODUMP_REASON),
     'setid_stale_errno': ('unreached',
         [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
           '\tabort();\n\tsecure = 0;')],

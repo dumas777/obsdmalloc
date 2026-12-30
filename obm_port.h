@@ -577,6 +577,20 @@ struct {								\
 /* ------------------------------------------------------------------ */
 
 /*
+ * OBM FIX (#74): MADV_DONTDUMP again in fork children?  Linux' inherit it.
+ * Solaris 11.4's do not (measured), and no header says so: everywhere else
+ * the child marks again what must stay out of core dumps.  Test builds do so
+ * on Linux too.
+ */
+#ifndef OBM_NODUMP_AGAIN
+#if defined(MADV_DONTDUMP) && (!defined(__linux__) || defined(OBM_TEST_HOOKS))
+#define OBM_NODUMP_AGAIN	1
+#else
+#define OBM_NODUMP_AGAIN	0
+#endif
+#endif
+
+/*
  * MAP_CONCEAL marks the pool used by malloc_conceal(): keep it out of
  * core dumps.  The allocator also recognises that pool by a non-zero
  * mmap flag (memory freed there is always cleared), so it must be
@@ -585,7 +599,7 @@ struct {								\
  *   itself does this.
  *   Otherwise OBM_MAP_CONCEAL is a private bit that obm_mmap() strips
  *   before calling mmap(2), and turns into madvise(MADV_DONTDUMP) where
- *   that exists (Linux).  Without either, concealed memory may appear in
+ *   that exists (Linux, Solaris).  Without either, concealed memory may appear in
  *   core dumps.  The bit must differ from every flag the allocator passes.
  */
 #if defined(MAP_CONCEAL)

@@ -80,6 +80,12 @@ The same instance then checked these four fixes, and found that the one for find
 
 After that it had nothing left against this code.
 
+Another flaw turned up in the evening, because a test's reason for being skipped was untrue. The review had only read the code for Solaris:
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 17 | Low | On Solaris, all that the library keeps out of core dumps was in the core file of a `fork()` child: memory from `malloc_conceal()`, the random state, the canaries' key. That system does not pass on to a child what `madvise(MADV_DONTDUMP)` asked for. In v0.1.0 too. | OBM 74: the child asks again. Shown with a small program without obsdmalloc on Solaris 11.4; Linux and FreeBSD do pass it on |
+
 It also listed four limits that remain. A child made past the C library's `fork()` in a signal handler that then returns into malloc can hang (see "Residual risks" in SECURITY.md). So can a child of a `fork()` that comes while another thread is still setting the allocator up, which needs a thread that exists before the first allocation. On Darwin, a signal handler that allocates can hang in the few instructions between the release of the fork lock's mark and the new code (by reading only, not tried there). And a kernel that cleared memory at one `fork()` and not at the next would not be noticed; none is known.
 
 ## Limits of this review

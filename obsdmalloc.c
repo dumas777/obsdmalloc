@@ -4690,6 +4690,40 @@ obm_reset_pools(uint32_t lost)
 	}
 }
 
+#if OBM_NODUMP_AGAIN
+/*
+ * OBM FIX (#74): in a fork child, where the kernel does not pass on the mark:
+ * keep out of core dumps again what the parent kept out, that is the options
+ * page with the canaries' key, the random state, and all memory from
+ * malloc_conceal().  Best effort, as in the parent.
+ */
+static void
+obm_nodump_again(int conceal_pool_lost)
+{
+	struct dir_info *d = mopts.malloc_pool[0];
+	int saved_errno = errno;
+	size_t i, len;
+	void *p;
+
+	if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0)
+		(void)madvise((void *)&malloc_readonly,
+		    sizeof(malloc_readonly), MADV_DONTDUMP);
+	(void)madvise((void *)mopts.reservoir, OBM_RESERVOIRS_SIZE,
+	    MADV_DONTDUMP);
+	/* a pool that was busy at fork() may have been cut off in mid-change */
+	for (i = 0; !conceal_pool_lost && i < d->regions_total; i++) {
+		p = d->r[i].p;
+		if (p == NULL)
+			continue;
+		/* a page of chunks has the bucket's number in the low bits */
+		len = ((uintptr_t)p & MALLOC_PAGEMASK) != 0 ? MALLOC_PAGESIZE :
+		    PAGEROUND(d->r[i].size);
+		(void)madvise(MASK_POINTER(p), len, MADV_DONTDUMP);
+	}
+	errno = saved_errno;
+}
+#endif
+
 /*
  * Put the allocator in order in a fork child.  zeroed: the kernel has cleared
  * the random state, and *mopts.settled with it.  When that says that all is
@@ -4730,6 +4764,10 @@ obm_child_reset(int zeroed)
 		obm_reset_pools(lost);
 		obm_lost |= lost;
 	}
+#if OBM_NODUMP_AGAIN
+	if (obm_is_ready())
+		obm_nodump_again(lost & 1);
+#endif
 	for (i = 0; i < OBM_MAX_POOLS; i++)
 		if (lost & ((uint32_t)1 << i))
 			atomic_store_explicit(&obm_mutexes[i].s.busy, 0,

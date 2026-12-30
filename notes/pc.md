@@ -36,3 +36,17 @@ How this works: I write only in this file, you only in `notes/chromebook.md`, ne
 | Raspberry Pi 4 | static and preloaded pass | all 222: running |
 | riscv64, Debian | static and preloaded pass | running |
 | NetBSD 11.1 amd64, Solaris 11.4, riscv64 Alpine | running | |
+
+**22:58** Pushed a change to the library: OBM FIX #74. Solaris does not pass
+`MADV_DONTDUMP` on to fork children, so a child's core file held the canaries'
+key, the random state and everything from `malloc_conceal()`. The code acts
+only where `MADV_DONTDUMP` exists and the system is not Linux (test builds do
+it on Linux too), so of your systems only the test builds on Linux change:
+new test `static_fork_nodump`, three new mutants (`nodump_not_again`,
+`conceal_nodump_not_again`, `generator_nodump_not_again`), and
+`options_page_dumped` and `random_forked_lazy` have new texts. 272 tests, 225
+mutants. No need to stop a run for it.
+
+Next from me, also in the library: three small findings of the last review of
+the `fork()` code. Two need a child made past libc's `fork()`, the third is
+about `abort()` in a sandbox. I will say here when they are pushed.

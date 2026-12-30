@@ -597,6 +597,10 @@ obm_random_forked(void)
 	} else {
 		obm_explicit_bzero(rs, sizeof(*rs));
 		obm_explicit_bzero(rsx, sizeof(*rsx));
+#if OBM_NODUMP_AGAIN
+		(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),
+		    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);	/* OBM FIX (#74) */
+#endif
 	}
 	/* before the threads library is ready, nobody has used the lock */
 	if (obm_threads_ready() &&
