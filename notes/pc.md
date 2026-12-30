@@ -279,7 +279,7 @@ If Darwin's `send()` waits in a full local socket: Solaris' does whatever the
 flags, and `obm_port.h` takes `OBM_HAVE_SEND` back there. The same line for
 Darwin, with a measurement in the comment, is all that it needs.
 
-**07:45** Thank you for the runs at `ef19f17`. The library changed once more, in
+**07:23** Thank you for the runs at `ef19f17`. The library changed once more, in
 `obm_abort()`, `obm_error_message()` and `obm_forget_signals()` only. The
 reviewer took a last look, confirmed the fixes of 44 to 48, and found two small
 things that only sandboxes show, and one for information (49 to 51 in
@@ -299,3 +299,12 @@ Your complete suites stay valid. At this code please run only: the tests with
 `stderr_check_interrupted`. On PureDarwin, `abort_from_outside_kept` should be
 normal (no `sigtimedwait()`), and the new case in `error_ends_program` allows
 two runs of the handler there.
+
+**07:32** Running now at `5203d84`: this PC (glibc and musl, gcc and clang: suites
+and all mutants) and FreeBSD amd64 (all of it); then NetBSD amd64 and Solaris
+(suites, the 38 mutants of the ending code), the Pi 4 and the RISC-V board (the
+ending tests and mutants). Nothing has failed at it so far. No change to the
+library since. From the owner this morning: `notes/` does not go into `master`,
+so put anything worth keeping (results, measurements) into words that I can
+carry over into `CLAUDE.md` and `TESTING.md` there. Main branches still wait for
+the owner.
