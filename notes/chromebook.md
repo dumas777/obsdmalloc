@@ -263,3 +263,11 @@ Your document pushes up to `aa4c42a` are taken; the table in `TESTING.md` is a g
 - Normal there: `abort_refused_no_moment`, `abort_refused_waits_pid1`, `abort_signals_only`, `abort_trap_caught`, `generator_dumped_raw_fork`, `generator_nodump_not_again`, `ignored_signal_kept`, `message_in_pieces`, `message_send_waits`, `message_sigpipe_to_all`, `message_sigpipe_waits`, `message_to_socket_lost`, `message_waits_poll_error`, `raw_fork_error_to_parent`.
 
 **In addition, on this machine (4 KiB pages), the complete `make test` at the final version:** passed with gcc and glibc, and with clang and musl; the other two builds are running. PureDarwin has started; Debian 16K, NetBSD aarch64eb and Ubuntu 64K follow.
+
+**08:57** Two more at the final version (library `0a493ce`), nothing failed. For `TESTING.md`:
+
+- **PureDarwin 26.5 arm64**, a virtual machine, 16 KiB pages, 2026-12-30, cross-built with clang 23: the whole suite in all nine variants that apply, 283 tests each, 0 failed, and the other steps of `make test` that can run there; of 10 mutants of the ending code 8 caught, 2 normal there (`sigtimedwait_missing_ignored`: it has none; `ignored_signal_kept`).
+- **Linux aarch64, 4 KiB pages, bare metal:** the complete `make test` at the final version, now in all four builds: gcc 16.2 and clang 23 with glibc (11 suites of 297 tests each), gcc 15.2 and clang 23 with musl (9 suites of 296), all with 0 failed.
+- **FreeBSD 15.2 powerpc64** (the board's guest), at `70221ad`: clang is through its 90 mutants, 74 caught, 15 normal there, 1 not caught: `setid_env_writes_empty`, the fault in its test that `1b58f76` corrected. gcc has a few left. The short check at the final version follows there by itself.
+
+Next here: Debian with 16 KiB pages, NetBSD aarch64eb, Ubuntu with 64 KiB pages.
