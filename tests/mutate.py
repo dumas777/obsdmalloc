@@ -1457,8 +1457,10 @@ NORMAL = {
     'abort_refused_waits_pid1': ('notest', None, 'see its test'),
     'ignored_signal_kept': ('probe', lambda: ignoring_forgets(),
         'to ignore a signal that waits throws it away here, blocked or not'),
-    'abort_from_outside_kept': ('probe', lambda: takes_no_signals(),
-        'a signal that waits cannot be taken here, only ignored'),
+    'abort_from_outside_kept': ('probe', lambda: takes_no_signals() or
+        signals_merge(),
+        'a signal that waits cannot be taken here, only ignored, or two '
+        'waiting SIGABRTs are one here'),
     'message_sigpipe_waits': ('probe', lambda: pipe_hangs_up(),
         'poll() here says of a pipe that nobody reads, and the message is not '
         'written'),
@@ -1470,9 +1472,10 @@ NORMAL = {
         'poll() here says that a socket takes data when it does'),
     'abort_refused_no_moment': ('probe', lambda: kill_is_at_once(),
         'a signal to the whole process arrives here before kill() returns'),
-    'signals_forgotten_by_ignoring': ('probe', lambda: timers_go_on(),
-        'interval timers go on here when their signal is ignored for a '
-        'moment, or there is no sigtimedwait()'),
+    'signals_forgotten_by_ignoring': ('probe', lambda: takes_no_signals() or
+        signals_merge(),
+        'sigtimedwait() leaves the signal waiting here, or there is none, so '
+        'the other way is the only one; or two waiting SIGABRTs are one here'),
     'sigtimedwait_missing_ignored': ('probe', lambda: no_sigtimedwait(),
         'there is no sigtimedwait() here, so the other way is the only one'),
     'message_sigpipe_to_all': ('probe', lambda: sigpipe_to_thread(),
@@ -1736,41 +1739,6 @@ int main(void) {
 }
 ''' % REPO
 
-TIMER_C = '''
-#include "%s/obm_port.h"
-#include <sys/time.h>
-static volatile sig_atomic_t ticks;
-static void tick(int s) { (void)s; ticks++; }
-int main(void) {
-#if OBM_HAVE_SIGTIMEDWAIT
-	struct itimerval v = { { 0, 20000 }, { 0, 20000 } };
-	struct timespec ts = { 0, 100 * 1000 * 1000 };
-	struct sigaction ignore, sa;
-	sigset_t s;
-	int i;
-	memset(&ignore, 0, sizeof(ignore));
-	ignore.sa_handler = SIG_IGN;
-	(void)sigemptyset(&ignore.sa_mask);
-	sa = ignore;
-	sa.sa_handler = tick;
-	(void)sigaction(SIGALRM, &sa, NULL);
-	(void)sigemptyset(&s);
-	(void)sigaddset(&s, SIGALRM);
-	(void)sigprocmask(SIG_BLOCK, &s, NULL);
-	(void)setitimer(ITIMER_REAL, &v, NULL);
-	(void)nanosleep(&ts, NULL);
-	(void)sigaction(SIGALRM, &ignore, NULL);
-	(void)sigaction(SIGALRM, &sa, NULL);
-	(void)sigprocmask(SIG_UNBLOCK, &s, NULL);
-	for (i = 0; i < 20 && ticks < 2; i++)
-		(void)nanosleep(&ts, NULL);
-	return ticks < 2;
-#else
-	return 0;		/* that is what the library does here */
-#endif
-}
-''' % REPO
-
 SIGPIPE_C = '''
 #include <poll.h>
 #include <pthread.h>
@@ -1878,10 +1846,6 @@ def kill_is_at_once():
     return probe('probe_kill_now', KILL_NOW_C) == 0
 
 
-def timers_go_on():
-    return probe('probe_timer', TIMER_C) == 0
-
-
 def sigpipe_to_thread():
     return probe('probe_sigpipe', SIGPIPE_C) == 0
 
@@ -1914,6 +1878,33 @@ int main(void) {
 	if (sigtimedwait(&s, 0, &none) != SIGUSR2 || sigpending(&s) != 0)
 		return 0;
 	return !sigismember(&s, SIGUSR2);	/* GNU/Hurd leaves it there */
+}
+""") == 0
+
+
+def signals_merge():
+    """a signal that waits for the process and the same one for this thread
+    are delivered as one (DragonFly)"""
+    return probe('probe_merge', """
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t n;
+static void count(int s) { (void)s; n++; }
+int main(void) {
+	struct sigaction sa;
+	sigset_t s;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = count;
+	sigaction(SIGUSR2, &sa, 0);
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &s, 0);
+	kill(getpid(), SIGUSR2);
+	raise(SIGUSR2);
+	pthread_sigmask(SIG_UNBLOCK, &s, 0);
+	return n != 1;
 }
 """) == 0
 

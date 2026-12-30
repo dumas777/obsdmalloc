@@ -372,7 +372,16 @@ wait, too. That is the reviewer's own proposal, and he has nothing else left.
   come before its fuzzing.
 - Here: FreeBSD 15.2 amd64 (at `5203d84`) and the Raspberry Pi 4 (at `bce4e1f`)
   are through their suites and mutants, NetBSD amd64 (`5203d84`) is at its
-  mutants with clang, this PC (`5203d84`) at its musl mutants. Each gets the
+  mutants with clang, this PC (`0a493ce`) at its musl mutants. Each gets the
   short check at `0a493ce` after that; the Pi is at it now. MidnightBSD, DragonFly,
   GNU/Hurd and Solaris follow, two VMs at a time, then the fuzzing.
 - Only documents have changed since `0a493ce`.
+
+**08:30** Pushed, `tests/mutate.py` and documents only; the library stays at
+`0a493ce`. `make mutate-test` failed on FreeBSD: the excuse of
+`signals_forgotten_by_ignoring` was out of date (it only asked about timers).
+And DragonFly delivers a signal that waits for the process and the same one for
+the thread as one, so `abort_from_outside_kept` cannot be noticed there. Both
+excuses are measured now, and right on Linux, FreeBSD, NetBSD, MidnightBSD,
+DragonFly, Solaris and GNU/Hurd. **If `make mutate-test` still has to run on one
+of your BSDs, take the new `tests/mutate.py`.**
