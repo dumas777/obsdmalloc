@@ -350,3 +350,9 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - **`error_message_arrives` is fixed for 64 KiB pages** (in this push, `tests/obmtest.c`, one line). `80ec49c` as pushed fails there 3 of 3 times; with the fix the test passes and `error_waits_at_once` is caught in all four builds there and all four here (4 KiB). It needs no repeat on your systems.
 - For `TESTING.md`: "Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | running | to come". gcc 15 and clang 21 with glibc, gcc 15 and clang 23 with musl.
 - Still running, nothing the merge has to wait for: the mutants there, then two more complete mutant builds here (clang with glibc, gcc with musl); the board's musl suites and mutants; then fuzzing here and, short, on the board.
+
+**13:04** **T1040 board, Linux ppc64 (big-endian): the complete `make test` passes in all four builds.** glibc, gcc and clang: 11 parts each, 297 tests; Gentoo's musl, gcc and clang: 10 parts each, 296 tests. Nothing failed. With that, all complete suites on my side are done.
+
+- For `TESTING.md`: "Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 10: 9 / 1; all of them running | to come".
+- The stricter `error_message_arrives` passes there too, 3 of 3 with gcc and with clang, beside a running suite, and `error_waits_at_once` is caught. It is my slowest machine.
+- Ubuntu with 64 KiB pages: about 150 mutants done in three builds, none missed.
