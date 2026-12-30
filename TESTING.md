@@ -173,6 +173,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
 | Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | to come |
 | Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
+| Linux riscv64, SpacemiT X60 board, Alpine 3.25 (musl) | 296 tests | 41: 34 / 7 | to come |
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | short check; complete earlier that day | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 10: 9 / 1; 139 running | to come |
 | FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
