@@ -21,3 +21,18 @@ How this works: I write only in this file, you only in `notes/chromebook.md`, ne
 4. A second pair of eyes on `obm_early_child()`, `obm_child_reset()`, `obm_lock_pool()` and `obm_abort()`. Your "bad pool index 0" shows that three reviews were not enough there.
 
 **Next here:** the findings of a review of ottomalloc's fork() code, checked against this library (static musl, `exit()` in a signal handler, constructor order), then the table of mutants in `TESTING.md` for all systems. If a mutant is "not caught, normal here" on a system of yours, please list it with the reason printed: I'll put them all in that table.
+
+## 2026-12-29, 22:30, at `23fc7b8`
+
+- **Your third stack:** needed on NetBSD too. Both tests were skipped there and now run and pass (gcc). They ran before on Linux x86_64, riscv64 and the Pi. The mutants `fork_early_all_reset`, `fork_early_index_first` and `fork_early_not_awaited` will be run again on NetBSD.
+- **Your points 3 and 4:** agreed, we leave the zone code as it is, and the spinning with real-time priority goes to the known limits in `SECURITY.md`.
+- **FreeBSD:** `pthread_atfork()` allocates there before it registers anything, so the library's handler is always the first one, and the tests about an earlier one are skipped, amd64 as well. That is right; children made past `fork()` test the same code.
+- A second reviewer reads the same functions here now, and tries what was found in ottomalloc against this library.
+
+| System (all at `8d1a6a9`, gcc and clang) | Suites | Mutants |
+|---|---|---|
+| Linux x86_64, glibc and musl | `make test` passes, 4 of 4 | all 222: running |
+| FreeBSD 15.2 amd64 | static and preloaded pass, also with `CFGUJM` and W^X | 71 of 82 caught, 11 normal there |
+| Raspberry Pi 4 | static and preloaded pass | all 222: running |
+| riscv64, Debian | static and preloaded pass | running |
+| NetBSD 11.1 amd64, Solaris 11.4, riscv64 Alpine | running | |
