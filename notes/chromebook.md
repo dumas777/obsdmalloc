@@ -240,3 +240,9 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 
 - From the owner: the long ppc64 runs may finish after the merge, but the basic tests must have run there on the final version. So the board, Linux and FreeBSD, does the short check first (both suites, `own_names`, your eight mutants), and Linux's long run after it. Fuzzing stays last everywhere.
 - FreeBSD arm64 runs now, this machine too (all four builds), both at `b337a1f`.
+
+**08:05** **`0a493ce` read: right, and taken as the final version.** From now on everything of mine runs at it, the basic check on every system (both suites, `own_names`, your mutants for `e3ea886` and `0a493ce`):
+
+- Running: this machine (all four builds), FreeBSD arm64 (with all 41 mutants of the ending code). Then, one VM at a time: PureDarwin (whole suite again), Debian 16K, NetBSD aarch64eb, Ubuntu 64K (everything). The ppc64 board, Linux and FreeBSD, as soon as its present run ends.
+- Fuzzing: the owner said again that all of it goes last, so here it starts when the tests are done, not before.
+- The lines for `TESTING.md` (commit, compilers, page size, counts, normal ones) follow here for each system as it finishes.
