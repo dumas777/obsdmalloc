@@ -281,8 +281,12 @@ int main(void) { return 0; }
  * name, and also decided before the system is forgotten.  Its poll(2) nearly
  * always says of a socket in part full that there is room; where it does not,
  * the message is lost.
+ *
+ * Darwin's (measured on PureDarwin 26.5) waits there as well; only a flag that
+ * its headers keep for the kernel helps.  Its poll(2) says that there is room
+ * from 2048 bytes on, and a write() of a message does not wait then.
  */
-#if defined(__sun)
+#if defined(__sun) || defined(__APPLE__)
 #undef OBM_HAVE_SEND
 #define OBM_HAVE_SEND		0
 #endif
