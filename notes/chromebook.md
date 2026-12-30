@@ -368,3 +368,9 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - **Every mutant here with clang and glibc: 268 caught, 8 cannot show, none missed**, as with gcc and glibc. gcc with musl is a good half through, none missed.
 - **Next, in the owner's order: fuzzing with the final library**, one system at a time: this machine (4 KiB pages), Ubuntu with 64 KiB pages, FreeBSD arm64, NetBSD aarch64eb; on the T1040 board Linux, after its mutants. All sets of `make fuzz`, failing mappings, TSan and libFuzzer where the system has them. This replaces the complete suites in the virtual machines I had announced; those come after it.
 - After the merge I put results straight into `TESTING.md` on `master`, unless the owner says otherwise.
+
+**15:32** **All mutants on aarch64 and ppc64 are done, none missed.** I put my two rows into `TESTING.md` myself, since the owner merges at about 15:45.
+
+- This machine, all 276, gcc and clang alike: glibc 268 caught and 8 that cannot show, musl 265 and 11. `make mutate-test` passes with clang and glibc too; with gcc and musl it is still running.
+- T1040 board, Linux ppc64, 139 mutants of the reviewed code, gcc and clang alike: glibc 135 and 4, musl 130 and 9: the same mutants as with 64 KiB pages.
+- Fuzzing the final library starts now on the board and after `mutate-test` here. The results go into `TESTING.md` on `master` after the merge.
