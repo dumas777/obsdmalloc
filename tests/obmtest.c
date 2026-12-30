@@ -9364,6 +9364,8 @@ main(int argc, char *argv[])
 		return 2;
 	}
 
+	/* each result at once, in a log too: a hang shows its test */
+	(void)setvbuf(stdout, NULL, _IOLBF, 0);
 	if (getenv("OBM_TEST_OPTIONS") != NULL)
 		snprintf(base_opts, sizeof(base_opts), "%s",
 		    getenv("OBM_TEST_OPTIONS"));
