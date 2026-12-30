@@ -2653,6 +2653,43 @@ t_cancel_during_error(void)
 }
 
 /*
+ * ... and the program's SIGABRT handler may take its time there as well.  On
+ * Darwin another thread runs it, since a thread with a request pending gets no
+ * signals: the library must not go on to SIGKILL meanwhile.
+ */
+static void
+slow_abort_handler(int sig)
+{
+	struct timespec ts = { 0, 100 * 1000 * 1000 };
+
+	(void)sig;
+	(void)nanosleep(&ts, NULL);
+	_exit(42);
+}
+
+static void
+t_cancel_during_error_handler(void)
+{
+	int i, status;
+	pid_t pid;
+
+	for (i = 0; i < 3; i++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			signal(SIGABRT, slow_abort_handler);
+			t_cancel_during_error();
+			_exit(1);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status))
+			fprintf(stderr, "ended by signal %d, not by the "
+			    "handler\n", WTERMSIG(status));
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+	}
+}
+
+/*
  * A sandbox may refuse to send signals (systemd's SystemCallFilter=~@process
  * with an error number does).  The library then waited a second for a signal
  * that never came, and the program's other threads went on after a detected
@@ -9640,6 +9677,8 @@ static const struct test tests[] = {
 	{ "static_abort_refused", t_static_abort_refused, NULL, E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,
 	    "double free" },
+	{ "cancel_during_error_handler", t_cancel_during_error_handler, NULL,
+	    E_OK, NULL },
 	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
 	    "alignment" },
 	{ "fork_random_diverges", t_fork_random_diverges, NULL, E_OK, NULL },

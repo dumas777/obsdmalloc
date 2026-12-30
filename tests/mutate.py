@@ -1275,10 +1275,11 @@ ZONE_MUTANTS = [
     ('zone_fork_asks_others', 'obsdmalloc.c',
      [('\tif (obm_fork_holds() && obm_zone_owned(p) != 0)\n\t\treturn NULL;\n', '')],
      'static:fork_handlers_allocate', []),
-    # abort() from a thread with a cancellation request pending
+    # an error in a thread with a cancellation request pending: the program's
+    # handler, which another thread runs there, is cut short by SIGKILL
     ('zone_abort_cancelled', 'obm_port.h',
      [('\tr = obm_raise(0);\n', '\tr = obm_raise(0) * 0;\n')],
-     'runner:cancel_during_error', []),
+     'runner:cancel_during_error_handler', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
      [('#define OBM_TSD_KEYS\t\tOBM_MALLOC_ZONE', '#define OBM_TSD_KEYS\t\t0')],
