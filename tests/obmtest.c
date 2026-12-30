@@ -168,6 +168,9 @@ unsigned long	obm_test_yields(void);
 /* Also hidden: nanosleep() fails from now on. */
 void		obm_test_no_sleep(void);
 #pragma weak obm_test_no_sleep
+/* Also hidden: the library's clock goes on by so many ns at each look. */
+void		obm_test_clock(long);
+#pragma weak obm_test_clock
 void		obm_test_no_abort(int);
 #pragma weak obm_test_no_abort
 void		obm_test_spoil_random(int);
@@ -3510,12 +3513,6 @@ sigpending_is_asked(void)
 	_exit(33);
 }
 
-static void
-sigpending_counts(void)
-{
-	obm_test_on_pthread_call("sigpending", sigpending_is_asked, 0);
-}
-
 /* 1: the library asked; 0: it did not, and the program ended */
 static int
 error_asks(int full)
@@ -3534,11 +3531,9 @@ error_asks(int full)
 		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
 		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
 		signal(SIGABRT, returns_from_signal);
-		if (full)
-			sigpending_counts();
-		else	/* on a slow or busy machine, too, no time goes by */
-			obm_test_on_pthread_call("obm_abort",
-			    sigpending_counts, 1);
+		obm_test_on_pthread_call("sigpending", sigpending_is_asked, 0);
+		if (!full)	/* on a slow or busy machine, too */
+			obm_test_clock(1000);
 		makes_error();
 		_exit(3);
 	}
@@ -3570,7 +3565,6 @@ static void
 signal_during_write(void)
 {
 	(void)kill(getpid(), SIGUSR1);
-	usleep(5000);
 }
 
 static void
@@ -3581,7 +3575,7 @@ handler_runs(int sig)
 }
 
 static void
-t_static_error_slow_write(void)
+slow_write_takes(long ns)
 {
 	int status;
 	pid_t pid;
@@ -3592,6 +3586,7 @@ t_static_error_slow_write(void)
 		on_every(SIGABRT, returns_from_signal);
 		on_every(SIGUSR1, handler_runs);
 		obm_test_on_pthread_call("obm_write", signal_during_write, 0);
+		obm_test_clock(ns);
 		makes_error();
 		_exit(3);
 	}
@@ -3599,6 +3594,19 @@ t_static_error_slow_write(void)
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 34)
 		fprintf(stderr, "another signal's handler ran in the error\n");
 	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+static void
+t_static_error_slow_write(void)
+{
+	slow_write_takes(1000000);
+}
+
+/* a clock with steps of 10 ms (GNU/Hurd) mostly says that no time went by */
+static void
+t_static_error_coarse_clock(void)
+{
+	slow_write_takes(0);
 }
 
 static void
@@ -10391,6 +10399,8 @@ static const struct test tests[] = {
 	{ "static_error_waited_asks", t_static_error_waited_asks, NULL, E_OK,
 	    NULL },
 	{ "static_error_slow_write", t_static_error_slow_write, NULL, E_OK,
+	    NULL },
+	{ "static_error_coarse_clock", t_static_error_coarse_clock, NULL, E_OK,
 	    NULL },
 	{ "static_random_error_ends", t_static_random_error_ends, NULL, E_OK,
 	    NULL },

@@ -305,6 +305,7 @@ obm_abort(const char *msg, size_t len)
 	struct timespec t0, t;
 	sigset_t set, old;
 	int blocked, last, late, again = obm_tget(obm_ending);
+	long long ns;
 	size_t i;
 
 	if (!obm_threads_ready()) {	/* poll(2) is a cancellation point */
@@ -319,12 +320,8 @@ obm_abort(const char *msg, size_t len)
 	 */
 	obm_most_signals(&set);
 	(void)sigemptyset(&old);
-	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	late = clock_gettime(CLOCK_MONOTONIC, &t0) != 0;
-#ifdef OBM_TEST_HOOKS
-	if (obm_test_pthread_call("obm_abort") != 0)
-		t0.tv_sec += 1000;	/* as if no time went by */
-#endif
+	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	if (len != 0 && obm_error_message(msg, len))
 		late = 1;
 	/*
@@ -333,12 +330,13 @@ obm_abort(const char *msg, size_t len)
 	 * open again while it runs.  Those that waited are forgotten, but only
 	 * if there was time for any (a write() to a busy disk takes long, too):
 	 * a sandbox may end this thread, and not the others, for a system call
-	 * that it does not expect.
+	 * that it does not expect.  The same time twice: the clock is too
+	 * coarse to tell (GNU/Hurd's has steps of 10 ms).
 	 */
 	if (!again && obm_handler_may_run(&old)) {
 		if (late || clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
-		    (t.tv_sec - t0.tv_sec) * 1000000000LL +
-		    t.tv_nsec - t0.tv_nsec > 100 * 1000)
+		    (ns = (t.tv_sec - t0.tv_sec) * 1000000000LL +
+		    t.tv_nsec - t0.tv_nsec) <= 0 || ns > 100 * 1000)
 			obm_forget_signals();
 		obm_send_abort(blocked ? &old : NULL, 0);
 	}

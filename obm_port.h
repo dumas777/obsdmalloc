@@ -792,6 +792,12 @@ OBM_HIDDEN int		obm_test_pthread_call(const char *);
 OBM_HIDDEN extern int	obm_sleep_refused;
 #define nanosleep(t, r)	\
 	(obm_sleep_refused ? (errno = EPERM, -1) : nanosleep(t, r))
+/* a clock that goes on by so many ns each time: obm_test_clock(); -1: not */
+OBM_HIDDEN extern long	obm_clock_step;
+OBM_HIDDEN int		obm_test_time(struct timespec *);
+#undef clock_gettime
+#define clock_gettime(c, t)	\
+	(obm_clock_step >= 0 ? obm_test_time(t) : clock_gettime(c, t))
 /* 1: not reached any more; 2: as in glibc before 2.41: obm_test_no_abort() */
 OBM_HIDDEN extern int	obm_abort_exits;
 OBM_HIDDEN void		obm_test_old_abort(void) __attribute__((__noreturn__));

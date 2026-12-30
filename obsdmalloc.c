@@ -1797,6 +1797,27 @@ obm_test_no_sleep(void)
 	obm_sleep_refused = 1;
 }
 
+/* Test hook (hidden): the library's clock goes on by so many ns at each look. */
+OBM_HIDDEN void	obm_test_clock(long);
+long obm_clock_step = -1;
+
+void
+obm_test_clock(long ns)
+{
+	obm_clock_step = ns;
+}
+
+int
+obm_test_time(struct timespec *t)
+{
+	static long now;
+
+	now += obm_clock_step;
+	t->tv_sec = 1000;
+	t->tv_nsec = now;
+	return 0;
+}
+
 /* Test hook (hidden): the pools that a fork child has set aside, as bits. */
 OBM_HIDDEN uint32_t	obm_test_lost(void);
 
