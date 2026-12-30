@@ -43,7 +43,7 @@ OBM 52 and OBM 59 were each found by two of them.
 
 ## Review of the fixes
 
-New code can bring new flaws, so two more instances, which had not seen the first four at work, looked at the fixes for OBM 51 to 71 before they were published. They found no way to corrupt memory and nothing critical or high, but one of the fixes had made things worse for some programs. Severities are for the unpublished version; no released or pushed version had findings 1, 2, 3 and 5.
+New code can bring new flaws, so two more instances, which had not seen the first four at work, looked at the fixes for OBM 51 to 71 before they were published. They found no way to corrupt memory and nothing critical or high, but one of the fixes had made things worse for some programs. Severities are for the unpublished version: no release and no version on the main branch had findings 1, 2, 3 and 5.
 
 | # | Severity | Finding | What was done |
 |---|---|---|---|
@@ -59,6 +59,27 @@ New code can bring new flaws, so two more instances, which had not seen the firs
 | 10 | Low | `freezero()` and `recallocarray()` left data in the part of a block that an earlier `realloc()` had given up. Older than the fixes, from OpenBSD's code. | OBM 72 |
 
 Carrying the fixes over to [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc) found two small things more: the fix for OBM 53 wrote to a value that was empty already, which crashes if that is a read-only string, and a test noticed its flaw only most of the time.
+
+### The new version of OBM 68 and 69
+
+A third instance, new to all of this, reviewed only the new `fork()` code. It found two more flaws, both proven with ordinary programs. No release and no version on the main branch had them; an earlier state of the branch `fork-rework-test` did, for less than an hour.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 11 | Medium | In a new child, another library's fork handler starts a thread, and that thread calls `fork()` while the main thread puts the allocator in order. The grandchild then used pools that were half-way through a change, as if they were good. It was stopped with an error in 45 of 600 cases; damaged memory without an error was possible. | A pool counts as in use until it is set up anew, so such a grandchild starts over: test `static_fork_during_reset`. 0 of 2,000 since |
+| 12 | Medium | A signal that reached a new child while the allocator was put in order ended it with "recursive call" if its handler allocated. This hit programs with one thread too, in 7 of 20,000 cases. | Signals wait for that moment, in the child only: tests `static_fork_reset_signal`, `static_fork_mask_fails`. 0 of 40,000 since |
+| 13 | Low | In a static program on FreeBSD, a child made before the threads library had started used that library too early. Shown with a stand-in only. | It does not any more, test `static_fork_threads_late` |
+| 14 | Informational | On emulators that promise to clear memory in fork children and do not, a second thread could put the child in order once more, under the first one's hands. | The word that tells is not cleared any more, test `static_fork_not_wiped_threads` |
+
+The same instance then checked these four fixes, and found that the one for finding 12 blocked too much:
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 15 | Low | `SIGSYS` was blocked as well. A sandbox may do system calls for its program in a handler for that signal, and the kernel ends a process at once when a blocked `SIGSYS` is raised by a system call: 198 of 200 children of such a program died. | The signals that a fault or a system call raises stay open, test `static_fork_reset_fault`. 0 of 500 since |
+
+After that it had nothing left against this code.
+
+It also listed four limits that remain. A child made past the C library's `fork()` in a signal handler that then returns into malloc can hang (see "Residual risks" in SECURITY.md). So can a child of a `fork()` that comes while another thread is still setting the allocator up, which needs a thread that exists before the first allocation. On Darwin, a signal handler that allocates can hang in the few instructions between the release of the fork lock's mark and the new code (by reading only, not tried there). And a kernel that cleared memory at one `fork()` and not at the next would not be noticed; none is known.
 
 ## Limits of this review
 

@@ -4717,15 +4717,32 @@ obm_child_reset(int zeroed)
 /*
  * No signal handler runs while a thread puts the child in order: one that
  * allocated would wait for that thread, for ever.  Only there, and only in the
- * child: that thread waits for no other one, so a signal that has to stop all
- * threads (garbage collectors) is late, never lost.
+ * child: a signal that has to stop all threads (garbage collectors) is late,
+ * not lost.  That thread takes no pool lock and waits for no other one, but
+ * for the random generator's lock where the C library's is used, or where the
+ * kernel cannot wipe memory and another thread allocates meanwhile.
+ *
+ * Not blocked: what a fault or a refused system call raises.  The kernel ends
+ * the process at once if that is blocked, and a sandbox may do system calls
+ * for its program in a SIGSYS handler.
  */
 static int
 obm_block_signals(sigset_t *old)
 {
+	static const int faults[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+#ifdef SIGSYS
+	    SIGSYS,
+#endif
+#ifdef SIGTRAP
+	    SIGTRAP,
+#endif
+	};
 	sigset_t all;
+	size_t i;
 
 	sigfillset(&all);
+	for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++)
+		sigdelset(&all, faults[i]);
 	/* before the threads library is ready there is one thread only */
 	return (obm_threads_ready() ? pthread_sigmask(SIG_BLOCK, &all, old) :
 	    sigprocmask(SIG_BLOCK, &all, old)) == 0;

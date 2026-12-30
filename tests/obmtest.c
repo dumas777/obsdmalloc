@@ -6915,6 +6915,74 @@ t_static_fork_reset_signal(void)
 	}
 }
 
+/*
+ * Signals that a fault or a refused system call raises must not wait: the
+ * kernel ends the process at once if they are blocked.  A sandbox may do
+ * system calls for its program in a SIGSYS handler.
+ */
+static volatile sig_atomic_t fault_seen, fault_waited;
+static int fault_sig;
+
+static void
+fault_handler(int sig)
+{
+	(void)sig;
+	fault_seen = 1;
+}
+
+static void
+raise_fault(void)
+{
+	raise(fault_sig);
+	fault_waited = !fault_seen;
+}
+
+static void
+t_static_fork_reset_fault(void)
+{
+	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+#ifdef SIGSYS
+	    SIGSYS,
+#endif
+#ifdef SIGTRAP
+	    SIGTRAP,
+#endif
+	};
+	struct sigaction sa;
+	int how, status;
+	size_t i;
+	pid_t pid;
+
+	free(malloc(100));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fault_handler;
+	for (how = 0; how < 2; how++) {
+		if (how == 1)
+			obm_test_not_wiped();
+		for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+			fault_sig = sigs[i];
+			CHECK(sigaction(fault_sig, &sa, NULL) == 0);
+			obm_test_on_pthread_call(
+			    "pthread_mutex_init(&obm_mutexes[i].s.m)",
+			    raise_fault, 0);
+			pid = fork();
+			CHECK(pid >= 0);
+			if (pid == 0) {
+				alarm(10);
+				free(malloc(100));
+				_exit(!fault_seen ? 2 : fault_waited);
+			}
+			obm_test_on_pthread_call(NULL, NULL, 0);
+			CHECK(waitpid(pid, &status, 0) == pid);
+			if (status != 0)
+				fprintf(stderr, "signal %d, case %d: child's "
+				    "status %#x\n", fault_sig, how,
+				    (unsigned)status);
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		}
+	}
+}
+
 /* Signals that cannot be blocked in the child: the mask stays as it was. */
 static void
 t_static_fork_mask_fails(void)
@@ -7880,6 +7948,8 @@ static const struct test tests[] = {
 	{ "static_fork_during_reset", t_static_fork_during_reset, NULL, E_OK,
 	    NULL },
 	{ "static_fork_reset_signal", t_static_fork_reset_signal, NULL, E_OK,
+	    NULL },
+	{ "static_fork_reset_fault", t_static_fork_reset_fault, NULL, E_OK,
 	    NULL },
 	{ "static_fork_mask_fails", t_static_fork_mask_fails, NULL, E_OK, NULL },
 	{ "static_fork_threads_late", t_static_fork_threads_late, NULL, E_OK,
