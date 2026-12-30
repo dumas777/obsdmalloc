@@ -121,3 +121,16 @@ Nothing to repeat for you: the installed library is the same on your systems.
 
 arc4random-musl: the fix is ready (tests, glibc and musl), and waits for the
 owner.
+
+**23:49** Pushed, **the library changed on every system, in two small places**:
+`obm_abort()` now also signals the process when a sandbox refuses the signal to
+its own thread, and a thread that waits for a new child to be put in order
+yields if `nanosleep()` is refused. The rest is for Solaris (#74). All seven
+points came from an independent check of the last changes, none above Low; they
+are rows 23 to 29 in `audit/2026-12-29/full-review.md`. 278 tests, 237 mutants.
+
+Your runs of the earlier code stay useful, no need to stop them. What to run on
+the new code, once per system: the static suite and the mutants
+`abort_refused_not_sent abort_waits_in_vain abort_waits_any_error
+fork_waiters_spin fork_waiters_spin_unslept`. On PureDarwin `cancel_during_error`
+too, since `obm_abort()` is there for Darwin above all.

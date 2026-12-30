@@ -102,6 +102,20 @@ It also noted that threads which wait for a new child to be put in order only yi
 
 The review before this one also listed four limits that remain. A child made past the C library's `fork()` in a signal handler that then returns into malloc can hang (see "Residual risks" in SECURITY.md). So can a child of a `fork()` that comes while another thread is still setting the allocator up, which needs a thread that exists before the first allocation. On Darwin, a signal handler that allocates can hang in the few instructions between the release of the fork lock's mark and the new code (by reading only, not tried there). And a kernel that cleared memory at one `fork()` and not at the next would not be noticed; none is known.
 
+### The check of the last changes
+
+A new instance read the changes that came out of this last look, and OBM 74. It sent a signal at every single instruction of a new child's first allocations, with a handler that makes one more child there: about 49,000 of them, and all went on correctly. It found nothing of high or medium severity.
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 23 | Low | On Solaris, more children than documented have memory from `malloc_conceal()` in their core file: `free()` and `realloc()` that look for a block of another thread pass through that pool too. | Documented |
+| 24 | Low | Also on Solaris, a child made by `fork()` in a signal handler, which runs no fork handlers there, asked for nothing again. | It does at its first allocation, for the keys and the random state, test `static_raw_fork_nodump`. The rest is documented |
+| 25 | Low | Where the kernel cannot clear memory in fork children, another library's fork handler that starts threads can do more harm than hang the child. In v0.1.0 too. | Documented |
+| 26 | Informational | The pages for new records about `malloc_conceal()` memory were not marked again (addresses and sizes, no contents). | OBM 74 extended, test `static_fork_nodump` |
+| 27 | Informational | Threads that wait for a new child to be put in order went round without a pause where a sandbox refuses `nanosleep()`. | They yield then, test `static_fork_wait_no_sleep` |
+| 28 | Informational | With signals to a thread refused, but not those to the process, an error ended the program with `SIGSEGV` instead of `SIGABRT`. | Both are tried, test `static_abort_refused` |
+| 29 | Informational | OBM 74 went through the records of `malloc_conceal()`'s pool without the check for damage that every other use makes. | It checks first, test `static_fork_corrupt_pool` |
+
 ## Limits of this review
 
 Only x86_64 Linux with glibc was run. The code for the BSDs, Solaris, illumos, GNU/Hurd and Darwin was only read, and in part. No set-user-ID test with root, no statistical test of the random numbers. `OBM_SYSTEM_ARC4RANDOM=1` was only read.

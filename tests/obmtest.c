@@ -155,6 +155,9 @@ void		obm_test_pool_key(uint32_t *);
  */
 unsigned long	obm_test_yields(void);
 #pragma weak obm_test_yields
+/* Also hidden: nanosleep() fails from now on. */
+void		obm_test_no_sleep(void);
+#pragma weak obm_test_no_sleep
 void		obm_test_spoil_random(int);
 #pragma weak obm_test_spoil_random
 /*
@@ -1480,6 +1483,8 @@ core_has_mark(const unsigned char *core, size_t len, int which)
  * Fork a child that calls fill() and aborts, in a directory of its own, and
  * have look() search each core file there.
  */
+static pid_t (*core_fork)(void) = fork;
+
 static void
 search_core_files(void (*fill)(void),
     void (*look)(const unsigned char *, size_t))
@@ -1496,7 +1501,7 @@ search_core_files(void (*fill)(void),
 	if (rl.rlim_max == 0)
 		skip("core dumps are off: ulimit -c is 0");
 	CHECK(mkdtemp(dir) != NULL);
-	pid = fork();
+	pid = core_fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		rl.rlim_cur = rl.rlim_max;
@@ -2700,6 +2705,44 @@ t_static_abort_at_once(void)
 	CHECK(least < 1000);
 }
 
+/*
+ * A sandbox may refuse a signal to one thread and allow it to the process:
+ * then SIGABRT must be sent that way.  glibc's abort() ends the program with
+ * SIGSEGV otherwise.
+ */
+static void
+kill_is_asked(void)
+{
+	_exit(33);
+}
+
+static void
+now_wait_for_kill(void)
+{
+	obm_test_on_pthread_call("kill", kill_is_asked, 0);
+}
+
+static void
+t_static_abort_refused(void)
+{
+	char *p = malloc(32);
+	int status;
+	pid_t pid;
+
+	CHECK(p != NULL);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		obm_test_on_pthread_call("pthread_kill", now_wait_for_kill,
+		    EPERM);
+		free(p);
+		free(p);
+		_exit(1);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 33);
+}
+
 /* C23 requires a valid alignment; 0 is not one. */
 static void
 t_free_aligned_sized_zero(void)
@@ -3677,7 +3720,7 @@ t_static_secrets_nodump(void)
 static struct {
 	char *p;
 	size_t len;
-} unmarked[12];
+} unmarked[13];
 static int unmark_errors, unmarks;
 
 static void
@@ -3686,7 +3729,7 @@ unmark_in_child(void)
 	int i;
 
 	unmarks++;
-	for (i = 0; i < 12; i++)
+	for (i = 0; i < 13; i++)
 		/* no allocation here: it would put the child in order */
 		if (unmarked[i].len != 0 && madvise(unmarked[i].p,
 		    unmarked[i].len, MADV_DODUMP) != 0)
@@ -3722,6 +3765,9 @@ t_static_fork_nodump(void)
 		CHECK(unmarked[n].p != NULL);
 		unmarked[n++].len = pg;
 	}
+	unmarked[n].p = obm_test_record(15, NULL);	/* for new records */
+	CHECK(unmarked[n].p != NULL);
+	unmarked[n++].len = pg;
 	unmarked[n].p = (char *)a[0];
 	unmarked[n++].len = a[1];
 	unmarked[n].p = (char *)(a[4] + pg);
@@ -3748,13 +3794,58 @@ t_static_fork_nodump(void)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 #define HAVE_FORK_NODUMP
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A child that ran no fork handlers, such as one made in a signal handler on
+ * Solaris, marks the keys and the random state when it first draws.
+ */
+static void
+t_static_raw_fork_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[9];
+	pid_t pid;
+	int i, status;
+
+	free(malloc(1));
+	obm_test_sealed_areas(a);
+	unmarked[0].p = (char *)a[0];
+	unmarked[0].len = a[1];
+	unmarked[1].p = (char *)(a[4] + pg);
+	unmarked[1].len = a[5] - 2 * pg;
+	if (a[7] != 0) {
+		unmarked[2].p = (char *)(a[7] + pg);
+		unmarked[2].len = pg;
+	}
+	pid = raw_fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		unmark_in_child();
+		CHECK(unmark_errors == 0);
+		free(malloc(1));
+		for (i = 0; i < 3; i++) {
+			if (unmarked[i].len == 0)
+				continue;
+			if (!not_dumped(unmarked[i].p, unmarked[i].len))
+				fprintf(stderr, "area %d would be in a core "
+				    "file\n", i);
+			CHECK(not_dumped(unmarked[i].p, unmarked[i].len));
+		}
+		_exit(failures != 0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#define HAVE_RAW_FORK_NODUMP
+#endif
 #endif
 #elif defined(HAVE_CORE_FILE)
 /*
  * The child writes these areas into a file straight from where they are;
  * nothing of them may be in its core file.
  */
-enum { SECRET_AREAS = 5 };
+enum { SECRET_AREAS = 6 };
 static struct secret_area {
 	const char *what;
 	uintptr_t at;
@@ -3772,6 +3863,11 @@ fill_secrets(void)
 	if (p == NULL)
 		_exit(1);
 	core_mark(p, 0);		/* ordinary memory is dumped */
+	/* new records of small blocks: 16 bytes, a size not used before */
+	if (secret_areas[5].len != 0 && ((p = malloc_conceal(16)) == NULL ||
+	    ((uintptr_t)obm_test_record(11, p) & ~(secret_areas[5].len - 1)) !=
+	    secret_areas[5].at))
+		_exit(1);
 	for (i = 0; i < SECRET_AREAS; i++)
 		if (secret_areas[i].len != 0 && write(secrets_fd,
 		    (void *)secret_areas[i].at, secret_areas[i].len) !=
@@ -3817,16 +3913,13 @@ look_secrets(const unsigned char *core, size_t len)
 	}
 }
 
+/* the options page, and both random states */
 static void
-t_static_secrets_nodump(void)
+secret_keys_areas(FILE *f)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	uintptr_t a[9];
-	FILE *f = tmpfile();
-	void *p = NULL;
-	int i;
 
-	CHECK(f != NULL);
 	free(malloc(1));
 	obm_test_sealed_areas(a);
 	secrets_fd = fileno(f);
@@ -3840,6 +3933,18 @@ t_static_secrets_nodump(void)
 	secret_areas[2].what = "the process-wide random state";
 	secret_areas[2].at = a[7] + pg;
 	secret_areas[2].len = a[7] == 0 ? 0 : pg;
+}
+
+static void
+t_static_secrets_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	FILE *f = tmpfile();
+	void *p = NULL;
+	int i;
+
+	CHECK(f != NULL);
+	secret_keys_areas(f);
 	/* addresses and sizes, which have more zeros in them */
 	for (i = 0; i < 40; i++)
 		CHECK((p = malloc_conceal(i < 20 ? 100 * pg + i : 40)) != NULL);
@@ -3851,9 +3956,33 @@ t_static_secrets_nodump(void)
 	secret_areas[4].at = (uintptr_t)obm_test_record(11, p) & ~(pg - 1);
 	secret_areas[4].len = pg;
 	secret_areas[4].min = 12;
+	secret_areas[5].what = "new records of malloc_conceal()'s blocks";
+	secret_areas[5].at = (uintptr_t)obm_test_record(15, NULL);
+	secret_areas[5].len = pg;
+	secret_areas[5].min = 12;
 	search_core_files(fill_secrets, look_secrets);
 	fclose(f);
 }
+
+#ifdef HAVE_RAW_FORK
+/*
+ * A child that ran no fork handlers, such as one made in a signal handler on
+ * Solaris, marks the keys and the random state when it first draws.  Not what
+ * malloc_conceal() gave out (see SECURITY.md).
+ */
+static void
+t_static_raw_fork_nodump(void)
+{
+	FILE *f = tmpfile();
+
+	CHECK(f != NULL);
+	secret_keys_areas(f);
+	core_fork = raw_fork;
+	search_core_files(fill_secrets, look_secrets);
+	fclose(f);
+}
+#define HAVE_RAW_FORK_NODUMP
+#endif
 #endif
 
 /*
@@ -6997,6 +7126,7 @@ first_in_child(void *arg)
  * priority go on.
  */
 static unsigned long waiting_yields;
+static int sleep_refused;
 
 static void *
 second_in_child(void *arg)
@@ -7094,7 +7224,10 @@ again:
 			    (unsigned)second_lost, (unsigned)obm_test_lost());
 		CHECK(second_lost == (uint32_t)1 << 1);
 		CHECK(obm_test_lost() == (uint32_t)1 << 1);
-		CHECK(waiting_yields <= 100);
+		if (sleep_refused)	/* then it must yield all the time */
+			CHECK(waiting_yields > 100);
+		else
+			CHECK(waiting_yields <= 100);
 		_exit(failures != 0);
 	}
 	alarm(20);
@@ -7116,6 +7249,18 @@ again:
 static void
 t_static_fork_early_threads(void)
 {
+	two_threads_in_new_child("pthread_mutex_init(&obm_mutexes[i].s.m)", 3);
+}
+
+/*
+ * ... also in a sandbox that refuses nanosleep(): the second thread went round
+ * without a pause then, and one of lower real-time priority never went on.
+ */
+static void
+t_static_fork_wait_no_sleep(void)
+{
+	sleep_refused = 1;
+	obm_test_no_sleep();
 	two_threads_in_new_child("pthread_mutex_init(&obm_mutexes[i].s.m)", 3);
 }
 
@@ -7832,6 +7977,37 @@ end_as(pid_t pid)
 		    WTERMSIG(status));
 	_exit(3);
 }
+
+#ifdef MADV_DONTDUMP
+/*
+ * Where children must keep malloc_conceal()'s memory out of their core files
+ * again, they go through that pool's records in fork(): not if something has
+ * written over them.
+ */
+static volatile uint32_t *conceal_pool;
+
+static void
+spoil_conceal_pool(void)
+{
+	*conceal_pool ^= 1;
+}
+
+static void
+t_static_fork_corrupt_pool(void)
+{
+	pid_t pid;
+
+	CHECK(malloc_conceal(40) != NULL);
+	conceal_pool = obm_test_record(14, NULL);
+	obm_test_on_pthread_call("pthread_mutex_init(&obm_mutexes[i].s.m)",
+	    spoil_conceal_pool, 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(0);
+	end_as(pid);
+}
+#endif
 
 /*
  * OBM FIX (#70): a lock that could not be taken was taken for one that was:
@@ -8575,6 +8751,8 @@ static const struct test tests[] = {
 	{ "fork_handlers_signals", t_fork_handlers_signals, NULL, E_OK, NULL },
 	{ "static_fork_early_threads", t_static_fork_early_threads, NULL, E_OK,
 	    NULL },
+	{ "static_fork_wait_no_sleep", t_static_fork_wait_no_sleep, NULL, E_OK,
+	    NULL },
 	{ "static_fork_early_pool", t_static_fork_early_pool, NULL, E_OK,
 	    NULL },
 	{ "static_fork_during_reset", t_static_fork_during_reset, NULL, E_OK,
@@ -8798,6 +8976,14 @@ static const struct test tests[] = {
 #ifdef HAVE_FORK_NODUMP
 	{ "static_fork_nodump",	t_static_fork_nodump,	NULL,	E_OK, NULL },
 #endif
+#ifdef HAVE_RAW_FORK_NODUMP
+	{ "static_raw_fork_nodump", t_static_raw_fork_nodump, NULL, E_OK,
+	    NULL },
+#endif
+#ifdef MADV_DONTDUMP
+	{ "static_fork_corrupt_pool", t_static_fork_corrupt_pool, NULL,
+	    E_ABORT, "internal struct corrupt" },
+#endif
 	{ "static_setid_env",	t_static_setid_env,	NULL,	E_OK, NULL },
 	{ "static_setid_env_empty", t_static_setid_env_empty, NULL, E_OK, NULL },
 #if !OBM_HAVE_ISSETUGID && OBM_HAVE_GETAUXVAL
@@ -8828,6 +9014,7 @@ static const struct test tests[] = {
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
 	{ "static_abort_at_once", t_static_abort_at_once, NULL, E_OK, NULL },
+	{ "static_abort_refused", t_static_abort_refused, NULL, E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,
 	    "double free" },
 	{ "free_aligned_sized_zero", t_free_aligned_sized_zero, NULL, E_ABORT,
@@ -9091,10 +9278,14 @@ main(int argc, char *argv[])
 	if (argc == 2) {
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
-				/* core dumps from expected aborts are noise */
+				/*
+				 * Core dumps from expected aborts are noise,
+				 * but these tests may need one.
+				 */
 				if (strcmp(argv[1], "conceal_nodump") != 0 &&
 				    strcmp(argv[1], "static_secrets_nodump") !=
-				    0)		/* these may need one */
+				    0 && strcmp(argv[1],
+				    "static_raw_fork_nodump") != 0)
 					no_core();
 				alarm(getenv("OBM_TEST_OPTIONS") != NULL ?
 				    TIMEOUT_SECS_OPTS : TIMEOUT_SECS);

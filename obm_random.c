@@ -558,6 +558,19 @@ obm_test_random_area(uintptr_t *out)
 }
 #endif
 
+/* OBM FIX (#74): fork children may not inherit this, see obm_port.h. */
+static void
+_rs_nodump_again(void)
+{
+#if OBM_NODUMP_AGAIN
+	int saved_errno = errno;
+
+	(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),
+	    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);
+	errno = saved_errno;
+#endif
+}
+
 static void
 _rs_forkdetect(void)
 {
@@ -572,6 +585,7 @@ _rs_forkdetect(void)
 		/* what MAP_INHERIT_ZERO would have done */
 		memset(rs, 0, sizeof(*rs));
 		memset(rsx, 0, sizeof(*rsx));
+		_rs_nodump_again();
 	}
 }
 
@@ -597,10 +611,7 @@ obm_random_forked(void)
 	} else {
 		obm_explicit_bzero(rs, sizeof(*rs));
 		obm_explicit_bzero(rsx, sizeof(*rsx));
-#if OBM_NODUMP_AGAIN
-		(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),
-		    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);	/* OBM FIX (#74) */
-#endif
+		_rs_nodump_again();
 	}
 	/* before the threads library is ready, nobody has used the lock */
 	if (obm_threads_ready() &&

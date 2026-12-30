@@ -50,6 +50,10 @@ TEST_FLAGS = ['-O2', '-std=gnu11', '-fno-builtin', '-D_GNU_SOURCE',
               '-D_POSIX_PTHREAD_SEMANTICS', '-D_REENTRANT', '-w']
 # the embedded generator, also in a build that chose the C library's
 EMBRANDOM = ['-DOBM_SYSTEM_ARC4RANDOM=0']
+# obm_random.c: a fork child's generator is cleared, by the fork handler, and
+# by the check of the process ID
+GENERATOR_FORKED = '\t\tobm_explicit_bzero(rsx, sizeof(*rsx));\n'
+GENERATOR_NOTICED = '\t\tmemset(rsx, 0, sizeof(*rsx));\n'
 HINTONLY = ['-DOBM_NO_NOREPLACE', '-DOBM_RANDOM_FALLBACK']
 NOSETUGID = ['-DOBM_TEST_UNKNOWN_OS', '-DOBM_HAVE_ISSETUGID=0',
              '-DOBM_HAVE_GETAUXVAL=0']
@@ -702,13 +706,17 @@ MUTANTS = [
      [('\t\tdatasz = r->req ? r->req - 1 : oldsz;', '\t\tdatasz = oldsz;')],
      'runner:aligned_canary_realloc_no_leak', []),
     ('abort_waits_in_vain', 'obm_port.h',
-     [('\t\tif (kill(getpid(), SIGABRT) == 0)\n',
-       '\t\tif (kill(getpid(), SIGABRT) == 0 || 1)\n')],
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {\n',
+       '\tif (r != 0 && (kill(getpid(), SIGABRT) == 0 || 1) && r == ESRCH) {\n')],
      'static:static_abort_at_once', []),
     ('abort_waits_any_error', 'obm_port.h',
-     [('\t    pthread_kill(pthread_self(), 0) == ESRCH) {\n',
-       '\t    pthread_kill(pthread_self(), 0) != 0) {\n')],
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {\n',
+       '\tif (r != 0 && kill(getpid(), SIGABRT) == 0) {\n')],
      'static:static_abort_at_once', []),
+    ('abort_refused_not_sent', 'obm_port.h',
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {\n',
+       '\tif (r == ESRCH && kill(getpid(), SIGABRT) == 0) {\n')],
+     'static:static_abort_refused', []),
     ('cancel_in_error', 'obsdmalloc.c',
      [('\t(void)obm_disable_cancel();\n\tobm_tset(obm_in_error, in_error + 1);',
        '\tobm_tset(obm_in_error, in_error + 1);')],
@@ -865,10 +873,25 @@ MUTANTS = [
       ('\t\t\tif ((p = MASK_POINTER(info)) != last)\n',
        '\t\t\tif ((p = MASK_POINTER(info)) == NULL)\n')],
      'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
-    ('generator_nodump_not_again', 'obm_random.c',
-     [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
-       '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\t')],
+    ('conceal_new_records_not_again', 'obsdmalloc.c',
+     [('\tif (d->chunk_pages != NULL && d->chunk_pages_used < CHUNK_INFO_PAGES)\n',
+       '\tif (d->chunk_pages_used > CHUNK_INFO_PAGES)\n')],
      'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    ('conceal_walk_unchecked', 'obsdmalloc.c',
+     [('\t\tgoto done;\n\tif (mopts.malloc_canary != (d->canary1 ^ '
+       '(uint32_t)(uintptr_t)d) ||\n\t    d->canary1 != ~d->canary2)\n',
+       '\t\tgoto done;\n\tif (0)\n')],
+     'static:static_fork_corrupt_pool', []),
+    ('generator_nodump_not_again', 'obm_random.c',
+     [(GENERATOR_FORKED + '\t\t_rs_nodump_again();\n', GENERATOR_FORKED)],
+     'static:static_fork_nodump,static_secrets_nodump,conceal_nodump', []),
+    # a child without fork handlers, on a kernel that cannot wipe
+    ('keys_dumped_raw_fork', 'obsdmalloc.c',
+     [('\t\t\tobm_nodump_again(1);\n', '')],
+     'static:static_raw_fork_nodump', HINTONLY),
+    ('generator_dumped_raw_fork', 'obm_random.c',
+     [(GENERATOR_NOTICED + '\t\t_rs_nodump_again();\n', GENERATOR_NOTICED)],
+     'static:static_raw_fork_nodump', HINTONLY + EMBRANDOM),
     ('at_secure_missing', 'obsdmalloc.c',
      [('\treturn missing ? -1 : secure;', '\t(void)missing;\n\treturn secure;')],
      'static:static_no_at_secure', []),
@@ -951,6 +974,10 @@ MUTANTS = [
     ('fork_waiters_spin', 'obsdmalloc.c',
      [('\tif (*rounds < 100) {\n', '\tif (1) {\n')],
      'static:static_fork_early_threads,static_fork_early_pool', []),
+    ('fork_waiters_spin_unslept', 'obsdmalloc.c',
+     [('\tif (nanosleep(&ts, NULL) != 0 && errno != EINTR)\n'
+       '\t\tobm_fork_yield();', '\t(void)nanosleep(&ts, NULL);')],
+     'static:static_fork_wait_no_sleep', []),
     ('raw_fork_keeps_seed', 'obsdmalloc.c',
      [('\t */\n\tobm_reservoirs_forked();\n',
        '\t */\n\tif (!zeroed)\n\t\tobm_reservoirs_forked();\n')],
@@ -1172,7 +1199,8 @@ ZONE_MUTANTS = [
      'static:fork_handlers_allocate', []),
     # abort() from a thread with a cancellation request pending
     ('zone_abort_cancelled', 'obm_port.h',
-     [('\t\tif (kill(getpid(), SIGABRT) == 0)\n', '\t\tif (0)\n')],
+     [('\tif (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {\n',
+       '\tif (r < 0) {\n')],
      'runner:cancel_during_error', []),
     # _Thread_local per-thread variables: the loader mallocs their block
     ('zone_tls', 'obm_port.h',
@@ -1281,6 +1309,7 @@ NORMAL = {
     'fork_word_cleared': ('notest', None, 'see its test'),
     'fork_early_only_once': ('notest', None, 'see its test'),
     'fork_waiters_spin': ('notest', None, 'see its test'),
+    'fork_waiters_spin_unslept': ('notest', None, 'see its test'),
     'raw_fork_keeps_seed': ('unreached', RAW_CHILD_WITNESS, RAW_CHILD_REASON),
     'raw_fork_child_waits': ('notest', None, 'see its test'),
     'fork_child_reset_twice': ('notest', None, 'see its test'),
@@ -1290,10 +1319,17 @@ NORMAL = {
     'conceal_nodump_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
     'conceal_table_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
     'conceal_info_not_again': ('unreached', NODUMP_WITNESS, NODUMP_REASON),
-    'generator_nodump_not_again': ('unreached',
-        [('\t\t(void)madvise((char *)rs_area + sysconf(_SC_PAGESIZE),\n'
-          '\t\t    sizeof(*rs) + sizeof(*rsx), MADV_DONTDUMP);', '\t\tabort();')],
+    'conceal_new_records_not_again': ('unreached', NODUMP_WITNESS,
         NODUMP_REASON),
+    'conceal_walk_unchecked': ('notest', None, NODUMP_REASON),
+    'keys_dumped_raw_fork': ('notest', None, NODUMP_REASON),
+    'generator_dumped_raw_fork': ('notest', None, NODUMP_REASON),
+    'generator_nodump_not_again': ('unreached',
+        [(GENERATOR_FORKED + '\t\t_rs_nodump_again();\n', GENERATOR_FORKED +
+          '#if OBM_NODUMP_AGAIN\n\t\tif (rs_wipeonfork)\n\t\t\tabort();\n'
+          '#endif\n')],
+        NODUMP_REASON + ', or the generator is marked when it is next used, '
+        'and is empty until then'),
     'setid_stale_errno': ('unreached',
         [('\terrno = 0;\n\tsecure = getauxval(at) != 0;',
           '\tabort();\n\tsecure = 0;')],

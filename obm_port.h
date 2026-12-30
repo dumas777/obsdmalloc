@@ -754,6 +754,10 @@ obm_test_pthread_kill(pthread_t t, int sig)
 #define pthread_kill(t, s)	obm_test_pthread_kill(t, s)
 #define kill(p, s)	\
 	(obm_test_pthread_call("kill") != 0 ? (errno = EPERM, -1) : kill(p, s))
+/* refused as well, every time, once obm_test_no_sleep() was called */
+OBM_HIDDEN extern int	obm_sleep_refused;
+#define nanosleep(t, r)	\
+	(obm_sleep_refused ? (errno = EPERM, -1) : nanosleep(t, r))
 #else
 #define OBM_PTHREAD_SELF()	pthread_self()
 #endif
@@ -846,19 +850,18 @@ obm_abort(void)
 	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
 	 * not SIGABRT (cancel_during_error).  Such a thread signals the
 	 * process instead, and gives another thread time to take the
-	 * signal: abort() right away trapped first, now and then.  For that
-	 * error only: a sandbox may refuse the first with another one, or
-	 * both, and then waiting would only let the other threads go on after
-	 * an error (OBM FIX #73).
+	 * signal: abort() right away trapped first, now and then.  It waits
+	 * for that error only: a sandbox may refuse the first with another
+	 * one, or both, and then waiting would only let the other threads go
+	 * on after an error (OBM FIX #73).
 	 */
-	if (obm_threads_ready() &&
-	    pthread_kill(pthread_self(), 0) == ESRCH) {
-		struct timespec ts = { 0, 10 * 1000 * 1000 };
-		int i;
+	int i, r = obm_threads_ready() ? pthread_kill(pthread_self(), 0) : 0;
 
-		if (kill(getpid(), SIGABRT) == 0)
-			for (i = 0; i < 100; i++)	/* a second at most */
-				(void)nanosleep(&ts, NULL);
+	if (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {
+		struct timespec ts = { 0, 10 * 1000 * 1000 };
+
+		for (i = 0; i < 100; i++)	/* a second at most */
+			(void)nanosleep(&ts, NULL);
 	}
 	abort();
 }

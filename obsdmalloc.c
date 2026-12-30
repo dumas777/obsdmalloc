@@ -584,6 +584,7 @@ obm_probe_noreplace(void)
 #define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / 32)
 #define MALLOC_DEFAULT_CACHE	64
 #define MALLOC_CHUNK_LISTS	4
+#define CHUNK_INFO_PAGES	64	/* mapped at once for chunk_info */
 #define CHUNK_CHECK_LENGTH	32
 
 #define B2SIZE(b)		((b) * MALLOC_MINSIZE)
@@ -1427,6 +1428,10 @@ obm_reservoir_setup(void)
  * kernel can't wipe it in fork children, it is discarded when this is
  * not the process that filled it (a child the fork handler missed).
  */
+#if OBM_NODUMP_AGAIN
+static void	obm_nodump_again(int);
+#endif
+
 static struct obm_reservoir *
 obm_pool_reservoir(int i)
 {
@@ -1441,6 +1446,10 @@ obm_pool_reservoir(int i)
 		if (r->pid != pid) {
 			obm_explicit_bzero(r, sizeof(*r));
 			r->pid = pid;
+#if OBM_NODUMP_AGAIN
+			/* a child that ran no fork handlers, perhaps */
+			obm_nodump_again(1);
+#endif
 		}
 	}
 	return r;
@@ -1744,6 +1753,16 @@ obm_test_pthread_call(const char *fn)
 	return fails;
 }
 
+/* Test hook (hidden): nanosleep() fails from now on, as in some sandboxes. */
+OBM_HIDDEN void	obm_test_no_sleep(void);
+int obm_sleep_refused;
+
+void
+obm_test_no_sleep(void)
+{
+	obm_sleep_refused = 1;
+}
+
 /* Test hook (hidden): the pools that a fork child has set aside, as bits. */
 OBM_HIDDEN uint32_t	obm_test_lost(void);
 
@@ -1989,6 +2008,9 @@ obm_test_record(int which, void *p)
 		return d->smallcache[0].pages;
 	if (which == 4)
 		return d;
+	if (which == 5)			/* the next page for records */
+		return d->chunk_pages == NULL ? NULL : (char *)d->chunk_pages +
+		    d->chunk_pages_used * MALLOC_PAGESIZE;
 	r = find(d, p);
 	if (r == NULL)
 		return NULL;
@@ -2875,7 +2897,6 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 	struct chunk_info *p;
 
 	if (OBM_LIST_EMPTY(&d->chunk_info_list[bucket])) {
-		const size_t chunk_pages = 64;
 		size_t size, count, i;
 		char *q;
 
@@ -2894,9 +2915,10 @@ alloc_chunk_info(struct dir_info *d, u_int bucket)
 		count = MALLOC_PAGESIZE / size;
 
 		/* Don't use cache here, we don't want user uaf touch this */
-		if (d->chunk_pages_used == chunk_pages ||
+		if (d->chunk_pages_used == CHUNK_INFO_PAGES ||
 		     d->chunk_pages == NULL) {
-			q = MMAP(MALLOC_PAGESIZE * chunk_pages, d->mmap_flag);
+			q = MMAP(MALLOC_PAGESIZE * CHUNK_INFO_PAGES,
+			    d->mmap_flag);
 			if (q == MAP_FAILED)
 				return NULL;
 			d->chunk_pages = q;
@@ -4739,6 +4761,14 @@ obm_nodump_again(int conceal_pool_lost)
 	/* a pool that was busy at fork() may have been cut off in mid-change */
 	if (conceal_pool_lost)
 		goto done;
+	if (mopts.malloc_canary != (d->canary1 ^ (uint32_t)(uintptr_t)d) ||
+	    d->canary1 != ~d->canary2)
+		wrterror(d, "internal struct corrupt");
+	/* what is left for new records */
+	if (d->chunk_pages != NULL && d->chunk_pages_used < CHUNK_INFO_PAGES)
+		(void)madvise((char *)d->chunk_pages + d->chunk_pages_used *
+		    MALLOC_PAGESIZE, (CHUNK_INFO_PAGES - d->chunk_pages_used) *
+		    MALLOC_PAGESIZE, MADV_DONTDUMP);
 	if (d->regions_total > 0)
 		(void)madvise((void *)d->r, PAGEROUND(d->regions_total *
 		    sizeof(*d->r)), MADV_DONTDUMP);
@@ -4916,7 +4946,8 @@ obm_wait_for_reset(unsigned int *rounds)
 		return;
 	}
 	cancel = obm_disable_cancel();	/* malloc() is no cancellation point */
-	(void)nanosleep(&ts, NULL);
+	if (nanosleep(&ts, NULL) != 0 && errno != EINTR)
+		obm_fork_yield();	/* a sandbox may refuse to sleep */
 	obm_restore_cancel(cancel);
 }
 
