@@ -175,7 +175,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | short check; complete earlier that day | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 10: 9 / 1; 139 running | to come |
-| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | to come |
+| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
 | FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |

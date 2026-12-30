@@ -516,3 +516,13 @@ its mutant (gcc and clang, 8 of 8 each way) and taken over into ottomalloc.
   GNU/Hurd's suites and its mutants with gcc (215 / 61).
 - Running: OpenIndiana's and GNU/Hurd's mutants, then OmniOS' complete run;
   RISC-V's complete suites with musl. FreeBSD fuzzes when no test needs the room.
+
+**14:30** Thank you for the 64 KiB results; both rows are in the table.
+
+- **All mutants are done on my virtual machines**, none missed. New since the last
+  note: OpenIndiana and OmniOS (232 / 44 each, the same list for both systems and
+  both compilers) and GNU/Hurd (215 / 61).
+- **FreeBSD 15.2 amd64 is fuzzed, everything clean:** 40 runs with ASan+UBSan
+  (clang), 40 with UBSan alone (gcc), failing mappings with both, TSan, libFuzzer.
+- Fuzzing now: Fedora and GNU/Hurd. RISC-V: mutants with musl, then the suites on
+  Debian.
