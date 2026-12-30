@@ -3352,6 +3352,9 @@ message_arrives(enum message_to where, int *status)
 		CHECK(pipe(fds) == 0);
 	CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
 	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK) == 0);
+	/* GNU/Hurd: to the last byte, or poll() promises room at once */
+	while (where == SLOW_READER && write(fds[1], got, 512) > 0)
+		;
 	full = where < TERMINAL ? fill_fd(fds[1], (size_t)-1) : 0;
 	while (where == SLOW_READER && write(fds[1], "", 1) > 0)
 		;		/* no room for the message (Solaris) */
@@ -3415,14 +3418,22 @@ message_arrives(enum message_to where, int *status)
 static void
 t_error_message_arrives(void)
 {
-	int bad = 0, i, r, status = 0, tries;
+	int bad = 0, i, n, r, status = 0, tries;
 
 	for (i = 0; i < MESSAGES_TO; i++) {
-		/* a busy machine may be too slow for the slow reader */
-		tries = i == SLOW_READER ? 10 : 1;
-		do
+		/*
+		 * A busy machine may be too slow for the slow reader, or hold
+		 * up the message until he reads: not every try, and not one.
+		 */
+		n = i == SLOW_READER ? 5 : 1;
+		tries = i == SLOW_READER ? 20 : 1;
+		do {
 			r = message_arrives((enum message_to)i, &status);
-		while (r == 0 && --tries > 0);
+			if (r == 1)
+				n--;
+		} while (r != -1 && n > 0 && --tries > 0);
+		if (r != -1)
+			r = n == 0;
 		if (r == -1) {
 			fprintf(stderr, "%s: there is none here\n",
 			    message_to_name[i]);

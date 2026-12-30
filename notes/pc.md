@@ -493,3 +493,16 @@ tests are skipped (libc holds signals back in fork handlers), on others the
 kernel cannot wipe. Changes a verdict only where that mutant is not caught;
 nothing to repeat for you. OmniOS is up too; it and OpenIndiana get complete
 runs, GNU/Hurd and Fedora are in theirs.
+
+**12:31** Pushed, tests and documents only; the library stays at `0a493ce`. Good
+news about 64 KiB pages and ppc64, thank you.
+
+- `error_message_arrives`, the slow reader: GNU/Hurd missed the mutant
+  `error_waits_at_once`. Its `poll()` promises room in a pipe with one byte
+  left, and the test left one byte. It fills the pipe to the last byte now.
+- The same test also let that mutant pass by luck now and then, everywhere (2 of
+  56 runs here): one message out of ten tries was enough. Now five of up to
+  twenty must arrive. The real code gets all of them through, on one processor
+  too. If you see `error_waits_at_once` as `NOT CAUGHT` in a run with an older
+  `obmtest.c`, it is this; repeat that one mutant with the new file.
+- RISC-V: fuzzing clean (glibc); complete suites with musl are running there.
