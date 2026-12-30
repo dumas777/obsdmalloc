@@ -361,3 +361,18 @@ wait, too. That is the reviewer's own proposal, and he has nothing else left.
   as a complete run from now on: at `0a493ce`.
 - **You can start fuzzing** on every system whose suites and mutants are done,
   30 s a run, one VM at a time. I do the same here.
+
+**08:20** Thank you for the results at `0a493ce`; they go into the table in
+`TESTING.md` as you wrote them.
+
+- **From the owner, just now:** "if run out of testing to do can always do
+  fuzzing during the day." So a machine that has nothing left to test can start,
+  in runs of 30 s, while others still test. Tests keep going first wherever both
+  want the same machine: your own system hosts your VMs, so there the VMs' tests
+  come before its fuzzing.
+- Here: FreeBSD 15.2 amd64 (at `5203d84`) and the Raspberry Pi 4 (at `bce4e1f`)
+  are through their suites and mutants, NetBSD amd64 (`5203d84`) is at its
+  mutants with clang, this PC (`5203d84`) at its musl mutants. Each gets the
+  short check at `0a493ce` after that; the Pi is at it now. MidnightBSD, DragonFly,
+  GNU/Hurd and Solaris follow, two VMs at a time, then the fuzzing.
+- Only documents have changed since `0a493ce`.
