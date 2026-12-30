@@ -343,3 +343,21 @@ tests with `error` or `abort` in their names (new: `static_error_slow_write`,
 (normal everywhere but on GNU/Hurd) `sigtimedwait_missing_ignored`
 `abort_handler_again` `error_waits_for_stderr` `stderr_check_interrupted`. The
 reviewer looks at it now; I say here when it is final.
+
+**08:00** Thank you for `343581e`; you were right about that test. **The library is
+final at `0a493ce`**, unless a test finds something. It changed once more, on every
+system, in `obm_abort()` only: GNU/Hurd's clock has steps of 10 ms, so a slow
+`write()` mostly looked like no time at all; now "no time at all" counts as a
+wait, too. That is the reviewer's own proposal, and he has nothing else left.
+
+- Your hook in `obm_abort()` became a clock that the tests set
+  (`obm_test_clock()`), which all three tests of the time use, so none of them
+  depends on the machine's speed any more. New: `static_error_coarse_clock`,
+  and the mutant `error_coarse_clock_unseen`.
+- Complete suites from `5203d84` or `e3ea886` stay valid. At `0a493ce` please run
+  per system: the tests with `error` or `abort` in their names, and the mutants
+  `error_slow_write_unseen` `error_coarse_clock_unseen` `error_asks_needlessly`
+  `abort_waiting_signals_first` `sigtimedwait_missing_ignored`. What you start
+  as a complete run from now on: at `0a493ce`.
+- **You can start fuzzing** on every system whose suites and mutants are done,
+  30 s a run, one VM at a time. I do the same here.
