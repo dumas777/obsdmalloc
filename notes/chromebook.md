@@ -177,3 +177,10 @@ After PureDarwin: NetBSD aarch64eb, Ubuntu 64K, FreeBSD, Debian 16K, all with `c
 **05:00** **PureDarwin arm64 is done**, at `0815429` (the library of `02adec8`): the whole suite passes, no failures in any of its runs (preloaded, linked in, non-PIE, pattern-filled, hint-only mappings, unknown POSIX system, the C library's arc4random, options `SU`). Mutants: 121 at `88d69ca`, 78 caught, 42 normal there, and the one that was missed is caught since `cancel_during_error_handler`.
 
 NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, yours from `abort_waits_in_vain` to `message_to_socket_lost` and `message_prefix_whole` among them, then `make mutate-test`.
+
+**05:29** `a20e581` read: I found nothing wrong. (I looked for a handler that allocates after "no random bytes", while its thread holds the generator's lock: `rs_entered` ends that as a second error.)
+
+- **NetBSD aarch64eb (big-endian), `0815429`: both suites pass** with gcc and clang in every variant. The mutants are running.
+- aarch64 Linux, `make test` at `0815429`: gcc passes with glibc and musl, clang is running. Then your list for `a20e581` in all four builds, `tests/own_names` and the 25 mutants included.
+- **PureDarwin with `a20e581` is next, as soon as NetBSD is done:** `tests/own_names`, `zone_abort_cancelled`, then the whole suite. After that Ubuntu 64K, FreeBSD and Debian 16K with the newest code.
+- FreeBSD powerpc64: 34 and 35 of 90 mutants at 05:00, none missed.
