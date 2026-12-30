@@ -42,8 +42,19 @@ No test is expected to fail on any supported system. These are normal:
 - **`check_branch_protection ok (only within the library ...)`**: the library is built with the processor's branch protection, but the processor uses it only for files marked for it, and the linker marks a file only if the C library's start-up files are marked too. Your distribution's are not (Debian 13's on x86_64, for example), so nothing linked there is. **`skipped (this compiler has no branch protection ...)`**: compilers have it for x86_64 and aarch64 only. **`skipped (this compiler accepts ..., but makes no landing pads)`**: NetBSD 11.1's own gcc takes the option and does nothing with it, in any program. clang does it there.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
+- **Tests about `fork()` skipped.** They call `fork()` or raise signals at unusual moments, and the systems differ in what they allow. Each skip is measured, most of them with a small program that does not use obsdmalloc:
+  - `(fork() while a handler of another fork() runs hangs here with the system's malloc too)`: NetBSD 11.1.
+  - `(fork() while a handler of another fork() runs ends the program here with the system's malloc too)`: Darwin.
+  - `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
+  - `(fork() waits for all pools here, and this test holds one)`: Darwin.
+  - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
+  - `(a child made past the C library's fork() breaks here with the system's malloc too)`: illumos. Such a child crashes in the C library there, which the control program `tests/fork_handler_control` measures without obsdmalloc.
+  - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
+- **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
+
+**`static_release_ways*` `killed by signal 9`**, without a message, was seen on one system: Ubuntu 26.04 aarch64 with the 64K-page kernel 7.0.0-56, in a virtual machine, in 3 of about 80 runs, each time while the host was short of memory. The kernel ends the program there, not the library: with `sysctl debug.exception-trace=1` its log then says `level 3 address size fault`, which no program can cause by what it asks for. Before 2026-12-30, when the test still handed its own memory to `write()`, that kernel crashed in the same test (`Internal error: Oops` with `__arch_copy_from_user`), and the process could stay until a reboot. Details: [audit/2026-12-29/fork-tests-aarch64.md](audit/2026-12-29/fork-tests-aarch64.md), number 6. Without such lines in the kernel's log, it is a failure like any other.
 
 **`killed by signal 14 (out of time ...)`** is the one failure a healthy system can produce. Each test has 60 seconds (240 with every option on), and the thread tests can need more on a slow or overloaded machine. Run the test by itself with nothing else running:
 
@@ -69,19 +80,35 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 
 | System | Not caught, normally |
 |---|---|
-| Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none |
-| Linux before 6.10, or a sandbox or container that refuses `mseal` | the eight sealing mutants, `seal_old_headers` |
-| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap` |
-| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| MidnightBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| NetBSD | `conceal_madvise`, the eight sealing mutants, `seal_old_headers` |
-| DragonFly BSD | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range` |
-| Solaris 11.4 | the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` |
-| illumos | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `recursion` |
-| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, the eight sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory` |
+| Linux 6.10 or later (x86_64, aarch64, ppc64, ppc64le) | none with glibc; with musl the three set-ID mutants and `fork_busy_cleared_early` |
+| Linux before 6.10, or a sandbox or container that refuses `mseal` | the nine sealing mutants, `seal_old_headers` |
+| Linux with 39-bit addresses (riscv64 Sv39, Raspberry Pi 4) | `randmap_above_cap`, and with musl those of the first line |
+| FreeBSD | `seal_old_headers`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
+| MidnightBSD | the same as on FreeBSD |
+| NetBSD | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
+| DragonFly BSD | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion` (sometimes caught), `randmap_above_cap`, `randmap_data_in_range`, `malloc0_lost_keeps_memory`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants |
+| Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion`, `generator_nodump_not_again`, the three set-ID mutants, nearly all early-fork mutants |
+| illumos | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `recursion` (sometimes caught), the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
+| Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants, `fork_takes_init_lock`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
+| GNU/Hurd | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory`, `malloc0_lost_keeps_memory`, the nine core dump mutants, nearly all early-fork mutants |
 
-The eight sealing mutants are `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
+The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
+
+The table does not repeat the mutants of this list, most of which only one or two systems can catch. They and the three groups at its end are new since 2026-12-29.
+
+- `raw_fork_error_to_parent` shows only where the C library's `pthread_kill()` takes a thread ID that it remembers, also in a child made by a bare `clone(2)`: with musl.
+- `raw_fork_error_unsent` is its counterpart, and shows only where `pthread_kill()` does nothing in such a child and reports success: FreeBSD.
+- `message_in_pieces` needs pipes in packet mode (Linux). `message_to_socket_lost` needs a system whose `poll()` says that a socket in part full takes nothing: Linux.
+- `abort_refused_no_moment` needs a system where `kill()` can return before the signal has arrived in the process: Linux.
+- `message_sigpipe_to_all` needs one that sends `SIGPIPE` to the whole process: NetBSD. `message_send_waits` needs one where `send()` with `MSG_DONTWAIT` alone waits: NetBSD again.
+- `message_waits_poll_error` needs a `poll()` that reports an error for a full socket: Linux. `sigtimedwait_missing_ignored` needs a `sigtimedwait()`: all but Darwin and OpenBSD. `abort_from_outside_kept` and `signals_forgotten_by_ignoring` need one that really takes the signal away (not GNU/Hurd's), and a system that keeps a signal for the process and the same one for the thread apart: not DragonFly BSD, which delivers them as one. `ignored_signal_kept` is the other way round: only GNU/Hurd keeps an ignored signal waiting until it is let in.
+- `message_sigpipe_waits` needs a `poll()` that does not say `POLLHUP` for a pipe that nobody reads: Linux.
+- `poll_by_name` and `send_by_name` need a system that has numbers for these calls. GNU/Hurd has none, Solaris and illumos have none for `send()`.
+- `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' and illumos' cut it to 127 bytes.
+- `abort_signals_only`, `abort_trap_caught` and `abort_refused_waits_pid1` need a program that is process 1 of a container, where Linux ignores even `SIGKILL` from the process itself. Their tests are skipped where the system has no such thing, or does not let a user make one (some sandboxes, and inside a `chroot`).
+- **The three set-ID mutants** are `setid_stale_errno`, `setid_errno_changed` and `at_secure_missing`. They change how the library asks `getauxval()` whether a program runs with somebody else's rights. Where the C library has `issetugid()` (musl, the BSDs, Solaris), it asks that instead.
+- **The nine core dump mutants** are `nodump_not_again`, `conceal_nodump_not_again`, `conceal_table_not_again`, `conceal_info_not_again`, `conceal_new_records_not_again`, `conceal_walk_unchecked`, `generator_nodump_not_again`, `keys_dumped_raw_fork` and `generator_dumped_raw_fork`. A fork child asks again that secrets stay out of core dumps, which only a system needs that forgets it at a `fork()`: Solaris. (Linux catches them through a test that takes the marks away. Solaris misses `generator_nodump_not_again`: its kernel cannot clear memory in fork children, and there the generator is marked again at its first use too.)
+- **The early-fork mutants** are those whose names start with `fork_early_` or `raw_fork_`, and `fork_child_reset_twice`, `fork_child_trusts_wipe`, `fork_busy_cleared_early`, `fork_word_cleared`, `fork_waiters_spin`, `fork_waiters_spin_unslept`, `fork_handler_signals_open`, `fork_signals_stay_blocked` and `fork_faults_blocked`. They are about a child that allocates before the library's own `fork()` handler has run in it. That cannot happen where this handler always comes first (FreeBSD), and much of it cannot be tried where the kernel does not clear memory in fork children (Solaris), where the C library allows no second `fork()` meanwhile (NetBSD, Solaris, Darwin), or where a child made past its `fork()` crashes (illumos).
 
 If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixing: please report that too.
 
@@ -130,3 +157,72 @@ LD_LIBRARY_PATH_64=$(dirname "$(gcc -m64 -print-file-name=libssp.so.0)"); export
 ```
 
 gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.
+
+## Where it has been tested
+
+### 2026-12-30: with all fixes of the review
+
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each, no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
+
+| System | Suites | Mutants | Fuzzing |
+|---|---|---|---|
+| Linux x86_64, Debian 13 (glibc 2.41), a virtual machine | 297 tests | all, 275 then: 270 / 5 | ASan+UBSan, TSan, libFuzzer, failing mappings: clean |
+| Linux x86_64, Alpine 3.25 (musl), the same machine | 296 tests | all 276: 265 / 11 | the same: clean |
+| Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | ASan+UBSan, TSan, failing mappings (gcc and clang), libFuzzer (clang): clean |
+| Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (glibc), 265 / 11 (musl), the same with gcc and clang | to come |
+| Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
+| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | to come |
+| Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
+| Linux riscv64, SpacemiT X60 board, Alpine 3.25 (musl) | 296 tests | 41: 34 / 7 | to come |
+| Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | short check; complete earlier that day | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
+| Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | to come |
+| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
+| FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
+| FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
+| MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
+| NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
+| NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
+| DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
+| Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | to come |
+| illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 | to come |
+| illumos: OmniOS r151054 | 288 tests | all 276: 232 / 44 | to come |
+| GNU/Hurd: Debian, x86_64 | 289 tests | all 276: 215 / 61 | UBSan alone, gcc and clang: clean |
+| Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
+
+"Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. ppc64le has not had a complete run with these fixes yet.
+
+### Until 2026-12-29
+
+The newest complete run on each system until then, with gcc and clang each; "everything" is the full suites, mutation testing and all the fuzzers. Older runs, with times and counts, are in [CLAUDE.md](CLAUDE.md), under "Testing".
+
+| System | As of | Compilers | What ran |
+|---|---|---|---|
+| Linux x86_64, Debian 13 based, glibc 2.41, bare metal (Intel i5-12400) | 2026-12-28 | gcc 14, clang 19 | everything |
+| Linux x86_64, Alpine 3.25, musl 1.2.6, the same machine | 2026-12-28 | gcc 15, clang 23 | everything, but gcc's ThreadSanitizer, which does not work there |
+| Linux x86_64, Fedora 45, glibc, SELinux enforcing | 2026-12-28 | gcc 16, clang 23 | everything, ThreadSanitizer with clang only |
+| Linux aarch64, Debian sid (glibc 2.44) and Alpine 3.25 (musl), 4 KiB pages | 2026-12-28 | gcc 16 and 15, clang 23 | everything; with musl, only clang has sanitizers |
+| Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 4 KiB pages, 39-bit addresses, no LSE atomics | 2026-12-28 | gcc 14, clang 19 | suites, mutation testing, the fuzzer under UBSan and TSan; ASan does not start there |
+| Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | 2026-12-28 | gcc 14 and 15, clang 19 and 23 | everything; ThreadSanitizer with glibc only, since there it needs clang 24 |
+| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 2026-12-28 | gcc 15, clang 21 and 23 | everything; a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory |
+| Linux riscv64, Debian 13 (glibc) and Alpine 3.25 (musl), SpacemiT X60 board, Sv39 addresses | 2026-12-29 | gcc 14 and 15, clang 19 and 23 | everything; with musl, only clang has sanitizers |
+| Linux ppc64le, Debian 13 (glibc) and Alpine 3.25 (musl), POWER9 virtual machine, 4 KiB pages | 2026-12-18 | gcc 14 and 15, clang 19 and 23 | suites, mutation testing, the fuzzer under ASan, UBSan and TSan; neither distribution packages libFuzzer |
+| The same with 64 KiB pages | 2026-12-22 | the same | the same; with random placement on, the sanitizers outgrew the machine's 4 GB of memory unless each run was kept to a few seconds |
+| Linux ppc64 (big-endian), Debian sid (glibc 2.44) and Gentoo (musl 1.2.6), NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec | 2026-12-28 | gcc 16, clang 23 | everything; with musl, only clang has sanitizers |
+| FreeBSD 15.1 and 15.2 amd64 | 2026-12-28 | gcc 14, clang 21 | everything; gcc with UBSan only |
+| FreeBSD 15.2 arm64 | 2026-12-28 | gcc 14, clang 21 | everything; gcc has no sanitizers there |
+| FreeBSD 15.2 powerpc64 (big-endian), a slow virtual machine on the T1040 board, with a patched kernel and `libgcc_s` | 2026-12-28 | gcc 14, clang 21 and 23 | everything, with the tests' time limits raised, and without leak checking |
+| NetBSD 11.1 amd64 | 2026-12-28 | gcc 12, clang 21 | everything, ThreadSanitizer and libFuzzer with clang only |
+| NetBSD 11.1 aarch64 (big-endian) | 2026-12-28 | gcc 12, clang 21 | suites, mutation testing, the fuzzer under gcc's ASan and UBSan |
+| MidnightBSD 4.0.9 amd64 | 2026-12-28 | gcc 14, clang 19 | everything; gcc with UBSan only |
+| DragonFly BSD 6.4 | 2026-12-28 | gcc 12, clang 19 | suites, mutation testing, the fuzzer under UBSan alone |
+| Solaris 11.4 x86 | 2026-12-28 | gcc 15, clang 21 | suites, mutation testing, the fuzzer under gcc's UBSan alone |
+| illumos: OpenIndiana Hipster 2026.10 | 2026-12-28 | gcc 15, clang 23 | suites, mutation testing, the fuzzer under UBSan alone, the only sanitizer that works there |
+| illumos: OmniOS r151054 | 2026-12-28 | gcc 14, clang 20 | the same |
+| Debian GNU/Hurd x86_64 | 2026-12-28 | gcc 16, clang 23 | suites, mutation testing, the fuzzer under UBSan alone |
+| Darwin: PureDarwin 26.5 arm64, 16 KiB pages, a virtual machine | 2026-12-28 | clang (cross-built) | see below |
+
+**PureDarwin.** That system (built optimised, not for debugging) has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine. Its compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)):
+
+- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
+- **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
+- **2026-12-28:** again every part of `make test` that can run there passes; 107 of 124 mutants caught, 8 of them Darwin's own, the others normal there.

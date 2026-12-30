@@ -101,7 +101,7 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 | `S` | off | Security auditing: `CFGJ` and no page cache. |
 | `U` | off | Freed pages kept in the page cache are made inaccessible, so a use after free of them crashes. |
 | `X` | off | Abort when out of memory, instead of returning NULL. |
-| `>` / `<` | 64 pages | Double or halve the page cache (at most 256 pages; `<` can bring it to 0). |
+| `>` / `<` | 64 pages | Double or halve the page cache (at most 256; `<` can bring it to 0). The number sets the size of each pool's cache, and counts pages, whatever their size: with 64 KiB pages it holds 16 times as much memory. |
 | `+` / `-` | 8 pools | Double or halve the number of pools (2 to 32). |
 
 `S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
@@ -113,7 +113,7 @@ One letter is obsdmalloc's own, not OpenBSD's:
 
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/obsdmalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl);
-2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability);
+2. the `OBSDMALLOC_OPTIONS` environment variable, which is ignored in set-user-ID and set-group-ID programs, and on systems that cannot tell them apart (see Portability). A set-ID program also empties it, so that the programs it runs do not see it. It is not seen either if the program allocates before the C library has set up its environment (`.preinit_array`);
 3. `const char *const malloc_options = "...";` defined in the program. A program that is not linked with `-lobsdmalloc` must be linked with `-rdynamic` for this to work, because otherwise it does not export the variable.
 
 ### The options file
@@ -136,7 +136,7 @@ CGJ
 
 Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take effect, but every program prints an "unknown option" warning for each of the other characters.
 
-Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/obsdmalloc.conf (error N); its options are not in effect` and runs without them. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/obsdmalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
+Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/obsdmalloc.conf (error N); its options are not in effect` and runs without them. A set-user-ID or set-group-ID program that cannot read it uses `S` instead, so that nobody can turn protections off for it with a limit on open files. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/obsdmalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
 
 The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is ignored, with a warning that says so, because anyone who could write it could weaken every program, set-user-ID ones included. This also happens to root's own file in a user namespace that does not map root, such as some rootless containers and sandboxes: there it seems to belong to "nobody", like every other unmapped user's files. Set `OBSDMALLOC_OPTIONS` inside instead.
 
@@ -145,7 +145,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 201 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 297 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -164,7 +164,7 @@ Each command that passes says so in its last line. Some results that look odd ar
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs, and a run in which `mmap`, `mprotect` and `munmap` fail now and then;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 147 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 276 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 
@@ -177,13 +177,23 @@ make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFu
 
 ## Status
 
-- Tested on Linux x86_64: glibc 2.41 (Debian) and musl 1.2.6 (Alpine 3.25), with gcc 14 and 15, clang 19 and 23. On bare metal too (Intel i5-12400, as of 2026-12-28; Linux Mint Debian Edition 7 with glibc 2.41, gcc 14 and clang 19, and an Alpine 3.25 chroot with musl 1.2.6, gcc 15 and clang 23): the full suites, mutation testing (every mutant caught) and all the fuzzers, except gcc's ThreadSanitizer on Alpine, which does not work there. Fedora 45 (glibc, SELinux enforcing, gcc 16 and clang 23; a virtual machine, as of 2026-12-28): the same, ThreadSanitizer with clang only.
-- Tested on Linux x86_64 (glibc, musl), FreeBSD 15.1 and 15.2 amd64, NetBSD 11.1 amd64, MidnightBSD 4.0.9 amd64, DragonFly BSD 6.4, Solaris 11.4 x86, Debian GNU/Hurd x86_64, illumos (OpenIndiana Hipster 2026.10 x86_64, with gcc 15 and clang 23, and OmniOS r151054 x86_64, with gcc 14 and clang 20; as of 2026-12-28: the full suites, mutation testing, and the fuzzer under UBSan alone, the only sanitizer that works there), aarch64 Linux (Debian sid, as of 2026-12-19, with glibc 2.44 and 4 KiB pages: the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; Alpine 3.24 with musl and 4 KiB pages: the full suites and mutation testing; Debian 13 with glibc and Alpine 3.25 with musl, both with 16 KiB pages, as of 2026-12-27: the full suites, mutation testing and the fuzzers, ThreadSanitizer with glibc only, since there it needs clang 24; Ubuntu 26.04 with glibc and Alpine 3.25 with musl, both with 64 KiB pages: the same and the fuzzers, where a few ASan runs with random placement on ran out of the virtual machine's 2 to 3 GB of memory), riscv64 Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a SpacemiT X60 board with Sv39 addressing, as of 2026-12-29: the full suites, mutation testing and all the fuzzers; with musl, only clang has sanitizers), ppc64le Linux (Debian 13 with glibc and Alpine 3.25 with musl, on a POWER9 virtual machine with 4 KiB pages and, as of 2026-12-22, with 64 KiB pages: the full suites, mutation testing, and the fuzzer under ASan, UBSan and TSan, where with 64 KiB pages the sanitizers outgrew the machine's 4 GB of memory with random placement on unless each run was kept to a few seconds; not libFuzzer, which neither distribution packages for ppc64le), big-endian ppc64 Linux (Debian sid with glibc 2.44 and a Gentoo chroot with musl 1.2.6, as of 2026-12-22, on an NXP T1040 board: e5500 cores, 4 KiB pages, no AltiVec; the full suites, mutation testing and all the fuzzers, with gcc 16 and clang 23; with musl, only clang has sanitizers), and big-endian FreeBSD 15.2 powerpc64 (as of 2026-12-25, in a slow virtual machine on that board, with a patched kernel and `libgcc_s`: the full suites and mutation testing, with the tests' time limits raised, and all the fuzzers, without leak checking), with gcc and clang. Darwin: see [Darwin](#darwin).
+The full test suites, mutation testing and the fuzzers that work there have run, with gcc and clang, on:
 
+| System | CPU |
+|---|---|
+| Linux, with glibc and with musl | x86_64; aarch64 with 4, 16 and 64 KiB pages; riscv64; ppc64le with 4 and 64 KiB pages; big-endian ppc64 |
+| FreeBSD 15 | amd64, arm64, big-endian powerpc64 |
+| NetBSD 11 | amd64, big-endian aarch64 |
+| MidnightBSD 4, DragonFly BSD 6.4 | amd64 |
+| Solaris 11.4, illumos (OmniOS, OpenIndiana) | x86_64 |
+| Debian GNU/Hurd | x86_64 |
+| Darwin, in part (see [below](#darwin)) | arm64 |
+
+When, with which versions, and what could not be run: [TESTING.md](TESTING.md#where-it-has-been-tested). What the security reviews found, and what was done about it: [SECURITY.md](SECURITY.md).
 
 ## Darwin
 
-Darwin (libSystem) is supported in part: obsdmalloc has been run on PureDarwin 26.5 arm64 only, not on Apple's macOS.
+Darwin (libSystem) is supported in part: obsdmalloc has been run on PureDarwin 26.5 arm64 only.
 
 libSystem calls its own `malloc` directly, so replacing the symbol would miss its own allocations. Instead, the library registers itself as a malloc zone and makes it the default zone when it starts, so every allocation that goes through libSystem comes from obsdmalloc, libSystem's own included. Build with the page size of the machine (`make OBM_PAGE_SHIFT=14` for 16 KiB pages on arm64); `libobsdmalloc.so` is a Mach-O dylib despite its name. Load it with `DYLD_INSERT_LIBRARIES` (on macOS, SIP and the hardened runtime ignore that variable for system programs and hardened apps).
 
@@ -195,10 +205,7 @@ Some things work differently there:
 - The exports are given to the linker as a list of symbols (`-exported_symbols_list`): Mach-O linkers take no version script.
 - `malloc_options` is read from the program itself; a definition in another dylib is not found.
 
-**Tests.** As of 2026-12-24, with OBM FIX #29 and #30 (see [SECURITY.md](SECURITY.md)), in a PureDarwin 26.5 arm64 virtual machine (16 KiB pages, its system built optimised, not for debugging). That system has no compiler and no `nm`, so the tests are cross-built with clang and ld64.lld, and scripts run the steps of `make test` and the mutants there; the checks that read symbols run on the build machine.  That system's compiler-rt has no sanitizers, so `make fuzz`, `make tsan` and `make fuzz-libfuzzer` do not run there. Not yet run on Apple's macOS.
-
-- **Passed:** the unit suite in all seven variants that apply (168 tests, 0 failed in each: preloaded, statically linked, and the special builds and options `make test` uses), and the other steps of `make test`, `opts_global` and the op-sequence fuzzer without a sanitizer included.
-- **Mutants:** 86 of 97 caught, all 10 of the Darwin zone's (`ZONE_MUTANTS` in `tests/mutate.py`) among them. The other 11 cannot show on that system (three of them change the `pthread_atfork()` handlers, whose work the zone's lock hooks do there).
+Not yet run on Apple's macOS. What was run on PureDarwin: [TESTING.md](TESTING.md#where-it-has-been-tested).
 
 ## Acknowledgements
 
