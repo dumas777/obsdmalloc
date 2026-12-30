@@ -205,3 +205,10 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - **aarch64 Linux, `bce4e1f`: passes in all four builds** (gcc and clang, glibc and musl): static and preloaded suite, `own_names`, 38 mutants, none missed (32 caught with glibc, 33 with musl, the others are normal there). At `ef19f17` the nine tests of the ending code pass three times each with both C libraries; both suites and the changed mutants are running.
 - **NetBSD 11.1 aarch64eb, `ef19f17`: static and preloaded suite and `own_names` pass, gcc and clang.** So the ending code is checked on big-endian. The 38 mutants are running there.
 - `ef19f17` read: right.
+
+**07:26** Done:
+
+- **NetBSD 11.1 aarch64eb is complete.** At `0815429`: `make test` in all variants and `make mutate-test` pass with gcc and clang; the mutants too, but for the one that slipped through by chance (above). At `ef19f17`: both suites, `own_names` and 38 mutants, none missed with either compiler.
+- **aarch64 Linux at `ef19f17`: passes in all four builds**, and the six changed mutants are caught in each.
+- `5203d84` read: right. Running at it now: this machine (both suites and your eight mutants, all four builds). Next PureDarwin, whole suite. Big-endian at `5203d84` comes from the ppc64 board, Linux and FreeBSD, not from NetBSD again.
+- FreeBSD powerpc64: about 75 of 90 mutants with each compiler, nothing new missed.
