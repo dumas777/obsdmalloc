@@ -3711,28 +3711,45 @@ t_static_abort_refused(void)
 	}
 }
 
+static void *
+spins(void *arg)
+{
+	for (;;)
+		__asm__ volatile("");
+	return arg;
+}
+
 /*
  * The same with the error in a second thread: the system gives SIGABRT to the
  * first one, perhaps, and SIGKILL must not come before that thread has taken
  * it.  A crash that leaves no core file, and looks as if somebody had killed
  * the program, is hard to explain.
+ * With more busy threads than processors, the first one may have to wait.
  */
 static void
 t_static_abort_refused_thread(void)
 {
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
 	int i, status, killed = 0;
+	sigset_t set, was;
 	pid_t pid;
 	pthread_t t;
 
+	n = n < 1 ? 2 : n > 16 ? 32 : 2 * n;
 	for (i = 0; i < 30; i++) {
 		pid = fork();
 		CHECK(pid >= 0);
 		if (pid == 0) {
 			raise_is_refused();
+			(void)sigfillset(&set);
+			CHECK(pthread_sigmask(SIG_BLOCK, &set, &was) == 0);
+			while (n-- > 0)
+				CHECK(pthread_create(&t, NULL, spins, NULL) ==
+				    0);
+			CHECK(pthread_sigmask(SIG_SETMASK, &was, NULL) == 0);
 			CHECK(pthread_create(&t, NULL, makes_error_thread,
 			    NULL) == 0);
-			for (;;)
-				pause();
+			(void)spins(NULL);
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
 		CHECK(WIFSIGNALED(status));

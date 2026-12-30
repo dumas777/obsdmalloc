@@ -172,24 +172,27 @@ obm_raise(int sig)
  * pending (ESRCH, even with cancellation disabled), and its abort() then traps:
  * SIGTRAP, not SIGABRT (cancel_during_error).  Such a thread signals the
  * process instead, and gives another thread time to take the signal: abort()
- * right away trapped first, now and then.  It waits so long for that error
- * only: a sandbox may refuse the first with another one, or both, and then
- * waiting would only let the other threads go on after an error (OBM FIX #73).
- * But a moment, if the second was sent: SIGKILL came before the thread that
- * the system had chosen took SIGABRT, and the program ended without a core
- * file, as if somebody had killed it.
+ * right away trapped first, now and then.  For another error it does not wait:
+ * a sandbox may refuse the first signal, or both, and then waiting would only
+ * let the other threads go on after an error (OBM FIX #73).
+ *
+ * But it does if this is the last SIGABRT, with the default action (last != 0),
+ * and it was sent: the program is ending then, as soon as the thread that the
+ * system chose gets to run.  SIGKILL came first, and there was no core file, as
+ * if somebody had killed the program.
  */
 static void
-obm_send_abort(const sigset_t *after)
+obm_send_abort(const sigset_t *after, int last)
 {
 	struct timespec ts = { 0, 10 * 1000 * 1000 };
 	int i, r = obm_raise(SIGABRT);
 
 	if (after != NULL)
 		(void)pthread_sigmask(SIG_SETMASK, after, NULL);
-	if (r != 0 && kill(getpid(), SIGABRT) == 0)	/* a second at most */
-		for (i = r == ESRCH ? 100 : 1; i > 0; i--)
-			(void)nanosleep(&ts, NULL);
+	if (r == 0 || kill(getpid(), SIGABRT) != 0)
+		return;
+	for (i = 0; i < 100 && (r == ESRCH || last); i++)	/* a second */
+		(void)nanosleep(&ts, NULL);
 }
 
 /*
@@ -307,7 +310,7 @@ obm_abort(const char *msg, size_t len)
 	 */
 	if (!again && obm_handler_may_run(&old)) {
 		obm_forget_signals();
-		obm_send_abort(blocked ? &old : NULL);
+		obm_send_abort(blocked ? &old : NULL, 0);
 	}
 	/* no handler, or it returned: now nothing but SIGABRT gets through */
 	memset(&dfl, 0, sizeof(dfl));
@@ -315,7 +318,7 @@ obm_abort(const char *msg, size_t len)
 	(void)sigemptyset(&dfl.sa_mask);
 	(void)sigaction(SIGABRT, &dfl, NULL);
 	(void)sigdelset(&set, SIGABRT);
-	obm_send_abort(&set);
+	obm_send_abort(&set, 1);
 	/*
 	 * Solaris' libc holds signals back while fork handlers run, and once
 	 * it did so for one that the program catches, blocks all others.

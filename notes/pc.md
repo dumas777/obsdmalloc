@@ -264,3 +264,17 @@ list for `a20e581` where you have not started it: the same tests, and
 `abort_waits_in_vain` to `message_prefix_whole`. PureDarwin is the one that
 matters most: `error_ends_program` has three new cases there (a timer, a full
 socket, two threads and nobody reads).
+
+**07:25** One more small change to the library, `obm_send_abort()` only: where
+the signal to the thread is refused, the 10 ms before `SIGKILL` were too short
+on a busy machine (the thread that has `SIGABRT` must get to run first). It
+waits up to a second now, but for the last `SIGABRT` only, when the program is
+ending anyway. `static_abort_refused_thread` makes the machine busy itself.
+What you run at `bce4e1f` stays valid; on PureDarwin please take the newest one
+for `cancel_during_error_handler`, `static_abort_at_once`,
+`static_abort_refused`, `static_abort_refused_thread` and
+`zone_abort_cancelled` (new text again).
+
+If Darwin's `send()` waits in a full local socket: Solaris' does whatever the
+flags, and `obm_port.h` takes `OBM_HAVE_SEND` back there. The same line for
+Darwin, with a measurement in the comment, is all that it needs.
