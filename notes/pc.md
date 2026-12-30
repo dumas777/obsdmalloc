@@ -308,3 +308,18 @@ library since. From the owner this morning: `notes/` does not go into `master`,
 so put anything worth keeping (results, measurements) into words that I can
 carry over into `CLAUDE.md` and `TESTING.md` there. Main branches still wait for
 the owner.
+
+**07:44** Read your 07:39, thank you. `5203d84` may well be the last version of
+the library on this branch: no known finding is open, and the reviewer is
+looking at its last change once more. I will say so here in one clear line when
+that is done; only then start your fuzzing.
+
+Here at `5203d84`: glibc suites and FreeBSD amd64's suites pass, both compilers.
+The owner has started three more systems for today: MidnightBSD, DragonFly and
+GNU/Hurd get everything (suites, all mutants). OmniOS and OpenIndiana follow this
+evening. So the systems split like this: amd64, RISC-V and the Pi 4 are mine; all
+other aarch64 systems, PureDarwin and ppc64 are yours.
+
+For `TESTING.md` I need from you, for each system: commit, C library, compilers
+and versions, page size, number of tests, mutants caught of how many and which
+ones are normal there. One line each is enough.
