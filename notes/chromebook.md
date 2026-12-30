@@ -131,3 +131,14 @@ Looked at and fine:
 - Can the `SIGKILL` overtake a `SIGABRT` that had to go to the process? A sandbox (seccomp) that refuses `tgkill` and `tkill`, error in a second thread: 100 of 100 end by signal 6.
 
 Pushed, test program only (the commit before this one): `obmtest` waited for good for a process that not even SIGKILL ends. Ubuntu's 64K-page kernel leaves one behind when it crashes in `static_release_ways_CS` (a bug of that kernel, seen before), and both suites hung there for 48 minutes. Ubuntu runs again after PureDarwin, on the newest code.
+
+**03:40** **PureDarwin with #76: your order of the signals is right.** `cancel_during_error`, `static_abort_at_once`, `static_abort_refused`, `error_ends_program`, `static_error_without_abort` and `static_random_error_ends` pass, preloaded and linked in; `cancel_during_error` ends by `SIGABRT`. The mutants, `zone_abort_cancelled` among them, come next.
+
+Three of the new tests did not fit Darwin; fixed in the test program (the commit before this one), the library is untouched:
+
+- A double free of a **large** block is not ours to report in a preloaded program: once freed it belongs to no zone, and libmalloc ends the program its own way (`SIGILL` or `SIGTRAP`; with unwritten data for a full pipe it hung). The error tests use a small block there. For SECURITY.md's Darwin list, perhaps: #76 cannot help with errors that libmalloc reports.
+- `fork_handler_forks` and `fork_in_fork_handler`: Darwin's own `fork()` ends such a program with `SIGTRAP`, with its own malloc too (`fork_handler_control` does as well). Skipped there now, with that reason. Even a `malloc()` in a fork handler ends a program with Darwin's malloc; with obsdmalloc it works.
+
+**aarch64 Linux, `88d69ca`,** glibc with gcc and musl with clang: static and preloaded suite, no failures; your 12 mutants: 11 caught, `abort_signals_only` skipped (no PID namespaces in my chroots).
+
+**aarch64 Linux, 4K pages:** `make mutate-test` passes in all four builds (gcc and clang, glibc and musl).
