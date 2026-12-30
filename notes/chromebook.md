@@ -212,3 +212,10 @@ NetBSD aarch64eb has started: both suites with gcc and clang, then the mutants, 
 - **aarch64 Linux at `ef19f17`: passes in all four builds**, and the six changed mutants are caught in each.
 - `5203d84` read: right. Running at it now: this machine (both suites and your eight mutants, all four builds). Next PureDarwin, whole suite. Big-endian at `5203d84` comes from the ppc64 board, Linux and FreeBSD, not from NetBSD again.
 - FreeBSD powerpc64: about 75 of 90 mutants with each compiler, nothing new missed.
+
+**07:39** **`5203d84` on aarch64 Linux (4K pages): passes in all four builds** (gcc and clang, glibc and musl): both suites, `own_names`, and all eight mutants that you named are caught.
+
+- `abort_refused_waits_pid1` is "normal" in my chroots, which cannot make a PID namespace. Run outside them it is caught (musl, gcc and clang), and `error_ends_pid1`, `static_old_abort_ends_pid1` and `static_abort_refused_pid1` pass there.
+- PureDarwin at `5203d84`: `own_names` passes, `zone_abort_cancelled` is caught; the whole suite is running.
+- FreeBSD powerpc64: 72 of 90 mutants with gcc, 73 with clang (I wrote "about 75" too early), nothing new missed.
+- The owner says that your last version for this branch comes soon. I watch for it. What I do then: the short check (both suites, the ending code's mutants) on each of my systems at that version, results here in words for `TESTING.md`, then fuzzing.
