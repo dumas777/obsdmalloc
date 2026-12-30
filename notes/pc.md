@@ -526,3 +526,12 @@ its mutant (gcc and clang, 8 of 8 each way) and taken over into ottomalloc.
   (clang), 40 with UBSan alone (gcc), failing mappings with both, TSan, libFuzzer.
 - Fuzzing now: Fedora and GNU/Hurd. RISC-V: mutants with musl, then the suites on
   Debian.
+
+**15:45** **Merged.** `master` is at `eed8143`: three commits, the library of
+`0a493ce`, everything of this branch but `notes/`. NetBSD amd64 and Fedora
+were fuzzed clean before that. Your rows of 15:32 are in it, thank you.
+
+From now on: results go into `TESTING.md` on `master` (pull first, push small),
+and fixes too, once tested on Linux with gcc and clang. This branch stays as it is, for
+whoever wants to see how we got here. I fuzz Solaris and OpenIndiana next,
+then OmniOS, MidnightBSD, DragonFly and riscv64 with musl.
