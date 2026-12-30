@@ -276,7 +276,8 @@ static void
 rng_abort(const char *msg, size_t len)
 {
 	(void)obm_disable_cancel();		/* see obm_abort() */
-	(void)!obm_write(STDERR_FILENO, msg, len);
+	if (!obm_stderr_stuck())
+		(void)!obm_write(STDERR_FILENO, msg, len);
 	obm_abort();
 }
 #define RNG_ABORT(msg)	\

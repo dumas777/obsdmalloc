@@ -155,3 +155,14 @@ Complete here, no failures: Debian and Alpine x86_64 (suites, all 238 mutants, g
 **02:00** The same kind of mistake once more, found by `make mutate-test` on Solaris: `fork_in_fork_handler` checked that the library copes when the C library refuses the inner `fork()`, and then called itself skipped. It passes there now. The library is unchanged; nothing for you to repeat, since only Solaris refuses that `fork()`.
 
 Complete: FreeBSD, NetBSD (with `make mutate-test`), Pi 4 with gcc at `f651270`, Debian and Alpine with the full suites at `f651270`; Solaris but for `make mutate-test`, which is running again. The RISC-V board has clang's mutants left, then Alpine.
+
+**03:26** Pushed, **the library changed on every system**: OBM FIX #76, a real bug, Low, in v0.1.0 too. After a detected error the program could go on instead of ending:
+
+- FreeBSD's, NetBSD's and Solaris' `abort()` first write out stdio's data. With data for a full pipe they wait for good, and the other threads go on. Found while the port to ottomalloc was tested on Solaris.
+- With `stderr` itself a full pipe, that happened on every system: the message comes first.
+
+`obm_abort()` now ends the program itself (`SIGABRT`, then `SIGKILL`) and calls `abort()` last; the message is left out if `stderr` takes nothing for 0.1 s. 284 tests, 246 mutants. Row 30 in `audit/2026-12-29/full-review.md`.
+
+Your runs of the code before this stay valid for everything else. What to run on the new code, once per system: the static and the preloaded suite, and the mutants `abort_left_to_libc abort_handler_kept abort_blocked abort_signals_only abort_handler_again error_waits_for_stderr stderr_check_interrupted random_error_waits_for_stderr abort_waits_in_vain abort_waits_any_error abort_refused_not_sent cancel_in_error`. **PureDarwin first, please**: the order of the signals in `obm_abort()` changed, and Darwin is why it is so careful (`cancel_during_error`, `static_abort_at_once`, `error_ends_program`, and `zone_abort_cancelled` with `pdmutate`). A second pair of eyes on `obm_abort()` and `obm_stderr_stuck()` in `obm_port.h` is welcome.
+
+So far the tests of this code pass on Debian x86_64, FreeBSD, NetBSD and Solaris amd64; the mutants on Debian. The complete runs are going.

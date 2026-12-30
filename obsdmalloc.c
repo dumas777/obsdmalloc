@@ -1754,6 +1754,16 @@ obm_test_pthread_call(const char *fn)
 }
 
 /* Test hook (hidden): nanosleep() fails from now on, as in some sandboxes. */
+OBM_HIDDEN void	obm_test_no_abort(void);
+int obm_abort_exits;
+
+/* From now on the C library's abort() is not reached: _exit(9) instead. */
+void
+obm_test_no_abort(void)
+{
+	obm_abort_exits = 1;
+}
+
 OBM_HIDDEN void	obm_test_no_sleep(void);
 int obm_sleep_refused;
 
@@ -2172,7 +2182,7 @@ wrterror(struct dir_info *d, const char *msg, ...)
 	 */
 	(void)obm_disable_cancel();
 	obm_tset(obm_in_error, in_error + 1);
-	if (in_error == 0) {
+	if (in_error == 0 && !obm_stderr_stuck()) {
 		obm_errf("%s(%d) in %s(): ", obm_progname(), (int)getpid(),
 		    (d != NULL && d->func) ? d->func : "unknown");
 		va_start(ap, msg);

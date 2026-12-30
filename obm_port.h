@@ -153,6 +153,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -758,6 +759,9 @@ obm_test_pthread_kill(pthread_t t, int sig)
 OBM_HIDDEN extern int	obm_sleep_refused;
 #define nanosleep(t, r)	\
 	(obm_sleep_refused ? (errno = EPERM, -1) : nanosleep(t, r))
+/* not reached any more, once obm_test_no_abort() was called */
+OBM_HIDDEN extern int	obm_abort_exits;
+#define abort()		(obm_abort_exits ? _exit(9) : abort())
 #else
 #define OBM_PTHREAD_SELF()	pthread_self()
 #endif
@@ -837,32 +841,90 @@ obm_restore_cancel(int old)
 }
 
 /*
+ * Is stderr stuck: a pipe or terminal that takes nothing for a tenth of a
+ * second?  The message of an error is then left out: writing it would wait,
+ * for good if nobody reads, while the program's other threads go on (OBM FIX
+ * #76).  In short steps, since signals may interrupt each one.
+ */
+static inline int
+obm_stderr_stuck(void)
+{
+	struct pollfd p = { STDERR_FILENO, POLLOUT, 0 };
+	int i, r = 0;
+
+	if (!obm_threads_ready())	/* poll(2) is a cancellation point */
+		return 0;
+	for (i = 0; i < 10; i++) {
+		r = poll(&p, 1, 10);
+		if (r != 0 && !(r == -1 && errno == EINTR))
+			return 0;	/* it takes data, or poll() cannot say */
+	}
+	return 1;
+}
+
+OBM_THREAD_VAR(int, obm_ending);	/* this thread is in obm_abort() */
+
+/*
  * The end of the program after an error.  Cancellation must be disabled: the
  * message is written with write(2), a cancellation point, and a request that
  * is pending would end the thread there, with a lock held, not the program.
+ *
+ * OBM FIX (#76): this does itself what OpenBSD's abort() does, and calls the C
+ * library's only if that did not end the program.  POSIX lets abort() write out
+ * first what stdio still holds, and FreeBSD's, NetBSD's and Solaris' do.  While
+ * nobody took that data (a full pipe), or, on Solaris, another thread or fork()
+ * had a lock of stdio's, the program did not end, and its other threads went on
+ * after an error in the heap.
  */
 static inline __attribute__((__noreturn__)) void
 obm_abort(void)
 {
-	/*
-	 * abort() signals the calling thread.  Darwin's kernel refuses to
-	 * signal a thread with a cancellation request pending (ESRCH, even
-	 * with cancellation disabled), and its abort() then traps: SIGTRAP,
-	 * not SIGABRT (cancel_during_error).  Such a thread signals the
-	 * process instead, and gives another thread time to take the
-	 * signal: abort() right away trapped first, now and then.  It waits
-	 * for that error only: a sandbox may refuse the first with another
-	 * one, or both, and then waiting would only let the other threads go
-	 * on after an error (OBM FIX #73).
-	 */
-	int i, r = obm_threads_ready() ? pthread_kill(pthread_self(), 0) : 0;
+	struct sigaction dfl;
+	sigset_t set;
+	int i, again = obm_tget(obm_ending);
 
-	if (r != 0 && kill(getpid(), SIGABRT) == 0 && r == ESRCH) {
+	if (!obm_threads_ready())
+		abort();
+	obm_tset(obm_ending, 1);
+	/*
+	 * Darwin's kernel refuses to signal a thread with a cancellation
+	 * request pending (ESRCH, even with cancellation disabled), and its
+	 * abort() then traps: SIGTRAP, not SIGABRT (cancel_during_error).
+	 * Such a thread signals the process instead, and gives another
+	 * thread time to take the signal: abort() right away trapped first,
+	 * now and then.  It waits for that error only: a sandbox may refuse
+	 * the first with another one, or both, and then waiting would only
+	 * let the other threads go on after an error (OBM FIX #73).
+	 */
+	if (pthread_kill(pthread_self(), 0) == ESRCH &&
+	    kill(getpid(), SIGABRT) == 0) {
 		struct timespec ts = { 0, 10 * 1000 * 1000 };
 
 		for (i = 0; i < 100; i++)	/* a second at most */
 			(void)nanosleep(&ts, NULL);
+		again = 1;
 	}
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	(void)sigemptyset(&dfl.sa_mask);
+	(void)sigemptyset(&set);
+	(void)sigaddset(&set, SIGABRT);
+	/*
+	 * The program's own handler comes first, but only once: one that ran
+	 * into an error itself is back here.
+	 */
+	for (i = again; i < 2; i++) {
+		if (i == 1)	/* ignored, or the handler returned */
+			(void)sigaction(SIGABRT, &dfl, NULL);
+		(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+		if (pthread_kill(pthread_self(), SIGABRT) != 0)
+			(void)kill(getpid(), SIGABRT);
+	}
+	/*
+	 * Solaris' libc holds signals back while fork handlers run, and once
+	 * it did so for one that the program catches, blocks all others.
+	 */
+	(void)kill(getpid(), SIGKILL);
 	abort();
 }
 

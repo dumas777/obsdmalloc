@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -158,6 +159,8 @@ unsigned long	obm_test_yields(void);
 /* Also hidden: nanosleep() fails from now on. */
 void		obm_test_no_sleep(void);
 #pragma weak obm_test_no_sleep
+void		obm_test_no_abort(void);
+#pragma weak obm_test_no_abort
 void		obm_test_spoil_random(int);
 #pragma weak obm_test_spoil_random
 /*
@@ -2658,10 +2661,243 @@ kill_is_refused(void)
 	obm_test_on_pthread_call("kill", NULL, EPERM);
 }
 
+/*
+ * A detected error ends the program whatever the rest of it is doing, and by
+ * SIGABRT (OBM FIX #76).  POSIX lets abort() write out first what stdio still
+ * holds.  FreeBSD's, NetBSD's and Solaris' do: with data for a pipe that nobody
+ * reads, the program never ended, and its other threads went on after an error
+ * in the heap.  Solaris' also waited for the locks of stdio, which fork() holds
+ * while the handlers run, or another thread.
+ */
+enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, FULL_PIPE,
+	FULL_STDERR, FULL_STDERR_SIGNALS, STREAM_LOCKED, IN_FORK,
+	IN_FORK_CAUGHT, ERRORS_IN };
+static const char *const error_in_name[] = { "a plain program",
+	"one that catches SIGABRT", "one that blocks it",
+	"one that ignores it", "one whose handler for it makes one, too",
+	"one with unwritten data for a full pipe",
+	"one whose stderr is a full pipe",
+	"one whose stderr is a full pipe, with a signal every millisecond",
+	"one whose other thread has locked a stream",
+	"a fork handler", "a fork handler, and the program catches SIGABRT" };
+static int abort_seen[2];		/* a pipe: the handler ran */
+static FILE *locked_stream;
+
+static void
+notes_abort(int sig)
+{
+	(void)sig;
+	(void)!write(abort_seen[1], "x", 1);
+}
+
 static void
 returns_from_signal(int sig)
 {
 	(void)sig;
+}
+
+static int in_generator;	/* the error is one of the random generator's */
+
+static void
+makes_error(void)
+{
+	char *p;
+
+	if (in_generator)	/* a new child: no pool has random bytes */
+		obm_test_on_pthread_call("pthread_mutex_lock(&arc4random_mtx)",
+		    NULL, 1);
+	p = malloc(200000);	/* a large block, whatever the page size */
+	free(p);
+	free(p);
+}
+
+/* crash reporters allocate, and the heap is damaged */
+static void
+error_in_handler(int sig)
+{
+	(void)sig;
+	makes_error();
+}
+
+static void *
+locks_stream(void *arg)
+{
+	flockfile(locked_stream);
+	*(volatile char *)arg = 1;
+	for (;;)
+		pause();
+	return arg;
+}
+
+static void
+error_in(enum error_in where)
+{
+	static volatile char locked;
+	static char block[4096];
+	struct itimerval every = { { 0, 1000 }, { 0, 1000 } };
+	struct sigaction sa;
+	sigset_t set;
+	pthread_t t;
+	int fds[2];
+
+	if (where == CAUGHT || where == IN_FORK_CAUGHT)
+		signal(SIGABRT, notes_abort);
+	if (where == IGNORED)
+		signal(SIGABRT, SIG_IGN);
+	if (where == HANDLER_FAILS)
+		signal(SIGABRT, error_in_handler);
+	if (where == BLOCKED) {
+		sigemptyset(&set);
+		sigaddset(&set, SIGABRT);
+		CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	}
+	if (where == FULL_STDERR_SIGNALS) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = returns_from_signal;
+		sa.sa_flags = SA_RESTART;
+		CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+		CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+	}
+	if (where == FULL_PIPE || where == FULL_STDERR ||
+	    where == FULL_STDERR_SIGNALS) {
+		CHECK(pipe(fds) == 0);
+		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+		while (write(fds[1], block, sizeof(block)) > 0)
+			;
+		while (write(fds[1], block, 1) > 0)
+			;
+		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+		if (where != FULL_PIPE)
+			CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		else {
+			locked_stream = fdopen(fds[1], "w");
+			CHECK(locked_stream != NULL &&
+			    fputs("x", locked_stream) >= 0);
+		}
+	}
+	if (where == STREAM_LOCKED || where == IN_FORK ||
+	    where == IN_FORK_CAUGHT) {	/* the last two: a second thread */
+		locked_stream = fopen("/dev/null", "w");
+		CHECK(locked_stream != NULL && fputs("x", locked_stream) >= 0);
+		CHECK(pthread_create(&t, NULL, locks_stream,
+		    (void *)&locked) == 0);
+		while (!locked)
+			usleep(1000);
+	}
+	if (where == IN_FORK || where == IN_FORK_CAUGHT) {
+		CHECK(pthread_atfork(makes_error, NULL, NULL) == 0);
+		(void)fork();
+	} else
+		makes_error();
+	_exit(3);
+}
+
+/* no_abort: the C library's abort() is not needed for it, either */
+static void
+errors_end_program(int no_abort, unsigned int cases)
+{
+	int bad = 0, i, status, tries;
+	pid_t pid, ended;
+	char x[4];
+
+	for (i = 0; i < ERRORS_IN; i++) {
+		if (!(cases & 1U << i))
+			continue;
+		CHECK(pipe(abort_seen) == 0);
+		CHECK(fcntl(abort_seen[0], F_SETFL, O_NONBLOCK) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			if (no_abort)
+				obm_test_no_abort();
+			error_in((enum error_in)i);
+		}
+		for (tries = ended = 0; tries < 1000 && ended == 0; tries++) {
+			ended = waitpid(pid, &status, WNOHANG);
+			if (ended == 0)
+				usleep(10000);
+		}
+		if (ended == 0) {
+			(void)kill(pid, SIGKILL);
+			CHECK(waitpid(pid, &status, 0) == pid);
+			fprintf(stderr, "an error in %s does not end it\n",
+			    error_in_name[i]);
+			bad++;
+		} else if (i == IN_FORK_CAUGHT && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGKILL) {
+			;	/* the last step where fork() blocks SIGABRT */
+		} else if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "an error in %s ended it with status "
+			    "%#x\n", error_in_name[i], (unsigned)status);
+			bad++;
+		}
+		/* the handler runs once, as with abort() */
+		if (i == CAUGHT && read(abort_seen[0], x, sizeof(x)) != 1) {
+			fprintf(stderr, "the program's handler for SIGABRT did "
+			    "not run once\n");
+			bad++;
+		}
+		close(abort_seen[0]);
+		close(abort_seen[1]);
+	}
+	CHECK(!bad);
+}
+
+static void
+t_error_ends_program(void)
+{
+	errors_end_program(0, ~0U);
+}
+
+static void
+t_static_error_without_abort(void)
+{
+	errors_end_program(1, ~0U);
+}
+
+#ifdef CLONE_NEWPID
+/*
+ * Linux ignores every signal that process 1 of a container sends itself and
+ * does not catch, SIGKILL too: only the trap that ends abort() is left.
+ */
+static void
+t_error_ends_pid1(void)
+{
+	pid_t pid, ended = 0;
+	int status, tries;
+
+	if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0)
+		skip("this program may not make a PID namespace here");
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (getpid() == 1)
+			makes_error();
+		_exit(3);
+	}
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, &status, WNOHANG);
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0)
+		(void)kill(pid, SIGKILL);	/* from outside it works */
+	CHECK(ended == pid && WIFSIGNALED(status));
+}
+#endif
+
+static void
+t_static_random_error_ends(void)
+{
+	uintptr_t a[9];
+
+	free(malloc(100));
+	obm_test_sealed_areas(a);
+	if (a[7] == 0)
+		skip("the C library's arc4random is used");
+	in_generator = 1;
+	errors_end_program(0, 1U << PLAIN | 1U << HANDLER_FAILS |
+	    1U << FULL_STDERR);
 }
 
 static void
@@ -2726,6 +2962,13 @@ now_wait_for_kill(void)
 	obm_test_on_pthread_call("kill", kill_is_asked, 0);
 }
 
+/* the first call only asks whether signals to a thread work */
+static void
+refuse_the_signal_too(void)
+{
+	obm_test_on_pthread_call("pthread_kill", now_wait_for_kill, EPERM);
+}
+
 static void
 t_static_abort_refused(void)
 {
@@ -2737,8 +2980,8 @@ t_static_abort_refused(void)
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
-		obm_test_on_pthread_call("pthread_kill", now_wait_for_kill,
-		    EPERM);
+		obm_test_on_pthread_call("pthread_kill",
+		    refuse_the_signal_too, EPERM);
 		free(p);
 		free(p);
 		_exit(1);
@@ -9081,6 +9324,14 @@ static const struct test tests[] = {
 	    "bad pool index" },
 	{ "static_pool_index_swapped", t_static_pool_index_swapped, NULL,
 	    E_ABORT, "bad pool index" },
+	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
+	{ "static_error_without_abort", t_static_error_without_abort, NULL,
+	    E_OK, NULL },
+	{ "static_random_error_ends", t_static_random_error_ends, NULL, E_OK,
+	    NULL },
+#ifdef CLONE_NEWPID
+	{ "error_ends_pid1",	t_error_ends_pid1,	NULL,	E_OK, NULL },
+#endif
 	{ "static_abort_at_once", t_static_abort_at_once, NULL, E_OK, NULL },
 	{ "static_abort_refused", t_static_abort_refused, NULL, E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL, E_ABORT,

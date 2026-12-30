@@ -116,6 +116,16 @@ A new instance read the changes that came out of this last look, and OBM 74. It 
 | 28 | Informational | With signals to a thread refused, but not those to the process, an error ended the program with `SIGSEGV` instead of `SIGABRT`. | Both are tried, test `static_abort_refused` |
 | 29 | Informational | OBM 74 went through the records of `malloc_conceal()`'s pool without the check for damage that every other use makes. | It checks first, test `static_fork_corrupt_pool` |
 
+### Found while the fixes were tested in ottomalloc
+
+Neither review had looked at what the C library's `abort()` does before it ends a program. Tests of [ottomalloc](https://github.com/dumas777/Malloc-Implementations-Ottomalloc) on Solaris hung there:
+
+| # | Severity | Finding | What was done |
+|---|---|---|---|
+| 30 | Low | On FreeBSD, NetBSD and Solaris, `abort()` first writes out what the program's streams hold. With data for a full pipe the program did not end after a detected error, and its other threads went on. With `stderr` itself a full pipe, that happened on every system. In v0.1.0 too. | OBM 76: the library ends the program itself, test `error_ends_program` |
+
+The first version of this fix had a mistake of its own, found by one more test before it was published: if the program's handler for `SIGABRT` ran into an error itself, it was called again and again until the stack was used up. It is called once now.
+
 ## Limits of this review
 
 Only x86_64 Linux with glibc was run. The code for the BSDs, Solaris, illumos, GNU/Hurd and Darwin was only read, and in part. No set-user-ID test with root, no statistical test of the random numbers. `OBM_SYSTEM_ARC4RANDOM=1` was only read.
