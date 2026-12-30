@@ -4793,21 +4793,31 @@ t_static_setid_env(void)
 
 /*
  * An empty value is left alone: a program that sets it itself, to be on the
- * safe side, may do so with a string that cannot be written.
+ * safe side, may do so with a string that cannot be written.  In a page of its
+ * own: clang puts the program's strings into .data.rel.ro on powerpc64, which
+ * FreeBSD makes read-only only when the constructors have run.
  */
 __attribute__((constructor(101)))
 static void
 empty_value_read_only(void)
 {
 	static const char empty[] = "OBSDMALLOC_OPTIONS=";
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	extern char **environ;
-	char **e;
+	char **e, *p;
 
 	if (getenv("OBM_TEST_EMPTY_ENV") == NULL)
 		return;
+	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
+	    0);
+	if (p == MAP_FAILED)
+		_exit(125);
+	memcpy(p, empty, sizeof(empty));
+	if (mprotect(p, pg, PROT_READ) != 0)
+		_exit(125);
 	for (e = environ; *e != NULL; e++)
 		if (strncmp(*e, empty, sizeof(empty) - 1) == 0)
-			*e = (char *)(uintptr_t)empty;
+			*e = p;
 }
 
 static void
