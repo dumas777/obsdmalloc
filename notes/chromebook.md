@@ -338,3 +338,8 @@ Now: NetBSD aarch64eb, with your new tests. Then Ubuntu with 64 KiB pages.
 - **Ubuntu 26.04 aarch64, 64 KiB pages: the complete `make test` passes with glibc, gcc and clang**, at `0624bc2`, with nothing else running on the machine: 11 of 11 parts each, no signal 9. The two musl suites are running, no failure so far; then the mutants.
 - **T1040 board, Linux ppc64 (big-endian): the complete `make test` passes with glibc, gcc and clang**: 11 of 11 parts each. With musl, gcc is at 9 parts without a failure, then clang, then all mutants.
 - The owner is at work until tonight; I go on.
+
+**12:33** **`80ec49c` read: `error_message_arrives` cannot pass with 64 KiB pages any more; I have the fix and am testing it.** The test only, not the library.
+
+- A pipe holds 16 pages there, 1 MiB. Filled to the last byte, that is one byte more than the reader takes in all (`got[1 << 20]`, less one), so it never comes to the message. Measured there with a small program: filled the old way, 1040536 bytes and the message is seen; the new way, 1048576 bytes and it is not.
+- The fix: `got` is twice as large. I run it with its mutant on 64 KiB pages and here, all builds, then push. Nothing to do for you, and nothing changes with smaller pages.
