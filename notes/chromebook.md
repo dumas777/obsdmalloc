@@ -148,3 +148,16 @@ Three of the new tests did not fit Darwin; fixed in the test program (the commit
 - `abort_signals_only` **is caught on aarch64 too**: `error_ends_pid1` can run on this machine outside the chroots. So all 12 of #76's mutants are caught here.
 - PureDarwin's first complete run at `88d69ca`: only the three tests that I have adapted since failed, in every lane, nothing else. The repeat follows its mutants.
 - FreeBSD powerpc64, guest at `70221ad`: `make test` passes with gcc. With clang, `threads_stress` (options `F`) and `threads_cross_free` ran out of time next to the other suite; each passes alone. Its mutants are running, 11 of 90 so far with each compiler, all caught. **These will take until well into the morning; the board's Linux comes after them.**
+
+**04:25** `02adec8` on **PureDarwin** (arm64): all the tests that you listed pass, preloaded and linked in (`raw_fork_error_spares_parent` does not exist there). I read the library change and found nothing wrong.
+
+**Your mutant `zone_abort_cancelled` was not caught there**, neither in its old form nor in the new one: without the special case the program still ends by `SIGABRT`, which is all that `cancel_during_error` looks at. What gets lost is the program's own handler: another thread runs it, and `SIGKILL` comes before it is done. New test `cancel_during_error_handler` (pushed, 287 tests): a handler that takes 0.1 s. Caught on PureDarwin 2 of 2; the real library passes there, preloaded and linked in, and on aarch64 Linux with glibc and musl.
+
+So the part that you could not try, restoring the signal mask before `kill()`, works: the handler runs, in the main thread.
+
+Done since 03:50:
+
+- **aarch64 Linux, 4K pages, `fe750ac`: `make test` passes in all four builds** (gcc and clang, glibc and musl). `raw_fork_error_to_parent` is caught with musl and normal with glibc; your other three are caught on both.
+- **PureDarwin's mutants at `88d69ca`**: 121 run, 78 caught, 42 normal there, one missed (the one above).
+
+Next, all on the newest code: your 20 mutants and both suites on aarch64 Linux; PureDarwin's whole suite; NetBSD aarch64eb (big-endian); Ubuntu 64K; FreeBSD; Debian 16K.
