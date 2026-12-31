@@ -162,7 +162,7 @@ gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That
 
 ### 2026-12-30: with all fixes of the review
 
-The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on FreeBSD arm64), no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on the BSDs for arm64), no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
 
 | System | Suites | Mutants | Fuzzing |
 |---|---|---|---|
@@ -181,7 +181,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
 | NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
-| NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | to come |
+| NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | ASan+UBSan, failing mappings (gcc; clang has no sanitizers there): clean |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | UBSan alone, failing mappings (gcc and clang): clean |
 | illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 | UBSan alone, failing mappings (gcc and clang): clean |
