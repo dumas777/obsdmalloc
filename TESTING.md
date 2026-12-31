@@ -122,7 +122,7 @@ If one of these is reported as `NOT CAUGHT`, the explanation is what needs fixin
 
 ## make fuzz
 
-28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. On FreeBSD its size in memory may grow until little is free: the pages it gives back count as its own until the system needs them (swap stays unused). Do not run it where `make test` says that `static_munmap_fails_memory` was skipped because `madvise()` gives no memory back (GNU/Hurd): it could fill the machine. `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
+28 runs of 30 seconds each, under AddressSanitizer and UndefinedBehaviorSanitizer. `make fuzz-nomem` does the same runs while making `mmap`, `mprotect` and `munmap` fail now and then, as they do when memory or the kernel's limit on mappings runs out. It prints how many calls it made fail: those are not errors. On FreeBSD its size in memory may grow until little is free: the pages it gives back count as its own until the system needs them (swap stays unused). Do not run it where `make test` says that `static_munmap_fails_memory` was skipped because `madvise()` gives no memory back (GNU/Hurd): it could fill the machine. `make msan CC=clang` does the runs of `make fuzz` under MemorySanitizer, which finds the use of uninitialised variables. `make msan`, `make tsan` and `make fuzz-libfuzzer` report problems the same way as `make fuzz`. All of them ignore `/etc/obsdmalloc.conf`, so a run tests the options it names and no others.
 
 **Runs killed for lack of memory.** With option `M` (random placement, on by default on most systems) the sanitizer's own memory grows for as long as a run lasts. Machines with 4 GB or less, especially with 64 KiB pages, can run out. obsdmalloc's own memory does not grow this way. To finish on such a machine, use shorter runs, or turn `M` off by adding `m` to each option set:
 
@@ -141,10 +141,11 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
 | Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
+| Any system with gcc, `make msan` | gcc has no MemorySanitizer. Use clang. |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
 | FreeBSD arm64 with gcc | Ports gcc has no sanitizers there (`cannot find -lasan`). Use clang. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
-| NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. |
+| NetBSD | The same: `paxctl +a tests/fuzz_ops_san` (also `_tsan`, `_libfuzzer`). clang needs the `compiler-rt` package. `make tsan` needs clang and `TSAN_OPTIONS=report_thread_leaks=0`; `make fuzz-libfuzzer` needs `ASAN_OPTIONS=detect_leaks=0`. `make msan` needs `paxctl +a tests/fuzz_ops_msan`. Do not add `-fsanitize-memory-track-origins` there: the fuzzer then hangs, and so does `tests/san_control.c`, a small program without obsdmalloc. |
 | Solaris | gcc has AddressSanitizer for 32-bit programs only, and clang has no runtimes. See below. |
 | illumos (OpenIndiana, OmniOS), DragonFly BSD, GNU/Hurd | The packaged compilers have no sanitizer runtimes. See below. |
 
@@ -170,7 +171,7 @@ gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That
 sh tests/fuzz_long.sh
 ```
 
-That takes 8 hours; `sh tests/fuzz_long.sh 30m` takes half an hour. It builds every kind of fuzzer that works on the machine, with gcc and with clang, and says which ones it leaves out and why. Then it runs them in turn, two minutes each, with one and with four threads and 20 different option sets. If you use options of your own (`/etc/obsdmalloc.conf`, or `OBSDMALLOC_OPTIONS`), it tests those too. One more process runs from the start to the end, and its size in memory is printed when it is over: that should not keep growing from hour to hour. The sanitizers always run with random placement off (`m`), because their own memory would grow without end; the other fuzzers test it.
+That takes 8 hours; `sh tests/fuzz_long.sh 30m` takes half an hour. It builds every kind of fuzzer that works on the machine, with gcc and with clang, and says which ones it leaves out and why. Then it runs them in turn, two minutes each, with one and with four threads and 20 different option sets. If you use options of your own (`/etc/obsdmalloc.conf`, or `OBSDMALLOC_OPTIONS`), it tests those too. One more process runs from the start to the end, and its size in memory is printed when it is over: that should not keep growing from hour to hour. The sanitizers (MemorySanitizer among them, with clang, since 2026-12-31) always run with random placement off (`m`), because their own memory would grow without end; the other fuzzers test it.
 
 - **`passed`** (exit status 0): nothing was found.
 - **`FAILED`** (1): it stopped at the first failure. The last lines name the output and, where there is one, the input that failed, with the command that repeats it. Please report it, with the whole directory if you can.
@@ -196,6 +197,8 @@ The library is still that of `0a493ce`. New are 15 tests in the main suite, two 
 They have not run anywhere else yet, so the numbers of tests and mutants below are the older ones.
 
 The same day, a mistake in how `make fuzz` and `make fuzz-nomem` were built was fixed: `_FORTIFY_SOURCE` was meant to be off in them and was on. With it, clang's AddressSanitizer leaves small `memset()` and `memcpy()` calls of a fixed size unchecked: 12 of the 55 such calls in the library, counted in the build for x86_64 Linux. So earlier runs with clang's AddressSanitizer on glibc and FreeBSD did not check those 12, the long ones most likely included (measured with clang 19 on Debian 13 and clang 21 on FreeBSD 15.2). gcc's did, clang's with musl did, and so did `make fuzz-libfuzzer`, which was built correctly. With the fix, both targets passed in short runs (2 to 3 seconds for each option set and number of threads) with gcc and clang on Linux (glibc and musl) and FreeBSD 15.2.
+
+`make msan` is new that day. It passed with all its option sets, 4 seconds for each and for 1 and 4 threads, on Linux x86_64 (glibc with clang 19, musl with clang 23), FreeBSD 15.2 and NetBSD 11.1 amd64 (clang 21). `tests/fuzz_long.sh` runs it too since then, and so far only runs of a minute were made with it, on the same systems. MemorySanitizer has not run on other processors yet, nor for hours.
 
 ### 2026-12-30: with all fixes of the review
 

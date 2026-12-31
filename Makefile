@@ -22,6 +22,8 @@
 #                     FUZZ_SECS under m (see the target) (on musl
 #                     clang only: gcc's runtime aborts in any threaded
 #                     program with initial-exec TLS)
+#   make msan CC=clang     the runs of make fuzz under MemorySanitizer
+#                     (clang only: gcc has none)
 #   make fuzz-libfuzzer CC=clang     coverage-guided (clang only: gcc has
 #                     no libFuzzer; on Alpine it needs compiler-rt);
 #                     split as make tsan is
@@ -800,13 +802,16 @@ tests/fuzz_ops_nomem_san: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h \
 fuzz-nomem:
 	$(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_nomem_san FUZZ_NAME=fuzz-nomem
 
-# which fuzzer "make fuzz" runs, and what it calls itself
+# which fuzzer "make fuzz" runs, what it calls itself, and options to add
+# to every set
 FUZZ_PROG =	tests/fuzz_ops_san
 FUZZ_NAME =	fuzz
+FUZZ_ADD =
 
 fuzz: $(FUZZ_PROG)
 	@bad=0; killed=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
+	    v="$${v}$(FUZZ_ADD)"; \
 	    for j in 1 4; do \
 	        OBSDMALLOC_OPTIONS="$$v" sh tests/san_run.sh run "$(CC)" \
 	            "$(SAN)" ./$(FUZZ_PROG) -j $$j -t $(FUZZ_SECS) \
@@ -825,6 +830,32 @@ fuzz: $(FUZZ_PROG)
 	        "before the end (see TESTING.md)"; \
 	else echo "make $(FUZZ_NAME): passed"; fi; \
 	[ $$bad = 0 ] && [ $$killed = 0 ]
+
+# MemorySanitizer (clang only) finds the use of uninitialised variables,
+# which ASan does not look for.  Memory from mmap() counts as initialised,
+# so what a program reads from a new block is not reported.
+# -O0: with -O1 clang decides what an uninitialised variable holds before
+# MemorySanitizer looks, and OTTO FIX (#6), taken out, went unnoticed.
+# Option M gets five inputs only: the shadow memory grows by about 100 MB
+# for each (Linux x86_64), so all other runs are under m.
+# abort_on_error: only then does the fuzzer save the input.
+# To see where a reported value came from, repeat the input with a build
+# that has -fsanitize-memory-track-origins too.  It is not the default: on
+# NetBSD 11.1 the fuzzer hangs with it, and so does tests/san_control.c.
+MSAN =		-fsanitize=memory -fno-omit-frame-pointer
+tests/fuzz_ops_msan: tests/fuzz_ops.c tests/obm_prefix.h tests/msan.h $(SRCS)
+	$(CC) -O0 -g $(MSAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -U_FORTIFY_SOURCE -DOBM_PREFIX -include tests/msan.h \
+	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    sh tests/san_run.sh build "$(CC)" "$(MSAN)"
+
+msan: tests/fuzz_ops_msan
+	MSAN_OPTIONS="abort_on_error=1:$$MSAN_OPTIONS" OBSDMALLOC_OPTIONS=M \
+	    sh tests/san_run.sh run "$(CC)" "$(MSAN)" \
+	    ./tests/fuzz_ops_msan -j 1 -n 5 -o tests/msan-crash-M.bin
+	MSAN_OPTIONS="abort_on_error=1:$$MSAN_OPTIONS" \
+	    $(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_msan FUZZ_NAME=msan \
+	    FUZZ_ADD=m SAN="$(MSAN)"
 
 tests/fuzz_ops_tsan: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OBM_CFLAGS) \
@@ -912,7 +943,7 @@ clean:
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
 	    tests/suid tests/suid_setgid tests/fuzz_ops_san \
 	    tests/fuzz_ops_nomem_san \
-	    tests/fuzz_ops_tsan \
+	    tests/fuzz_ops_msan tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \
 	    tests/arc4_fork_control tests/fork_handler_control \
@@ -930,5 +961,5 @@ clean:
 	rm -f tests/mutants/*
 	if [ -d tests/mutants ]; then rmdir tests/mutants; fi
 
-.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz fuzz-nomem tsan \
+.PHONY: all test mutate mutate-test gnu-test llvm-test fuzz fuzz-nomem msan tsan \
 	fuzz-libfuzzer bench install clean

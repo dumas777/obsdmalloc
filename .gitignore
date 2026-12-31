@@ -20,6 +20,7 @@ core
 /tests/cxx_test
 /tests/fuzz_ops
 /tests/fuzz_ops_san
+/tests/fuzz_ops_msan
 /tests/fuzz_ops_tsan
 /tests/fuzz_ops_libfuzzer
 /tests/fuzz_ops_prefix
@@ -40,6 +41,7 @@ core
 /tests/corpus/
 /tests/fuzz-crash-*.bin
 /tests/fuzz-nomem-crash-*.bin
+/tests/msan-crash-*.bin
 /tests/last-*.log
 /tests/log-*.txt
 crash-*

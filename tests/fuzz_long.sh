@@ -13,8 +13,8 @@
 # found but the system killed runs, 130 stopped.
 #
 # What runs (tests/fuzz_ops.c each time):
-#   asan, tsan, libfuzzer   under the sanitizers.  Always with option m: their
-#                           own memory grows without end under M (Makefile)
+#   asan, msan, tsan, libfuzzer   under the sanitizers.  Always with option m:
+#               their own memory grows without end under M (Makefile)
 #   trap        UBSan that stops at an error; needs no runtime, so M is tested
 #   nomem       the same, and mmap(), mprotect() and munmap() fail at times
 #   real        the library preloaded, no sanitizer.  One more of these runs
@@ -120,6 +120,10 @@ build_all() {
 	else echo "tsan-$c: ThreadSanitizer does not work here" \
 	    >> "$OUT/left-out"; fi
 	case $c in *clang*)
+		if works $cc -fsanitize=memory; then
+			build msan-$c tests/fuzz_ops_msan
+		else echo "msan-$c: MemorySanitizer does not work here" \
+		    >> "$OUT/left-out"; fi
 		if ASAN_OPTIONS=detect_leaks=0 works $cc "$AS"; then
 			build libfuzzer-$c tests/fuzz_ops_libfuzzer
 		else echo "libfuzzer-$c: AddressSanitizer does not work here" \
@@ -168,6 +172,8 @@ rare() { # those with fewer option sets, spread over the plan
 		case $p in
 		tsan-*) for o in ${own}m CFGUJm --m m; do
 			echo "$p $o 4 $SECS"; done ;;
+		msan-*) for o in ${own}m '<<<<<<m' CFGUJm '>>>>m' m; do
+			echo "$p $o 1 $SECS"; echo "$p $o 4 $SECS"; done ;;
 		libfuzzer-*) for o in m ${own}m CFGSUm; do
 			echo "$p $o 1 $SECS"; done ;;
 		nomem-*) for o in $own . C G U CFGSU CFGUJJ; do
@@ -257,6 +263,8 @@ one() {
 			export ASAN_OPTIONS UBSAN_OPTIONS ;;
 		libfuzzer-*) ASAN_OPTIONS=detect_leaks=0 # libFuzzer's own
 			export ASAN_OPTIONS ;;
+		msan-*)	MSAN_OPTIONS=abort_on_error=1	# as for asan
+			export MSAN_OPTIONS ;;
 		tsan-*) TSAN_OPTIONS=report_thread_leaks=0 # NetBSD
 			export TSAN_OPTIONS ;;
 		esac

@@ -182,6 +182,7 @@ Sanitizers bring their own malloc, so the sanitizer builds compile the library w
 make fuzz            # the fuzzer under ASan+UBSan, every option set
 make fuzz-nomem      # the same runs, with mapping calls that fail now and then
 make tsan            # the threaded fuzzer under ThreadSanitizer
+make msan CC=clang   # the runs of make fuzz under MemorySanitizer (clang only: gcc has none)
 make fuzz-libfuzzer CC=clang     # coverage-guided (clang only: gcc has no libFuzzer)
 ```
 

@@ -27,6 +27,9 @@ for k in pass find killed nomem hang stop; do
 	rm -f "$tmp/$k"/ran-* "$tmp/$k/say" "$tmp/$k/status"
 	for f in asan-gcc trap-clang tsan-clang libfuzzer-clang nomem-gcc \
 	    real-gcc; do standin $k $f 'sleep 1'; done
+	# without this option, a finding would not save its input
+	standin $k msan-clang 'case $MSAN_OPTIONS in *abort_on_error=1*) sleep 1 ;;
+		*) echo "MSAN_OPTIONS: $MSAN_OPTIONS"; exit 1 ;; esac'
 done
 standin find nomem-gcc "$crash"
 standin find asan-gcc 'exec sleep 300'		# must be stopped
@@ -72,8 +75,8 @@ ended() { # case ...: wait for all of them
 }
 ended pass find killed nomem hang stop
 all_ran() {
-	for f in asan-gcc trap-clang tsan-clang libfuzzer-clang nomem-gcc \
-	    real-gcc; do
+	for f in asan-gcc msan-clang trap-clang tsan-clang libfuzzer-clang \
+	    nomem-gcc real-gcc; do
 		[ -s "$tmp/pass/ran-$f" ] || { echo "$f"; return 1; }
 	done
 }
@@ -106,7 +109,7 @@ for k in killed nomem stop; do
 done
 # every kind of program had its turn, sanitizers never with random placement
 f=$(all_ran) || no "$f never ran"
-for f in asan-gcc tsan-clang libfuzzer-clang; do
+for f in asan-gcc msan-clang tsan-clang libfuzzer-clang; do
 	grep -v '^[^ ]*m -' "$tmp/pass/ran-$f" && no "$f ran without option m"
 done
 grep -q '^[^ ]*m -' "$tmp/pass/ran-trap-clang" && no "trap-clang ran with m"
