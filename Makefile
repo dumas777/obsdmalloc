@@ -765,7 +765,11 @@ llvm-test:
 # it tests/fuzz_ops.c does not compile): the options of the machine's
 # /etc/obsdmalloc.conf were added to every set in FUZZ_OPTS, unseen.
 
-SAN =		-U_FORTIFY_SOURCE -fsanitize=address,undefined \
+# Every build with a sanitizer turns _FORTIFY_SOURCE off, after
+# OBM_CFLAGS, which turns it on: with it, clang's AddressSanitizer does
+# not check a small memset() or memcpy() of a fixed size.
+# tests/check_san_run.sh looks at the order.
+SAN =		-fsanitize=address,undefined \
 		-fno-sanitize-recover=all \
 		-fno-omit-frame-pointer
 FUZZ_SECS =	30
@@ -775,7 +779,8 @@ PREFIX_SRCS =	obsdmalloc.c obm_random.c
 
 tests/fuzz_ops_san: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
-	    -DOBM_PREFIX -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
+	    -U_FORTIFY_SOURCE -DOBM_PREFIX \
+	    -o $@ tests/fuzz_ops.c $(PREFIX_SRCS) $(LIBS) || \
 	    sh tests/san_run.sh build "$(CC)" "$(SAN)"
 
 # mapping calls fail now and then (tests/nomem.h): make fuzz-nomem
@@ -783,11 +788,12 @@ tests/fuzz_ops_nomem_san: tests/fuzz_ops.c tests/obm_prefix.h tests/nomem.h \
 	    $(SRCS)
 	for s in $(PREFIX_SRCS); do \
 	    $(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
-	    -DOBM_PREFIX $(NOMEM_INC) -c $$s \
+	    -U_FORTIFY_SOURCE -DOBM_PREFIX $(NOMEM_INC) -c $$s \
 	    -o tests/nomem_san_$$(basename $$s .c).o || exit 1; \
 	done
 	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
-	    -DOBM_PREFIX -DOBM_NOMEM -o $@ tests/fuzz_ops.c \
+	    -U_FORTIFY_SOURCE -DOBM_PREFIX -DOBM_NOMEM \
+	    -o $@ tests/fuzz_ops.c \
 	    tests/nomem_san_obsdmalloc.o tests/nomem_san_obm_random.o \
 	    $(LIBS) || sh tests/san_run.sh build "$(CC)" "$(SAN)"
 

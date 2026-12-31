@@ -39,12 +39,33 @@ want no_build 2 'does not work on this machine' false 'exit 1'
 
 # UBSan prints an error and goes on unless it is told not to, and the run
 # then passes: make fuzz-libfuzzer was built that way until 2026-12-30.
-goes_on=$(sed -e ':a' -e '/\\$/{' -e 'N' -e 's/\\\n//' -e 'ba' -e '}' Makefile |
+makefile=$(sed -e ':a' -e '/\\$/{' -e 'N' -e 's/\\\n//' -e 'ba' -e '}' Makefile)
+goes_on=$(printf '%s\n' "$makefile" |
     grep '^[^#]*-fsanitize=[a-z,]*undefined' |
     grep -v 'fno-sanitize-recover=all' | grep -v 'undefined-trap-on-error')
 if [ -n "$goes_on" ]; then
 	bad=1
 	echo "    an error of UBSan would not fail this: $goes_on"
+fi
+
+# With _FORTIFY_SOURCE, clang's AddressSanitizer does not check a small
+# memset() or memcpy() of a fixed size: it sees calls it does not know,
+# which become plain stores later.  $(OBM_CFLAGS) turns it on, so a build
+# with a sanitizer has to turn it off after that.  make fuzz did so before
+# it, to no effect, until 2026-12-31.
+with='-fsanitize='
+for v in $(printf '%s\n' "$makefile" |
+    sed -n 's/^\([A-Z_]*\)[[:space:]]*=.*-fsanitize=.*/\1/p'); do
+	with="$with|\\($v\\)"
+done
+builds=$(printf '%s\n' "$makefile" | grep '^[[:space:]].*(OBM_CFLAGS)' |
+    grep -E -e "$with")
+fortified=$(printf '%s\n' "$builds" |
+    grep -v '(OBM_CFLAGS).*-U_FORTIFY_SOURCE')
+if [ -z "$builds" ] || [ -n "$fortified" ]; then
+	bad=1
+	echo "    built with a sanitizer and _FORTIFY_SOURCE:" \
+	    "${fortified:-(no build found in the Makefile)}"
 fi
 
 rm -f "$tmp/cc-works" "$tmp/cc-dies"

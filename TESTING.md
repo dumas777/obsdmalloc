@@ -140,7 +140,7 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
-| Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
+| Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
 | FreeBSD arm64 with gcc | Ports gcc has no sanitizers there (`cannot find -lasan`). Use clang. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
@@ -151,7 +151,7 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 **Without any sanitizer runtime.** UndefinedBehaviorSanitizer alone can stop the program at the first error instead of printing a report, and then needs no library. The fuzzer's own checks and the allocator's run as usual; what is missing is AddressSanitizer. Add your system's `CC`, `CXX`, `AR` and `NM`:
 
 ```sh
-make fuzz SAN="-U_FORTIFY_SOURCE -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer"
+make fuzz SAN="-fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer"
 ```
 
 On OpenIndiana, clang links the fuzzer with gcc's `libssp.so.0`, which the dynamic linker does not find by itself. Every run is then killed at once, and the message about a lack of memory is wrong. Name its directory first:
@@ -194,6 +194,8 @@ The library is still that of `0a493ce`. New are 15 tests in the main suite, two 
 | NetBSD 11.1 amd64 | 303 tests | 27 / 0 |
 
 They have not run anywhere else yet, so the numbers of tests and mutants below are the older ones.
+
+The same day, a mistake in how `make fuzz` and `make fuzz-nomem` were built was fixed: `_FORTIFY_SOURCE` was meant to be off in them and was on. With it, clang's AddressSanitizer leaves small `memset()` and `memcpy()` calls of a fixed size unchecked: 12 of the 55 such calls in the library, counted in the build for x86_64 Linux. So earlier runs with clang's AddressSanitizer on glibc and FreeBSD did not check those 12, the long ones most likely included (measured with clang 19 on Debian 13 and clang 21 on FreeBSD 15.2). gcc's did, clang's with musl did, and so did `make fuzz-libfuzzer`, which was built correctly. With the fix, both targets passed in short runs (2 to 3 seconds for each option set and number of threads) with gcc and clang on Linux (glibc and musl) and FreeBSD 15.2.
 
 ### 2026-12-30: with all fixes of the review
 

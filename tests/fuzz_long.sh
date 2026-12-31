@@ -67,7 +67,7 @@ now() { date +%s; }
 # ------------------------------------------------------------- the programs
 
 BIN=${FUZZ_LONG_BIN:-$OUT/bin}
-UB="-U_FORTIFY_SOURCE -fsanitize=undefined"
+UB="-fsanitize=undefined"
 UB="$UB -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer"
 AS="-fsanitize=address,undefined -fno-sanitize-recover=all"
 MK=make
