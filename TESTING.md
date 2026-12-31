@@ -200,10 +200,10 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
 | NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | ASan+UBSan, failing mappings (gcc; clang has no sanitizers there): clean |
-| DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
+| DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | UBSan alone, failing mappings (gcc and clang): clean |
 | Solaris 11.4 amd64 | 292 tests | 41: 27 / 14; all, 237 then, the night before: 203 / 34 | UBSan alone, failing mappings (gcc and clang): clean |
 | illumos: OpenIndiana Hipster 2026.10 | 288 tests | all 276: 232 / 44 | UBSan alone, failing mappings (gcc and clang): clean |
-| illumos: OmniOS r151054 | 288 tests | all 276: 232 / 44 | to come |
+| illumos: OmniOS r151054 | 288 tests | all 276: 232 / 44 | UBSan alone, failing mappings (gcc and clang): clean |
 | GNU/Hurd: Debian, x86_64 | 289 tests | all 276: 215 / 61 | UBSan alone, gcc and clang: clean |
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
