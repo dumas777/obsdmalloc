@@ -171,7 +171,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | ASan+UBSan, TSan, failing mappings (gcc and clang), libFuzzer (clang): clean |
 | Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (glibc), 265 / 11 (musl), the same with gcc and clang | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean |
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
-| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | to come |
+| Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean; `S`, `<<<<<<` and `--` for 8 seconds only with random placement (memory, see above), 30 without |
 | Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
 | Linux riscv64, SpacemiT X60 board, Alpine 3.25 (musl) | 296 tests | 41: 34 / 7 | to come |
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | 297 tests | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
