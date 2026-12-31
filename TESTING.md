@@ -209,7 +209,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 
 "Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. ppc64le has not had a complete run with these fixes yet.
 
-The long run: `tests/fuzz_long.sh` for 8 hours in the night to 2026-12-31, at `76207c7`, on a Chromebook (aarch64, 4 KiB pages, 8 processors, 4 GB of memory), directly on the hardware, with Debian sid (glibc) and Alpine 3.25 (musl) side by side. 325 runs passed with glibc and 340 with musl; none failed, hung or was killed. The one process that ran from the start to the end, with the options `CFGUJM`, had 73 MB after 10 minutes and 64 MB after 470 with glibc, 71 and 70 MB with musl. With musl, gcc's ASan and TSan do not work and were left out.
+The long run: `tests/fuzz_long.sh` for 8 hours in the night to 2026-12-31, at `76207c7`, on a Chromebook (aarch64, 4 KiB pages, 8 processors, 4 GB of memory), directly on the hardware, with Debian sid (glibc) and Alpine 3.25 (musl) side by side. 325 runs passed with glibc and 340 with musl; none failed, hung or was killed. The one process that ran from the start to the end, with the options `CFGUJM`, had 73 MB after 10 minutes and 64 MB after 470 with glibc, 71 and 70 MB with musl. With musl, gcc's ASan and TSan do not work and were left out. At one run at a time for each C library, the time was not enough for every option set: ASan, UBSan and the preloaded library did not get to `GU`, `GUJJ`, `CFGUJJ` and `FJJ`, and with glibc not to `++++`, `--` and `UJJ` either (`>>>>` only in part). Those have had the short runs only.
 
 ### Until 2026-12-29
 
