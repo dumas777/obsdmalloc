@@ -180,7 +180,7 @@ It says every half hour how far it is. Everything it writes is in a new director
 
 ### 2026-12-30: with all fixes of the review
 
-The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on the BSDs for arm64), with one long run so far, on aarch64 with 4 KiB pages (below the table); "to come" means not yet with this version. What was fuzzed before is in the next table.
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on the BSDs for arm64), with two long runs so far, on aarch64 with 4 KiB pages and on FreeBSD 15.2 amd64 (below the table); "to come" means not yet with this version. What was fuzzed before is in the next table.
 
 | System | Suites | Mutants | Fuzzing |
 |---|---|---|---|
@@ -194,7 +194,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Linux riscv64, SpacemiT X60 board, Alpine 3.25 (musl) | 296 tests | 41: 34 / 7 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | 297 tests | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean |
-| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
+| FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean; then 8 hours on bare metal, clean (below) |
 | FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | ASan+UBSan, TSan, libFuzzer (clang; gcc has none of them there), failing mappings (both): clean |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
@@ -210,6 +210,8 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 "Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. ppc64le has not had a complete run with these fixes yet.
 
 The long run: `tests/fuzz_long.sh` for 8 hours in the night to 2026-12-31, at `76207c7`, on a Chromebook (aarch64, 4 KiB pages, 8 processors, 4 GB of memory), directly on the hardware, with Debian sid (glibc) and Alpine 3.25 (musl) side by side. 325 runs passed with glibc and 340 with musl; none failed, hung or was killed. The one process that ran from the start to the end, with the options `CFGUJM`, had 73 MB after 10 minutes and 64 MB after 470 with glibc, 71 and 70 MB with musl. With musl, gcc's ASan and TSan do not work and were left out. At one run at a time for each C library, the time was not enough for every option set: ASan, UBSan and the preloaded library did not get to `GU`, `GUJJ`, `CFGUJJ` and `FJJ`, and with glibc not to `++++`, `--` and `UJJ` either (`>>>>` only in part). Those have had the short runs only.
+
+The same script ran for 8 hours that night on FreeBSD 15.2 amd64, at `01a7d50` (the same library), directly on the hardware (6 processors, 64 GB of memory), three runs at a time. 1,020 runs passed; none failed, hung or was killed. That was enough for the whole plan twice: every one of its 287 combinations of fuzzer, options and number of threads ran at least two times. The one process that ran from the start to the end, with the options `CFGUJM`, stayed between 8 and 34 MB, with no growth from hour to hour. gcc's TSan was left out: the ports do not have it.
 
 ### Until 2026-12-29
 
