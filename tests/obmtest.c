@@ -642,12 +642,22 @@ t_calloc_zeroed(void)
 	}
 }
 
+/*
+ * The product must be small again: until 2026-12-31 it was still too large to
+ * be had, and the test passed without the check for the overflow.
+ */
+static volatile size_t times_16_is_96 = SIZE_MAX / 16 + 1 + 6;
+
 static void
 t_calloc_overflow(void)
 {
 	errno = 0;
 	CHECK(calloc(SIZE_MAX / 2, 3) == NULL);
 	CHECK(errno == ENOMEM);
+	errno = 0;
+	CHECK(calloc(times_16_is_96, 16) == NULL && errno == ENOMEM);
+	errno = 0;
+	CHECK(calloc(16, times_16_is_96) == NULL && errno == ENOMEM);
 }
 
 static void
@@ -980,6 +990,9 @@ t_recallocarray(void)
 	free(p);
 	errno = 0;
 	CHECK(recallocarray(NULL, 0, SIZE_MAX / 2, 3) == NULL);
+	CHECK(errno == ENOMEM);
+	errno = 0;
+	CHECK(recallocarray(NULL, 0, times_16_is_96, 16) == NULL);
 	CHECK(errno == ENOMEM);
 }
 
@@ -9789,6 +9802,271 @@ t_free_aligned_sized_misaligned(void)
 	free_aligned_sized(p, 4096, 32);
 }
 
+/* ------------------------- cases found by looking at what no test reached */
+
+/*
+ * What the tests below do had no test until 2026-12-31, when it was measured
+ * which lines of the library the tests run.  The library did all of it right.
+ */
+static volatile size_t too_big = SIZE_MAX - 10;	/* rounded up, it is small */
+
+/* Runs f in a child; what it wrote to stderr goes to out.  Its status. */
+static int
+in_child(void (*f)(void), char *out, size_t outsz)
+{
+	size_t len = 0;
+	ssize_t n;
+	int fds[2], status;
+	pid_t pid;
+
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		dup2(fds[1], STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		f();
+		_exit(0);
+	}
+	close(fds[1]);
+	while (len < outsz - 1 &&
+	    (n = read(fds[0], out + len, outsz - 1 - len)) != 0) {
+		if (n < 0 && errno != EINTR)
+			break;
+		if (n > 0)
+			len += (size_t)n;
+	}
+	out[len] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return status;
+}
+
+/* Afterwards the pool must be usable: not locked, nor taken for in use. */
+static void
+t_calloc_conceal_overflow(void)
+{
+	unsigned char *p;
+
+	errno = 0;
+	CHECK(calloc_conceal(times_16_is_96, 16) == NULL && errno == ENOMEM);
+	errno = 0;
+	CHECK(calloc_conceal(16, times_16_is_96) == NULL && errno == ENOMEM);
+	p = calloc_conceal(10, 10);
+	CHECK(p != NULL && p[0] == 0 && p[99] == 0);
+	free(p);
+}
+
+/* An old size that no block can have: EINVAL, as OpenBSD's man page says. */
+static void
+t_recallocarray_old_overflow(void)
+{
+	unsigned char *p = malloc(100);
+
+	CHECK(p != NULL);
+	fill(p, 100, 4);
+	errno = 0;
+	CHECK(recallocarray(p, times_16_is_96, 10, 16) == NULL &&
+	    errno == EINVAL);
+	CHECK(check_fill(p, 100, 4));
+	p = recallocarray(p, 100, 200, 1);
+	CHECK(p != NULL && check_fill(p, 100, 4) && p[100] == 0);
+	free(p);
+}
+
+/* As recallocarray_too_big and _too_small, for a small block. */
+static void
+t_recallocarray_small_too_big(void)
+{
+	stale_sink = recallocarray(malloc(100), 1000, 10, 1);
+}
+
+static void
+t_recallocarray_small_too_small(void)
+{
+	stale_sink = recallocarray(malloc(100), 50, 200, 1);
+}
+
+/*
+ * free_large_interior is about another page than the block's first one, which
+ * is no block's at all.  Here the block is found, and must not be freed.
+ */
+static void
+t_free_large_first_page(void)
+{
+	char *p = malloc(scaled(100000));
+
+	free(p + 16);
+}
+
+static void
+t_usable_size_large_first_page(void)
+{
+	char *p = malloc(scaled(100000));
+
+	(void)malloc_usable_size(p + 16);
+}
+
+/* ... and in a block that was moved towards the end of its page */
+static void
+t_usable_size_moved_interior(void)
+{
+	char *p = malloc((size_t)sysconf(_SC_PAGESIZE) * 3 / 4);
+
+	(void)malloc_usable_size(p - 16);
+}
+
+/* realloc() to a size that cannot be had leaves the old block as it was. */
+static void
+t_realloc_huge(void)
+{
+	size_t sizes[] = { 100, scaled(3000), scaled(100000) };
+	size_t huge[] = { SIZE_MAX, too_big,
+	    SIZE_MAX - (size_t)sysconf(_SC_PAGESIZE), SIZE_MAX / 2 };
+	size_t i, j;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+		for (j = 0; j < sizeof(huge) / sizeof(huge[0]); j++) {
+			unsigned char *p = malloc(sizes[i]);
+
+			CHECK(p != NULL);
+			fill(p, sizes[i], 3);
+			errno = 0;
+			CHECK(realloc(p, huge[j]) == NULL && errno == ENOMEM);
+			CHECK(check_fill(p, sizes[i], 3));
+			free(p);
+		}
+}
+
+static void
+t_aligned_huge(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), al;
+	void *p = &p;
+
+	for (al = 64; al <= 4 * pg; al *= 4) {
+		errno = 0;
+		CHECK(aligned_alloc(al, too_big) == NULL && errno == ENOMEM);
+		errno = 0;	/* which posix_memalign() does not set */
+		CHECK(posix_memalign(&p, al, too_big) == ENOMEM);
+		CHECK(errno == 0 && p == &p);
+	}
+}
+
+/* An alignment above every power of two: a loop looks for one. */
+static void
+t_legacy_aligned_huge(void)
+{
+	alarm(10);
+	errno = 0;
+	CHECK(memalign(too_big, 10) == NULL && errno == EINVAL);
+	errno = 0;
+	CHECK(memalign(64, too_big) == NULL && errno == ENOMEM);
+	errno = 0;
+	CHECK(valloc(too_big) == NULL && errno == ENOMEM);
+	errno = 0;
+	CHECK(pvalloc(too_big) == NULL && errno == ENOMEM);
+}
+
+/* The option X, for every function that can run out of memory. */
+static void x_malloc(void) { stale_sink = malloc(too_big); }
+static void x_conceal(void) { stale_sink = malloc_conceal(too_big); }
+static void x_calloc(void) { stale_sink = calloc(too_big, 3); }
+static void x_calloc_conceal(void) { stale_sink = calloc_conceal(too_big, 3); }
+static void x_realloc(void) { stale_sink = realloc(malloc(10), too_big); }
+static void x_reallocarray(void)
+{ stale_sink = reallocarray(malloc(10), too_big, 3); }
+static void x_recallocarray(void)
+{ stale_sink = recallocarray(malloc(10), 1, too_big, 10); }
+static void x_aligned_alloc(void) { stale_sink = aligned_alloc(64, too_big); }
+static void x_posix_memalign(void)
+{ void *p; (void)!posix_memalign(&p, 64, too_big); }
+static void x_memalign(void) { stale_sink = memalign(64, too_big); }
+static void x_valloc(void) { stale_sink = valloc(too_big); }
+static void x_pvalloc(void) { stale_sink = pvalloc(too_big); }
+
+static void
+t_xmalloc_every_way(void)
+{
+	static const struct {
+		const char *name;
+		void (*f)(void);
+	} ways[] = {
+		{ "malloc", x_malloc }, { "malloc_conceal", x_conceal },
+		{ "calloc", x_calloc }, { "calloc_conceal", x_calloc_conceal },
+		{ "realloc", x_realloc }, { "reallocarray", x_reallocarray },
+		{ "recallocarray", x_recallocarray },
+		{ "aligned_alloc", x_aligned_alloc },
+		{ "posix_memalign", x_posix_memalign },
+		{ "memalign", x_memalign }, { "valloc", x_valloc },
+		{ "pvalloc", x_pvalloc },
+	};
+	char out[512];
+	size_t i;
+	int st, failures = 0;
+
+	for (i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		st = in_child(ways[i].f, out, sizeof(out));
+		if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT ||
+		    strstr(out, "out of memory") == NULL) {
+			fprintf(stderr, "%s: status %#x, \"%s\"\n",
+			    ways[i].name, (unsigned)st, out);
+			failures++;
+		}
+	}
+	CHECK(failures == 0);
+}
+
+/*
+ * fork() in a signal handler that interrupted malloc: the child would go on
+ * in the middle of the change, so it is refused.  The hook makes sure that
+ * the signal comes at such a moment.
+ */
+static volatile sig_atomic_t prepared;
+
+static void
+notes_prepare(void)
+{
+	prepared = 1;
+}
+
+static void
+forks(int sig)
+{
+	(void)sig;
+	if (fork() == 0)
+		_exit(0);
+}
+
+static void
+fork_in_malloc(void)
+{
+	/* run before the library's own handler, which was there first */
+	CHECK(pthread_atfork(notes_prepare, NULL, NULL) == 0);
+	CHECK(signal(SIGUSR1, forks) != SIG_ERR);
+	free(malloc(100));
+	obm_test_lock_pool();
+	raise(SIGUSR1);
+	_exit(prepared ? 3 : SKIP_STATUS);
+}
+
+static void
+t_static_fork_in_malloc(void)
+{
+	char out[512];
+	int st = in_child(fork_in_malloc, out, sizeof(out));
+
+	if (WIFEXITED(st) && WEXITSTATUS(st) == SKIP_STATUS)
+		skip("the C library runs no fork handlers for a fork() in a "
+		    "signal handler");
+	if (!WIFSIGNALED(st))
+		fprintf(stderr, "status %#x, \"%s\"\n", (unsigned)st, out);
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+	CHECK(strstr(out, "fork() called while malloc was active") != NULL);
+}
+
 /*
  * realloc(p, 0) behaves as on OpenBSD: p is freed and a fresh zero-size
  * object (inaccessible, unique) is returned.
@@ -10041,11 +10319,15 @@ static const struct test tests[] = {
 	{ "calloc_zeroed",	t_calloc_zeroed,	NULL,	E_OK, NULL },
 	{ "calloc_zeroed_J",	t_calloc_zeroed,	OPT("JJ"), E_OK, NULL },
 	{ "calloc_overflow",	t_calloc_overflow,	NULL,	E_OK, NULL },
+	{ "calloc_conceal_overflow", t_calloc_conceal_overflow, NULL, E_OK,
+	    NULL },
 	{ "realloc_preserves",	t_realloc_preserves,	NULL,	E_OK, NULL },
 	{ "realloc_preserves_C", t_realloc_preserves,	OPT("C"), E_OK, NULL },
 	{ "realloc_preserves_G", t_realloc_preserves,	OPT("G"), E_OK, NULL },
 	{ "realloc_preserves_R", t_realloc_preserves,	OPT("R"), E_OK, NULL },
 	{ "realloc_null",	t_realloc_null,		NULL,	E_OK, NULL },
+	{ "realloc_huge",	t_realloc_huge,		NULL,	E_OK, NULL },
+	{ "realloc_huge_G",	t_realloc_huge,		OPT("G"), E_OK, NULL },
 	/* G: the guard page is where these need free space or their own page */
 	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL, "G" },
 	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL, "G" },
@@ -10053,6 +10335,8 @@ static const struct test tests[] = {
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },
 	{ "aligned_alloc_C",	t_aligned_alloc,	OPT("C"), E_OK, NULL },
+	{ "aligned_huge",	t_aligned_huge,		NULL,	E_OK, NULL },
+	{ "aligned_huge_G",	t_aligned_huge,		OPT("G"), E_OK, NULL },
 	{ "signal_reentry",	t_signal_reentry,	NULL,	E_ABORT,
 	    "recursive call" },
 	{ "recallocarray",	t_recallocarray,	NULL,	E_OK, NULL },
@@ -10081,6 +10365,15 @@ static const struct test tests[] = {
 	    E_ABORT, "inconsistent" },
 	{ "recallocarray_too_small_G", t_recallocarray_oldsize_too_small_guard,
 	    OPT("G"), E_ABORT, "inconsistent" },
+	{ "recallocarray_old_overflow", t_recallocarray_old_overflow, NULL,
+	    E_OK, NULL },
+	/* C: then the message is "recorded size", and too small is noticed */
+	{ "recallocarray_small_too_big", t_recallocarray_small_too_big, NULL,
+	    E_ABORT, "chunk size", "C" },
+	{ "recallocarray_small_too_big_C", t_recallocarray_small_too_big,
+	    OPT("C"), E_ABORT, "recorded size 100 != 1000" },
+	{ "recallocarray_small_too_small_C", t_recallocarray_small_too_small,
+	    OPT("C"), E_ABORT, "recorded size 100 != 50" },
 	{ "freezero",		t_freezero,		NULL,	E_OK, NULL },
 	{ "freezero_C",		t_freezero,		OPT("C"), E_OK, NULL },
 	{ "conceal",		t_conceal,		NULL,	E_OK, NULL },
@@ -10094,6 +10387,10 @@ static const struct test tests[] = {
 	{ "usable_size_aligned", t_usable_size_aligned,	NULL,	E_OK, NULL },
 	{ "usable_size_bogus",	t_usable_size_bogus,	NULL,	E_ABORT,
 	    "modified chunk-pointer" },
+	{ "usable_size_large_first_page", t_usable_size_large_first_page, NULL,
+	    E_ABORT, "malloc_usable_size(): bogus pointer" },
+	{ "usable_size_moved_interior", t_usable_size_moved_interior, NULL,
+	    E_ABORT, "malloc_usable_size(): bogus moved pointer" },
 	{ "double_free_F",	t_double_free_F,	OPT("F"), E_ABORT,
 	    "double free" },
 	{ "double_free_default", t_double_free_default,	NULL,	E_ABORT,
@@ -10121,6 +10418,8 @@ static const struct test tests[] = {
 	{ "free_page0",		t_free_page0,		NULL,	E_ABORT,
 	    NOT_HEAP("bogus pointer") },
 	{ "free_large_interior", t_free_large_interior,	NULL,	E_ABORT,
+	    "bogus pointer" },
+	{ "free_large_first_page", t_free_large_first_page, NULL, E_ABORT,
 	    "bogus pointer" },
 	{ "free_moved_interior", t_free_moved_interior,	NULL,	E_ABORT,
 	    "bogus" },
@@ -10166,6 +10465,7 @@ static const struct test tests[] = {
 	    "write to free mem", "SUF" },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
 	    "out of memory" },
+	{ "xmalloc_every_way",	t_xmalloc_every_way,	OPT("X"), E_OK, NULL },
 	{ "legacy_env_ignored",	t_legacy_env_ignored,	"MALLOC_OPTIONS=X",
 	    E_OK, NULL },
 	{ "threads_stress",	t_threads_stress,	NULL,	E_OK, NULL },
@@ -10184,6 +10484,7 @@ static const struct test tests[] = {
 	{ "legacy_aligned",	t_legacy_aligned,	NULL,	E_OK, NULL },
 	/* with canaries, usable size is the request: pvalloc must round */
 	{ "legacy_aligned_C",	t_legacy_aligned,	OPT("C"), E_OK, NULL },
+	{ "legacy_aligned_huge", t_legacy_aligned_huge,	NULL,	E_OK, NULL },
 	{ "free_sized",		t_free_sized,		NULL,	E_OK, NULL },
 	{ "free_sized_C",	t_free_sized,		OPT("C"), E_OK, NULL },
 	/* C: then the message is "recorded size" (free_sized_too_big_C) */
@@ -10316,6 +10617,7 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "busy at fork" },
 	{ "static_lock_reentry", t_static_lock_reentry, NULL, E_ABORT,
 	    "recursive call" },
+	{ "static_fork_in_malloc", t_static_fork_in_malloc, NULL, E_OK, NULL },
 	{ "static_fork_wait_bounded", t_static_fork_wait_bounded, NULL, E_OK,
 	    NULL },
 	{ "static_threads_ready_once", t_static_threads_ready_once, NULL, E_OK,

@@ -565,10 +565,13 @@ tests/libobm_leak.so: $(SO_OBJS) obm_exports.map obm_exports.sym
 	    $(OBM_EXPORT_LDFLAGS) -shared -o $@ $(SO_OBJS) tests/export_leak.o \
 	    $(LIBS)
 
-# manual (needs root): see tests/suid.c.  tests/suid_check is the same
-# program, which make test runs unprivileged (tests/check_suid.sh).
-tests/suid tests/suid_check: tests/suid.c libobsdmalloc.a
-	$(CC) $(CFLAGS) $(TEST_CFLAGS) -o $@ tests/suid.c libobsdmalloc.a \
+# tests/suid_check: run by make test as a set-group-ID program
+# (tests/check_suid.sh).  tests/suid is the same, for a run as a set-user-ID
+# one, by hand, which needs root: see tests/suid.c.
+tests/suid tests/suid_check: tests/suid.c $(SRCS) obm_random.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OBM_CFLAGS) $(TEST_NOCONF) \
+	    -c obsdmalloc.c -o $@.o
+	$(CC) $(CFLAGS) $(TEST_CFLAGS) -o $@ tests/suid.c $@.o obm_random.o \
 	    $(TEST_LIBS)
 
 TESTS =		tests/obmtest tests/obmtest_static tests/opts_global \
@@ -733,7 +736,7 @@ mutate: all tests/obmtest tests/conf_test tests/opts_global \
 	    TEST_DL="$(TEST_DL)" MUTANTS="$(MUTANTS)" \
 	    $(PYTHON) tests/mutate.py
 
-# the tests of mutate.py's own verdicts (about 2 minutes)
+# the tests of mutate.py's own verdicts (up to 20 minutes)
 mutate-test: all tests/obmtest tests/conf_test tests/opts_global \
 	    tests/pagesize_test tests/fuzz_ops tests/early_abort.so
 	CC="$(CC)" NM="$(NM)" OBM_PAGE_SHIFT="$(OBM_PAGE_SHIFT)" \
@@ -901,7 +904,8 @@ clean:
 	    obm_exports.sym obm_ldprobe.sym
 	rm -f $(OBJS) $(SO_OBJS) libobsdmalloc.a libobsdmalloc.so \
 	    libobsdmalloc.so.$(SOVERSION) tests/*.o $(TESTS) $(TEST_SOS) $(TEST_SOS_OPT) \
-	    tests/suid tests/fuzz_ops_san tests/fuzz_ops_nomem_san \
+	    tests/suid tests/suid_setgid tests/fuzz_ops_san \
+	    tests/fuzz_ops_nomem_san \
 	    tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_libfuzzer $(TEST_CONF) tests/preload-tmp/* \
 	    tests/random_test_sys tests/libobm_sysrandom.so tests/obmtest_fullstatic \

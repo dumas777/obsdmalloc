@@ -41,12 +41,15 @@ No test is expected to fail on any supported system. These are normal:
 - **`library_sealed skipped (linked into the program ...)`**: only the shared library seals its own code; this run has it linked into the test program.
 - **`check_branch_protection ok (only within the library ...)`**: the library is built with the processor's branch protection, but the processor uses it only for files marked for it, and the linker marks a file only if the C library's start-up files are marked too. Your distribution's are not (Debian 13's on x86_64, for example), so nothing linked there is. **`skipped (this compiler has no branch protection ...)`**: compilers have it for x86_64 and aarch64 only. **`skipped (this compiler accepts ..., but makes no landing pads)`**: NetBSD 11.1's own gcc takes the option and does nothing with it, in any program. clang does it there.
 - **`conf_unreadable_warns` skipped:** you are root, who can read any file (common in containers).
+- **`conf_read_fails_warns` and `conf_setid_read_fails` skipped:** they need a file that can be opened but not read. Linux and NetBSD have one, `/proc/self/mem`, where `/proc` is mounted.
+- **`suid_setgid skipped (...)`**: this test makes a program that is set-group-ID to another of your groups, to see that it ignores `OBSDMALLOC_OPTIONS`. It cannot if you are in one group only, if the checkout is on a file system mounted with `nosuid`, or if the system does not count such a program as set-ID (GNU/Hurd). As root it always can: `sudo sh tests/check_suid.sh ./tests/suid_check` after `make test`.
 - **`arc4_fork_control ok (known system bug ...)`**, then **`fork_threads`** and the **`fork_libc_random` tests skipped** in the run with the C library's arc4random: on FreeBSD's family and GNU/Hurd, the C library's generator can hang in the child of a `fork()`. The other runs use obsdmalloc's own generator and do not skip them: a failure there is a real one.
 - **Tests about `fork()` skipped.** They call `fork()` or raise signals at unusual moments, and the systems differ in what they allow. Each skip is measured, most of them with a small program that does not use obsdmalloc:
   - `(fork() while a handler of another fork() runs hangs here with the system's malloc too)`: NetBSD 11.1.
   - `(fork() while a handler of another fork() runs ends the program here with the system's malloc too)`: Darwin.
   - `(the C library itself holds signals back ...)` and `(no fork() gets in between here ...)`: Solaris 11.4.
   - `(fork() waits for all pools here, and this test holds one)`: Darwin.
+  - `(the C library runs no fork handlers for a fork() in a signal handler)`: to be expected on Solaris 11.4.
   - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
   - `(a child made past the C library's fork() breaks here with the system's malloc too)`: illumos. Such a child crashes in the C library there, which the control program `tests/fork_handler_control` measures without obsdmalloc.
   - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
@@ -106,6 +109,7 @@ The table does not repeat the mutants of this list, most of which only one or tw
 - `poll_by_name` and `send_by_name` need a system that has numbers for these calls. GNU/Hurd has none, Solaris and illumos have none for `send()`.
 - `message_prefix_whole` needs a C library that passes a very long program name on: Solaris' and illumos' cut it to 127 bytes.
 - `abort_signals_only`, `abort_trap_caught` and `abort_refused_waits_pid1` need a program that is process 1 of a container, where Linux ignores even `SIGKILL` from the process itself. Their tests are skipped where the system has no such thing, or does not let a user make one (some sandboxes, and inside a `chroot`).
+- `setid_not_seen`, `setid_options_used` and `setid_options_passed_on` need a set-ID program, `conf_read_failure_silent` and `conf_read_failure_no_S` a file that opens but cannot be read: see `suid_setgid` and `conf_read_fails_warns` under "make test".
 - **The three set-ID mutants** are `setid_stale_errno`, `setid_errno_changed` and `at_secure_missing`. They change how the library asks `getauxval()` whether a program runs with somebody else's rights. Where the C library has `issetugid()` (musl, the BSDs, Solaris), it asks that instead.
 - **The nine core dump mutants** are `nodump_not_again`, `conceal_nodump_not_again`, `conceal_table_not_again`, `conceal_info_not_again`, `conceal_new_records_not_again`, `conceal_walk_unchecked`, `generator_nodump_not_again`, `keys_dumped_raw_fork` and `generator_dumped_raw_fork`. A fork child asks again that secrets stay out of core dumps, which only a system needs that forgets it at a `fork()`: Solaris. (Linux catches them through a test that takes the marks away. Solaris misses `generator_nodump_not_again`: its kernel cannot clear memory in fork children, and there the generator is marked again at its first use too.)
 - **The early-fork mutants** are those whose names start with `fork_early_` or `raw_fork_`, and `fork_child_reset_twice`, `fork_child_trusts_wipe`, `fork_busy_cleared_early`, `fork_word_cleared`, `fork_waiters_spin`, `fork_waiters_spin_unslept`, `fork_handler_signals_open`, `fork_signals_stay_blocked` and `fork_faults_blocked`. They are about a child that allocates before the library's own `fork()` handler has run in it. That cannot happen where this handler always comes first (FreeBSD), and much of it cannot be tried where the kernel does not clear memory in fork children (Solaris), where the C library allows no second `fork()` meanwhile (NetBSD, Solaris, Darwin), or where a child made past its `fork()` crashes (illumos).
@@ -177,6 +181,19 @@ That takes 8 hours; `sh tests/fuzz_long.sh 30m` takes half an hour. It builds ev
 It says every half hour how far it is. Everything it writes is in a new directory, `fuzz-long-` and the date; you can delete that afterwards. By default it uses half of the processors, or fewer if memory is short; every second run has four threads, so the machine will be busy. A laptop must not go to sleep meanwhile.
 
 ## Where it has been tested
+
+### 2026-12-31: tests for what no test had reached
+
+The library is still that of `0a493ce`. New are 15 tests in the main suite, two of the options file, one with a real set-ID program, and 27 mutants. With gcc and clang each, the complete `make test` passed, and no new mutant was missed:
+
+| System | Suites | New mutants: caught / cannot show there |
+|---|---|---|
+| Linux x86_64, Debian 13 (glibc) | 312 tests | 27 / 0 |
+| Linux x86_64, Alpine 3.25 (musl) | 311 tests | 27 / 0, three of them only with more groups mapped into the user namespace than usual |
+| FreeBSD 15.2 amd64 | 305 tests | 22 / 5: no file that opens but cannot be read, and a user in one group only. `suid_setgid` passed when run as root (clang) |
+| NetBSD 11.1 amd64 | 303 tests | 27 / 0 |
+
+They have not run anywhere else yet, so the numbers of tests and mutants below are the older ones.
 
 ### 2026-12-30: with all fixes of the review
 

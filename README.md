@@ -155,7 +155,7 @@ The file is used only if it is a regular file, owned by root (or by the program'
 Each command that passes says so in its last line. Some results that look odd are normal on some systems: [TESTING.md](TESTING.md) says which, and what to do about them.
 
 `make test` runs these, all with the library preloaded unless noted:
-- the main suite (`tests/obmtest.c`, 297 tests), up to eight times:
+- the main suite (`tests/obmtest.c`, 312 tests), up to eight times:
   - preloaded;
   - linked in statically;
   - two tests of option `M` once more without address space randomisation, where one program can do without it;
@@ -166,7 +166,7 @@ Each command that passes says so in its last line. Some results that look odd ar
   - with the C library's arc4random, where it has one;
   - with every security option on (`SU`);
 - the random-number tests (`tests/random_test.c`): output, range, bit balance, threads, and fork safety, including a raw `clone` that skips the fork handlers. They run against the generator the build uses, against the embedded one with its fallback fork detection forced, and against the C library's where it has one. A check confirms that the built library uses the generator it should;
-- the options file, a program-defined `malloc_options`, the page-size check, the export list, and that `OBSDMALLOC_OPTIONS` is ignored where no set-ID test exists;
+- the options file, a program-defined `malloc_options`, the page-size check, the export list, that a real set-ID program ignores and empties `OBSDMALLOC_OPTIONS` (one that is set-group-ID to another of your groups, so no root is needed), and that every program ignores it where no set-ID test exists;
 - that the installed library's own segments are sealed, where the kernel can, and that it is built with the CPU's branch protection, where the compiler has it (`check_branch.sh`);
 - that test programs never link directly against functions some C libraries lack (`check_ext_refs.sh`);
 - `posix_spawn()` from a program with 200 shared libraries loaded (`check_spawn_libs.sh`), under the default options and `CFGSU`. If it fails only with lazy binding, and the system's own malloc fails too once its block has a guard page below it (FreeBSD 15.1, PR 295991), the failure is reported as a known system bug;
@@ -174,7 +174,7 @@ Each command that passes says so in its last line. Some results that look odd ar
 - a short run of the op-sequence fuzzer, plus replays of inputs that once found bugs, and a run in which `mmap`, `mprotect` and `munmap` fail now and then;
 - ordinary programs preloaded: `sh`, `ls`, `sort`, `awk`, `grep`, `tar`, `find`, `perl`, `python3`, `git` and `cc`.
 
-`make mutate` breaks each protection in turn (`tests/mutate.py` lists 276 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
+`make mutate` breaks each protection in turn (`tests/mutate.py` lists 303 mutants) and checks that a test notices; it needs Python 3. Where a system lacks what a protection uses, no test can notice: such a mutant is reported as `ok (not caught, normal here)` with the reason, once that has been measured on the machine. `make mutate-test` tests those verdicts.
 
 Sanitizers bring their own malloc, so the sanitizer builds compile the library with `-DOBM_PREFIX`, which exports `obm_malloc` and so on instead:
 

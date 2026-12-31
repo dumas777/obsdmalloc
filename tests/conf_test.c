@@ -31,7 +31,8 @@ static const char *self;
  * by address: a compiler may give an identical string literal the same
  * address, as clang did.)
  */
-enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP, TOO_LONG };
+enum kind { NO_FILE, REGULAR, FIFO, WRITABLE, UNREADABLE, LOOP, TOO_LONG,
+    READ_FAILS };
 
 /*
  * What the library says when the file is there but cannot be read or is
@@ -72,6 +73,31 @@ check_kind(const char *name, enum kind kind, const char *conf,
 
 		base = base != NULL ? base + 1 : OBM_MALLOC_CONF;
 		if (symlink(base, OBM_MALLOC_CONF) != 0) {
+			perror("symlink");
+			failures++;
+			return;
+		}
+	} else if (kind == READ_FAILS) {
+		/*
+		 * A regular file of this user's that opens, but whose first
+		 * page cannot be read: Linux has one, the program's memory.
+		 */
+		static const char mem[] = "/proc/self/mem";
+		struct stat st;
+		char c;
+		int fd = open(mem, O_RDONLY);
+		int fits = fd >= 0 && fstat(fd, &st) == 0 &&
+		    S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+		    (st.st_mode & 022) == 0 && read(fd, &c, 1) < 0;
+
+		if (fd >= 0)
+			close(fd);
+		if (!fits) {
+			printf("%-24s skipped (no file here that opens but "
+			    "cannot be read)\n", name);
+			return;
+		}
+		if (symlink(mem, OBM_MALLOC_CONF) != 0) {
 			perror("symlink");
 			failures++;
 			return;
@@ -214,6 +240,7 @@ main(int argc, char *argv[])
 	 */
 	check_kind("conf_unreadable_warns", UNREADABLE, "X\n", 0);
 	check_kind("conf_loop_warns", LOOP, NULL, 0);
+	check_kind("conf_read_fails_warns", READ_FAILS, NULL, 0);
 	/*
 	 * OBM FIX (#54): who starts a set-ID program can keep it from reading
 	 * the file; it then uses S.  Not where the file is only missing, or
@@ -221,6 +248,7 @@ main(int argc, char *argv[])
 	 */
 	child_setid = "1";
 	check_kind("conf_setid_uses_S", LOOP, NULL, 1);
+	check_kind("conf_setid_read_fails", READ_FAILS, NULL, 1);
 	check("conf_setid_missing", NULL, 0);
 	check("conf_setid_readable", "j\n", 0);
 	check("conf_setid_C", "C\n", 1);

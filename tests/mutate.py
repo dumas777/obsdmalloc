@@ -106,6 +106,17 @@ STACK_RANGE = (
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
 #                         calls fail now and then
+#        "suid"           tests/suid.c linked with the mutant objects, run
+#                         as a set-ID program by tests/check_suid.sh
+# calloc() and the like: a size that overflows
+NO_OVERFLOW = ('\tif ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&\n'
+               '\t    nmemb > 0 && SIZE_MAX / nmemb < size) {\n')
+UNLOCKED = '\t\td->active--;\n\t\tobm_unlock_pool(d);\n'
+IF_X = '\t\tif (mopts.malloc_xmalloc)\n'
+NO_X = '\t\tif (0)\n'
+CALLOC = '\tPROLOGUE(getpool(), "calloc")\n'
+CALLOC_CONCEAL = '\tPROLOGUE(getconcealpool(), "calloc_conceal")\n'
+RECALLOC_NEW = '\t    newnmemb > 0 && SIZE_MAX / newnmemb < size) {\n'
 SHRINK_HIDE = ('\t\t\thide_canary(p, datasz, oldend);\n'
                '\t\t\tif (mopts')
 MUTANTS = [
@@ -123,6 +134,97 @@ MUTANTS = [
     ('align_check', 'obsdmalloc.c',
      [('((uintptr_t)ptr & (alignment - 1)) != 0))', '0))')],
      'runner:free_aligned_misaligned', []),
+    # no test reached the code of these until 2026-12-31
+    ('calloc_overflow', 'obsdmalloc.c',
+     [(CALLOC + NO_OVERFLOW, CALLOC + '\tif (0) {\n')],
+     'runner:calloc_overflow', []),
+    ('calloc_conceal_overflow', 'obsdmalloc.c',
+     [(CALLOC_CONCEAL + NO_OVERFLOW, CALLOC_CONCEAL + '\tif (0) {\n')],
+     'runner:calloc_conceal_overflow', []),
+    ('calloc_conceal_keeps_lock', 'obsdmalloc.c',
+     [(CALLOC_CONCEAL + NO_OVERFLOW + UNLOCKED, CALLOC_CONCEAL + NO_OVERFLOW)],
+     'runner:calloc_conceal_overflow', []),
+    ('recalloc_new_overflow', 'obsdmalloc.c',
+     [(RECALLOC_NEW, '\t    0) {\n')], 'runner:recallocarray', []),
+    ('recalloc_old_overflow', 'obsdmalloc.c',
+     [('\t\t    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {', '\t\t    0) {')],
+     'runner:recallocarray_old_overflow', []),
+    ('recalloc_small_too_big', 'obsdmalloc.c',
+     [('\t\t\tif (sz < oldsize)\n', '\t\t\tif (0)\n')],
+     'runner:recallocarray_small_too_big', []),
+    ('recalloc_small_too_small_C', 'obsdmalloc.c',
+     [('chunknum] != oldsize)\n', 'chunknum] < oldsize)\n')],
+     'runner:recallocarray_small_too_small_C', []),
+    ('free_large_first_page', 'obsdmalloc.c',
+     [('\t\t\tif (r->p != p)\n\t\t\t\twrterror(pool, "bogus pointer %p", p);\n'
+       '\t\t} else if', '\t\t\t;\n\t\t} else if')],
+     'runner:free_large_first_page', []),
+    ('usable_large_first_page', 'obsdmalloc.c',
+     [('\t\tif (r->p != p)\n\t\t\treturn 0;\n', '')],
+     'runner:usable_size_large_first_page', []),
+    ('usable_moved_interior', 'obsdmalloc.c',
+     [('\t\tif (p != MALLOC_MOVE(r->p, sz))\n\t\t\treturn 0;\n', '')],
+     'runner:usable_size_moved_interior', []),
+    ('realloc_huge', 'obsdmalloc.c',
+     [('\tif (newsz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {',
+       '\tif (0) {')], 'runner:realloc_huge', []),
+    ('aligned_huge', 'obsdmalloc.c',
+     [('\tif (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {\n'
+       '\t\terrno = ENOMEM;\n\t\treturn NULL;\n\t}\n\n'
+       '\tif (sz < MALLOC_PAGESIZE)', '\tif (sz < MALLOC_PAGESIZE)')],
+     'runner:aligned_huge', []),
+    # without any check the loop would never end
+    ('memalign_huge_alignment', 'obsdmalloc.c',
+     [('\t\tif (al > SIZE_MAX / 2) {\n\t\t\terrno = EINVAL;\n'
+       '\t\t\treturn NULL;\n\t\t}\n', '\t\tif (al > SIZE_MAX / 2)\n\t\t\tbreak;\n')],
+     'runner:legacy_aligned_huge', []),
+    ('pvalloc_huge', 'obsdmalloc.c',
+     [('\tif (size > SIZE_MAX - MALLOC_PAGEMASK) {', '\tif (0) {')],
+     'runner:legacy_aligned_huge', []),
+    # the option X, left out of one way to allocate
+    ('no_X_mostly', 'obsdmalloc.c',
+     [('\tif (r == NULL && mopts.malloc_xmalloc)\t\\\n', '\tif (0)\t\\\n')],
+     'runner:xmalloc_every_way', []),
+    ('no_X_calloc', 'obsdmalloc.c',
+     [(CALLOC + NO_OVERFLOW + UNLOCKED + IF_X,
+       CALLOC + NO_OVERFLOW + UNLOCKED + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('no_X_calloc_conceal', 'obsdmalloc.c',
+     [(CALLOC_CONCEAL + NO_OVERFLOW + UNLOCKED + IF_X,
+       CALLOC_CONCEAL + NO_OVERFLOW + UNLOCKED + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('no_X_reallocarray', 'obsdmalloc.c',
+     [('\n{\n' + NO_OVERFLOW + IF_X, '\n{\n' + NO_OVERFLOW + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('no_X_recallocarray', 'obsdmalloc.c',
+     [(RECALLOC_NEW + UNLOCKED + IF_X, RECALLOC_NEW + UNLOCKED + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('no_X_posix_memalign', 'obsdmalloc.c',
+     [('\tif (r == NULL) {\n' + IF_X, '\tif (r == NULL) {\n' + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('no_X_pvalloc', 'obsdmalloc.c',
+     [('MALLOC_PAGEMASK) {\n' + IF_X, 'MALLOC_PAGEMASK) {\n' + NO_X)],
+     'runner:xmalloc_every_way', []),
+    ('fork_in_malloc', 'obsdmalloc.c',
+     [('\tif (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))\n'
+       '\t\twrterror(NULL, "fork() called while malloc was active (from "\n'
+       '\t\t    "a signal handler?)");\n\t/*\n\t * Give pools',
+       '\t/*\n\t * Give pools')], 'static:static_fork_in_malloc', []),
+    # an options file that opens, but cannot be read
+    ('conf_read_failure_silent', 'obsdmalloc.c',
+     [('\tif (n < 0)\n\t\tobm_conf_unreadable(errno);\n', '')], 'conf', []),
+    ('conf_read_failure_no_S', 'obsdmalloc.c',
+     [('\tif (n < 0)\n\t\treturn OBM_CONF_UNREADABLE;\n',
+       '\tif (n < 0)\n\t\treturn -1;\n')], 'conf', []),
+    # a real set-ID program
+    ('setid_not_seen', 'obsdmalloc.c',
+     [('\treturn issetugid() != 0;', '\treturn 0;'),
+      ('\tsecure = getauxval(at) != 0;', '\tsecure = 0;')], 'suid', []),
+    ('setid_options_used', 'obsdmalloc.c',
+     [('\t\tcase 1:\n\t\t\tj = obm_issetugid();', '\t\tcase 1:\n\t\t\tj = 0;')],
+     'suid', []),
+    ('setid_options_passed_on', 'obsdmalloc.c',
+     [('\tif (e == NULL || obm_issetugid() != 1)', '\tif (1)')], 'suid', []),
     ('delayed_check', 'obsdmalloc.c',
      [('''		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
 			check_delayed(pool, p, "double free");''', '')],
@@ -1403,6 +1505,9 @@ RAW_CHILD_WITNESS = [
 RAW_CHILD_REASON = ('the kernel cannot wipe memory in fork children, which is '
                     'how the library notices a child made past the C '
                     'library\'s fork()')
+READS_REASON = 'there is no file here that opens but cannot be read'
+SETID_REASON = ('no set-ID program can be made here without root: suid_setgid '
+                'in make test says why')
 NODUMP_WITNESS = [('\t\tobm_nodump_again(lost & 1);\n', '\t\tabort();\n')]
 NODUMP_REASON = ('fork children inherit what stays out of core dumps here, or '
                  'nothing can be kept out')
@@ -1593,6 +1698,16 @@ NORMAL = {
         == 77,
         'the kernel scatters mappings by itself, which cannot be turned off '
         'for one program, so the test cannot tell who did'),
+    'fork_in_malloc': [('notest', None, 'see its test'),
+                       ('unreached', ATFORK_WITNESS, ATFORK_REASON)],
+    'conf_read_failure_silent': ('probe', lambda: reads_every_file(),
+                                 READS_REASON),
+    'conf_read_failure_no_S': ('probe', lambda: reads_every_file(),
+                               READS_REASON),
+    'setid_not_seen': ('probe', lambda: no_set_id_program(), SETID_REASON),
+    'setid_options_used': ('probe', lambda: no_set_id_program(), SETID_REASON),
+    'setid_options_passed_on': ('probe', lambda: no_set_id_program(),
+                                SETID_REASON),
     'pagesize_exit': ('probe', lambda: early_abort_exits(),
         'an abort() this early ends any program with exit status 127, as '
         'the mutant does'),
@@ -2045,6 +2160,32 @@ def raise_knows_children():
     return probe('probe_raise', RAISE_C) == 0
 
 
+def no_set_id_program():
+    """tests/check_suid.sh cannot make one: it says why"""
+    r = subprocess.run(['sh', 'tests/check_suid.sh', suid_program(
+        'real', build('real', 'obsdmalloc.c', [], []))], cwd=REPO,
+        stdout=subprocess.PIPE, universal_newlines=True)
+    return r.returncode == 0 and ' skipped (' in r.stdout
+
+
+def reads_every_file():
+    """no regular file that opens and cannot be read, as conf_test looks for
+    one"""
+    return probe('probe_mem', '''
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+	struct stat st;
+	char c;
+	int fd = open("/proc/self/mem", O_RDONLY);
+	return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_uid == geteuid() && (st.st_mode & 022) == 0 &&
+	    read(fd, &c, 1) < 0;
+}
+''') == 0
+
+
 def early_abort_exits():
     return run(['./tests/pagesize_test'],
                {'LD_PRELOAD': os.path.abspath('tests/early_abort.so')}) == 127
@@ -2233,6 +2374,12 @@ def static_program(name, tag, flags, objs):
     return exe
 
 
+def suid_program(name, objs):
+    exe = os.path.join(OUT, name + '-suid')
+    sh(CC + TEST_FLAGS + ['-o', exe, 'tests/suid.c'] + objs + ['-lpthread'])
+    return exe
+
+
 def check(name, path, edits, how, extra):
     if how == 'ext_refs':
         return ext_refs(name, path, edits)
@@ -2278,6 +2425,9 @@ def check(name, path, edits, how, extra):
                     for t in tests.split(',')):
                 return True
         return False
+    if how == 'suid':
+        return run(['sh', 'tests/check_suid.sh',
+                    suid_program(name, objs)]) != 0
     if how == 'names':
         exe = os.path.join(OUT, name + '-own_names')
         sh(CC + TEST_FLAGS + ['-o', exe, 'tests/own_names.c'] + objs +
