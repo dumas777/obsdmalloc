@@ -162,7 +162,7 @@ gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That
 
 ### 2026-12-30: with all fixes of the review
 
-The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board), no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on FreeBSD arm64), no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
 
 | System | Suites | Mutants | Fuzzing |
 |---|---|---|---|
@@ -177,7 +177,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Linux riscv64, SpacemiT X60 board, Debian 13 (glibc) | 297 tests | 41: 36 / 5 | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | Linux ppc64 (big-endian), T1040 board, Debian sid (glibc) and Gentoo (musl) | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean |
 | FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
-| FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | to come |
+| FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | ASan+UBSan, TSan, libFuzzer (clang; gcc has none of them there), failing mappings (both): clean |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
 | MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
 | NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
