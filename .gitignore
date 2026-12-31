@@ -33,6 +33,8 @@ core
 /tests/preload-tmp/
 /tests/install-tmp/
 /tests/san-tmp/
+/tests/long-tmp/
+/fuzz-long-*/
 /tests/san_control.out
 /tests/corpus/
 /tests/fuzz-crash-*.bin

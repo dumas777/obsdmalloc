@@ -37,6 +37,16 @@ want killed 3 'out of memory' "$tmp/cc-works" 'kill -9 $$'
 want no_start 2 'does not work on this machine' "$tmp/cc-dies" 'exit 1'
 want no_build 2 'does not work on this machine' false 'exit 1'
 
+# UBSan prints an error and goes on unless it is told not to, and the run
+# then passes: make fuzz-libfuzzer was built that way until 2026-12-30.
+goes_on=$(sed -e ':a' -e '/\\$/{' -e 'N' -e 's/\\\n//' -e 'ba' -e '}' Makefile |
+    grep '^[^#]*-fsanitize=[a-z,]*undefined' |
+    grep -v 'fno-sanitize-recover=all' | grep -v 'undefined-trap-on-error')
+if [ -n "$goes_on" ]; then
+	bad=1
+	echo "    an error of UBSan would not fail this: $goes_on"
+fi
+
 rm -f "$tmp/cc-works" "$tmp/cc-dies"
 rmdir "$tmp" 2>/dev/null
 [ $bad -eq 0 ] && r=ok || r=FAIL

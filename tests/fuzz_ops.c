@@ -700,6 +700,8 @@ main(int argc, char *argv[])
 	signal(SIGABRT, on_crash);
 	signal(SIGSEGV, on_crash);
 	signal(SIGBUS, on_crash);
+	signal(SIGILL, on_crash);	/* UBSan's trap: which one it raises */
+	signal(SIGTRAP, on_crash);	/* depends on the processor */
 
 	if (argc > 0) {			/* replay */
 		for (i = 0; i < argc; i++) {

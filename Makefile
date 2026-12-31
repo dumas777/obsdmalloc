@@ -710,6 +710,7 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
 	    ./tests/spawn_control tests/spawnlib.so || rc=1; \
 	sh tests/check_san_run.sh tests/san-tmp || rc=1; \
+	sh tests/check_fuzz_long.sh tests/long-tmp || rc=1; \
 	echo; \
 	if [ $$rc = 0 ]; then \
 	    echo "make test: passed.  (Runs and tests marked skipped do not" \
@@ -837,7 +838,7 @@ tsan: tests/fuzz_ops_tsan
 	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
 	@echo "make tsan: passed"
 
-LIBFUZZER =	-fsanitize=fuzzer,address,undefined
+LIBFUZZER =	-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c tests/obm_prefix.h $(SRCS)
 	$(CC) -O1 -g $(LIBFUZZER) $(CPPFLAGS) \
 	    $(OBM_CFLAGS) $(TEST_NOCONF) -U_FORTIFY_SOURCE -DOBM_PREFIX \

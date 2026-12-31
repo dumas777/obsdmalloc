@@ -158,6 +158,24 @@ LD_LIBRARY_PATH_64=$(dirname "$(gcc -m64 -print-file-name=libssp.so.0)"); export
 
 gcc also warns that ThreadSanitizer does not support `atomic_thread_fence`. That is expected; clang's run covers it.
 
+## A long run
+
+`tests/fuzz_long.sh` fuzzes for hours, for example overnight on a machine that has nothing else to do. It needs no root and no settings:
+
+```sh
+sh tests/fuzz_long.sh
+```
+
+That takes 8 hours; `sh tests/fuzz_long.sh 30m` takes half an hour. It builds every kind of fuzzer that works on the machine, with gcc and with clang, and says which ones it leaves out and why. Then it runs them in turn, two minutes each, with one and with four threads and 20 different option sets. If you use options of your own (`/etc/obsdmalloc.conf`, or `OBSDMALLOC_OPTIONS`), it tests those too. One more process runs from the start to the end, and its size in memory is printed when it is over: that should not keep growing from hour to hour. The sanitizers always run with random placement off (`m`), because their own memory would grow without end; the other fuzzers test it.
+
+- **`passed`** (exit status 0): nothing was found.
+- **`FAILED`** (1): it stopped at the first failure. The last lines name the output and, where there is one, the input that failed, with the command that repeats it. Please report it, with the whole directory if you can.
+- **`FAILED ... HUNG`** (1): a run did not end. The process is still there, so that a debugger can look at it.
+- **`no failure, but the system killed runs`** (3): most likely too little memory. Try `JOBS=1`.
+- **`stopped before the end`** (130): you pressed ^C, or the terminal went away. Under `nohup` or in `tmux` it survives that.
+
+It says every half hour how far it is. Everything it writes is in a new directory, `fuzz-long-` and the date; you can delete that afterwards. By default it uses half of the processors, or fewer if memory is short; every second run has four threads, so the machine will be busy. A laptop must not go to sleep meanwhile.
+
 ## Where it has been tested
 
 ### 2026-12-30: with all fixes of the review
