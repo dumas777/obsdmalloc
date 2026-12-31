@@ -180,14 +180,14 @@ It says every half hour how far it is. Everything it writes is in a new director
 
 ### 2026-12-30: with all fixes of the review
 
-The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on the BSDs for arm64), no long ones; "to come" means not yet with this version. What was fuzzed before is in the next table.
+The library as of `0a493ce`, with gcc and clang each. Nothing failed in the library. "Suites" is the complete `make test`; the tests are those of one variant, and all passed. "Mutants" are caught / cannot show there; none was missed. Fuzzing means runs of 30 seconds each (15 on the T1040 board and on the BSDs for arm64), with one long run so far, on aarch64 with 4 KiB pages (below the table); "to come" means not yet with this version. What was fuzzed before is in the next table.
 
 | System | Suites | Mutants | Fuzzing |
 |---|---|---|---|
 | Linux x86_64, Debian 13 (glibc 2.41), a virtual machine | 297 tests | all, 275 then: 270 / 5 | ASan+UBSan, TSan, libFuzzer, failing mappings: clean |
 | Linux x86_64, Alpine 3.25 (musl), the same machine | 296 tests | all 276: 265 / 11 | the same: clean |
 | Linux x86_64, Fedora 45 (glibc), kernel 7.3, SELinux enforcing | 297 tests | all 276: 271 / 5 | ASan+UBSan, TSan, failing mappings (gcc and clang), libFuzzer (clang): clean |
-| Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (glibc), 265 / 11 (musl), the same with gcc and clang | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean |
+| Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages | 297 and 296 tests | all 276: 268 / 8 (glibc), 265 / 11 (musl), the same with gcc and clang | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean; then 8 hours, clean (below) |
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | short check | 47: 42 / 5 and 40 / 7 | to come |
 | Linux aarch64, Ubuntu 26.04 (glibc) and Alpine 3.25 (musl), 64 KiB pages | 297 and 296 tests | 139: 135 / 4 (glibc), 130 / 9 (musl) | ASan+UBSan, TSan (gcc and clang; with musl clang), libFuzzer (clang), failing mappings: clean; `S`, `<<<<<<` and `--` for 8 seconds only with random placement (memory, see above), 30 without |
 | Linux aarch64, Raspberry Pi 4, Debian 13 (glibc), 39-bit addresses | short check; complete earlier that day | 41: 36 / 5 | UBSan, TSan (clang), failing mappings: clean |
@@ -208,6 +208,8 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | Darwin: PureDarwin 26.5 arm64 | 283 tests, all nine variants that apply | 16: 14 / 2 | to come |
 
 "Short check": the test program linked in and preloaded, and the mutants of the code that ends a program after an error, the last part of the library to change. ppc64le has not had a complete run with these fixes yet.
+
+The long run: `tests/fuzz_long.sh` for 8 hours in the night to 2026-12-31, at `76207c7`, on a Chromebook (aarch64, 4 KiB pages, 8 processors, 4 GB of memory), directly on the hardware, with Debian sid (glibc) and Alpine 3.25 (musl) side by side. 325 runs passed with glibc and 340 with musl; none failed, hung or was killed. The one process that ran from the start to the end, with the options `CFGUJM`, had 73 MB after 10 minutes and 64 MB after 470 with glibc, 71 and 70 MB with musl. With musl, gcc's ASan and TSan do not work and were left out.
 
 ### Until 2026-12-29
 
