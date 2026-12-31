@@ -95,7 +95,7 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 | `C` | off | Canaries: bytes after each chunk, checked when it is freed. |
 | `F` | off | Free checks: freed chunks waiting for reuse are checked for double frees and writes after free. Also turns on `U`. |
 | `G` | off | Guard pages: each allocation of a page or more is followed by an inaccessible page. |
-| `J` | level 1 | More junk filling (levels 0 to 2). At level 1, freed small chunks are filled with junk; level 2 junks more. |
+| `J` | level 1 | More junk filling: raises the junk level by one, up to 2 (see below). |
 | `M` | on | Random placement of the allocator's mappings (obsdmalloc's own letter: see below). Off by default on GNU/Hurd and NetBSD. |
 | `R` | off | `realloc()` always moves the block, even when it would fit where it is. |
 | `S` | off | Security auditing: `CFGJ` and no page cache. |
@@ -103,6 +103,16 @@ The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3))
 | `X` | off | Abort when out of memory, instead of returning NULL. |
 | `>` / `<` | 64 pages | Double or halve the page cache (at most 256; `<` can bring it to 0). The number sets the size of each pool's cache, and counts pages, whatever their size: with 64 KiB pages it holds 16 times as much memory. |
 | `+` / `-` | 8 pools | Double or halve the number of pools (2 to 32). |
+
+There are three junk levels:
+
+| Level | Set by | Effect |
+|---|---|---|
+| 0 | `j` | No junk is written or checked. |
+| 1 | the default | A few 8-byte junk words are spread over freed memory, within its first page, and checked before the memory is reused. Only chunks smaller than 64 bytes are filled completely. |
+| 2 | `J`, `S` | All of a freed chunk or cached page is filled and checked, and new blocks of more than half a page are filled too. |
+
+The default is already level 1 and 2 is the highest, so `JJ` does the same as `J`; a second `J` only matters after a `j`. With `U` or `F`, freed pages in the page cache are made inaccessible instead of filled with junk.
 
 `S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
 
