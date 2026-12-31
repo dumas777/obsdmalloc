@@ -179,7 +179,7 @@ The library as of `0a493ce`, with gcc and clang each. Nothing failed in the libr
 | FreeBSD 15.2 amd64 | 290 tests | all, 273 then: 237 / 36; 41 at the end: 29 / 12 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
 | FreeBSD 15.2 arm64 | short check; complete the night before | 47: 33 / 14 | ASan+UBSan, TSan, libFuzzer (clang; gcc has none of them there), failing mappings (both): clean |
 | FreeBSD 15.2 powerpc64 (big-endian), on the T1040 board | short check | 10: 9 / 1 | to come |
-| MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | to come |
+| MidnightBSD 4.0.9 amd64 | 290 tests | all 276: 239 / 37 | ASan+UBSan, TSan, libFuzzer (clang), UBSan alone (gcc), failing mappings (both): clean |
 | NetBSD 11.1 amd64 | 288 tests | 41: 30 / 11; all the night before | ASan+UBSan, failing mappings (gcc and clang), TSan, libFuzzer (clang): clean |
 | NetBSD 11.1 aarch64 (big-endian) | short check; complete the night before | 10: 9 / 1 | ASan+UBSan, failing mappings (gcc; clang has no sanitizers there): clean |
 | DragonFly BSD 6.4 | 291 tests | all 276: 219 / 57 | to come |
