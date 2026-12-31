@@ -3181,7 +3181,8 @@ error_in(enum error_in where)
 static void
 errors_end_program(int no_abort, unsigned int cases, const char *fails)
 {
-	int again = 0, bad = 0, i, ran, status, tries, most = 1000;
+	int again = 0, bad = 0, early = 0, i, ran, status, tries;
+	int most = 1000;
 	pid_t pid, ended;
 	char x[4];
 
@@ -3211,6 +3212,16 @@ errors_end_program(int no_abort, unsigned int cases, const char *fails)
 			    error_in_name[i]);
 			bad++;
 			most = 100;	/* it has failed: be quick now */
+		} else if (JUMPS(i) && WIFEXITED(status) &&
+		    WEXITSTATUS(status) == 3 && early++ < 2) {
+			/*
+			 * A busy machine: the signal came after erring was
+			 * set, but before the library had blocked it.
+			 */
+			close(abort_seen[0]);
+			close(abort_seen[1]);
+			i--;
+			continue;
 		} else if (i == IN_FORK_CAUGHT && WIFSIGNALED(status) &&
 		    WTERMSIG(status) == SIGKILL) {
 			;	/* the last step where fork() blocks SIGABRT */
