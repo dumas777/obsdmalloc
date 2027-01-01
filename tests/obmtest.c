@@ -5331,6 +5331,71 @@ t_static_setid_env(void)
 }
 
 /*
+ * A program's first call to the library may be one that fails: in a
+ * constructor that runs before the library's, as here in the static suite,
+ * or anywhere in a static program on DragonFly (OBM FIX #18).  Before the
+ * other constructors here, which allocate.  Nothing else may be called that
+ * opens a file: there that crashes so early, whatever the malloc.
+ */
+static volatile size_t first_call_size = SIZE_MAX - 10;
+
+__attribute__((constructor(101)))
+static void
+first_call(void)
+{
+	const char *f = getenv("OBM_TEST_FIRST_CALL");
+	long o[10];
+	void *p = NULL;
+
+	if (f == NULL)
+		return;
+	if (obm_test_options == NULL || obm_test_options(o))
+		_exit(99);		/* set up already: nothing to see */
+	ext_resolve();			/* runs later; does not allocate here */
+	alarm(10);
+	if (strcmp(f, "pvalloc") == 0)
+		p = pvalloc(first_call_size);
+	else if (strcmp(f, "reallocarray") == 0)
+		p = reallocarray(NULL, first_call_size, 3);
+	else if (strcmp(f, "calloc") == 0)
+		p = calloc(first_call_size, 3);
+	else if (strcmp(f, "memalign") == 0)
+		p = memalign(64, first_call_size);
+	_exit(p == NULL && errno == ENOMEM ? 0 : 98);
+}
+
+/* OBM FIX (#77): the first two ignored the option X then. */
+static void
+t_static_xmalloc_first_call(void)
+{
+	static const char *const ways[] = {
+		"pvalloc", "reallocarray", "calloc", "memalign"
+	};
+	char out[512];
+	size_t i;
+	int st, failures = 0;
+
+	for (i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		CHECK(setenv("OBM_TEST_FIRST_CALL", ways[i], 1) == 0);
+		st = run_self("OBSDMALLOC_OPTIONS", "x", RUN_ERR, out,
+		    sizeof(out));
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 99)
+			skip("the library is set up before this program's first "
+			    "constructor here");
+		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		st = run_self("OBSDMALLOC_OPTIONS", "X", RUN_ERR, out,
+		    sizeof(out));
+		if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT ||
+		    strstr(out, "out of memory") == NULL) {
+			fprintf(stderr, "%s: status %#x, \"%s\"\n", ways[i],
+			    (unsigned)st, out);
+			failures++;
+		}
+	}
+	CHECK(failures == 0);
+}
+
+/*
  * An empty value is left alone: a program that sets it itself, to be on the
  * safe side, may do so with a string that cannot be written.  In a page of its
  * own: clang puts the program's strings into .data.rel.ro on powerpc64, which
@@ -10758,6 +10823,8 @@ static const struct test tests[] = {
 #if !OBM_HAVE_ISSETUGID && OBM_HAVE_GETAUXVAL
 	{ "static_no_at_secure", t_static_no_at_secure, NULL,	E_OK, NULL },
 #endif
+	{ "static_xmalloc_first_call", t_static_xmalloc_first_call, NULL, E_OK,
+	    NULL },
 	{ "static_setid_errno",	t_static_setid_errno,	NULL,	E_OK, NULL },
 	{ "library_sealed",	t_library_sealed,	NULL,	E_OK, NULL },
 	{ "static_seal_refused", t_static_seal_refused, NULL,	E_OK, NULL },

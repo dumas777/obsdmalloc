@@ -209,8 +209,14 @@ The library is still that of `0a493ce`. New are 15 tests in the main suite, two 
 | OpenIndiana 2026.10 | 303 tests | 21 / 6: the five of FreeBSD, and its C library runs no fork handlers for a `fork()` in a signal handler. `suid_setgid` passed with a copy given to another group by root (gcc and clang) |
 | Solaris 11.4 | 307 tests | 21 / 6: the same six as on OpenIndiana. `suid_setgid` was skipped: its user is in one group only |
 | Debian GNU/Hurd | 304 tests | 22 / 5: the five of FreeBSD |
+| Fedora 45 (SELinux enforcing) | 312 tests | 27 / 0 |
+| MidnightBSD 4.0.9 | 305 tests | 22 / 5: the five of FreeBSD |
+| DragonFly 6.4.2 | 306 tests; with gcc one failed in the fully static program, `xmalloc_every_way`: a mistake in the library, see below | 24 / 3: a user in one group only |
+| OmniOS r151054 | 303 tests | 21 / 6: the same six as on OpenIndiana (run as root, who belongs to the groups that `suid_setgid` would use) |
 
-Not run yet with them: Fedora, MidnightBSD, DragonFly, OmniOS, FreeBSD on ppc64 and Darwin. The numbers of tests and mutants below are the older ones.
+Not run yet with them: FreeBSD on ppc64 and Darwin. The numbers of tests and mutants below are the older ones.
+
+**The failure on DragonFly** was a mistake in the library, now fixed (OBM 77 in [SECURITY.md](SECURITY.md)): the option `X` was ignored when `reallocarray()` or `pvalloc()` was a program's very first call. That brought one more test and two more mutants, 305 in all. With the fix, gcc and clang each: the complete `make test` passed on Linux x86_64 (glibc and musl) and FreeBSD 15.2 amd64; on DragonFly the preloaded, the static and the fully static program passed, and on OmniOS the tests concerned. The mutants around the change were all caught on these systems, and on Linux x86_64 all 305 ran again: 300 caught and 5 that cannot show there with glibc, 291 and 14 with musl, none missed; `make mutate-test` passed (gcc). The other systems in the table ran the library without it.
 
 On Linux x86_64 (glibc and musl) and FreeBSD 15.2 the complete `make test` passed once more at `b014530`, after the changes to the Makefile described next.
 

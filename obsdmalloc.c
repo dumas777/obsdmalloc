@@ -5349,6 +5349,9 @@ OBM_NAME(reallocarray)(void *optr, size_t nmemb, size_t size)
 {
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
+		/* OBM FIX (#77): the options are read by the first call */
+		if (getpool() == NULL)
+			obm_init();
 		if (mopts.malloc_xmalloc)
 			wrterror(getpool(), "out of memory");
 		errno = ENOMEM;
@@ -5394,6 +5397,8 @@ OBM_EXPORT void *
 OBM_NAME(pvalloc)(size_t size)
 {
 	if (size > SIZE_MAX - MALLOC_PAGEMASK) {
+		if (getpool() == NULL)	/* OBM FIX (#77) */
+			obm_init();
 		if (mopts.malloc_xmalloc)
 			wrterror(getpool(), "out of memory");
 		errno = ENOMEM;

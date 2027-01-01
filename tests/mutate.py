@@ -114,6 +114,10 @@ NO_OVERFLOW = ('\tif ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&\n
 UNLOCKED = '\t\td->active--;\n\t\tobm_unlock_pool(d);\n'
 IF_X = '\t\tif (mopts.malloc_xmalloc)\n'
 NO_X = '\t\tif (0)\n'
+INIT_RA = ('\t\t/* OBM FIX (#77): the options are read by the first call */\n'
+           '\t\tif (getpool() == NULL)\n\t\t\tobm_init();\n')
+INIT_PV = ('\t\tif (getpool() == NULL)\t/* OBM FIX (#77) */\n'
+           '\t\t\tobm_init();\n')
 CALLOC = '\tPROLOGUE(getpool(), "calloc")\n'
 CALLOC_CONCEAL = '\tPROLOGUE(getconcealpool(), "calloc_conceal")\n'
 RECALLOC_NEW = '\t    newnmemb > 0 && SIZE_MAX / newnmemb < size) {\n'
@@ -194,8 +198,7 @@ MUTANTS = [
        CALLOC_CONCEAL + NO_OVERFLOW + UNLOCKED + NO_X)],
      'runner:xmalloc_every_way', []),
     ('no_X_reallocarray', 'obsdmalloc.c',
-     [('\n{\n' + NO_OVERFLOW + IF_X, '\n{\n' + NO_OVERFLOW + NO_X)],
-     'runner:xmalloc_every_way', []),
+     [(INIT_RA + IF_X, INIT_RA + NO_X)], 'runner:xmalloc_every_way', []),
     ('no_X_recallocarray', 'obsdmalloc.c',
      [(RECALLOC_NEW + UNLOCKED + IF_X, RECALLOC_NEW + UNLOCKED + NO_X)],
      'runner:xmalloc_every_way', []),
@@ -203,8 +206,12 @@ MUTANTS = [
      [('\tif (r == NULL) {\n' + IF_X, '\tif (r == NULL) {\n' + NO_X)],
      'runner:xmalloc_every_way', []),
     ('no_X_pvalloc', 'obsdmalloc.c',
-     [('MALLOC_PAGEMASK) {\n' + IF_X, 'MALLOC_PAGEMASK) {\n' + NO_X)],
-     'runner:xmalloc_every_way', []),
+     [(INIT_PV + IF_X, INIT_PV + NO_X)], 'runner:xmalloc_every_way', []),
+    # OBM FIX (#77): the same as the program's first call
+    ('first_call_reallocarray', 'obsdmalloc.c', [(INIT_RA, '')],
+     'static:static_xmalloc_first_call', []),
+    ('first_call_pvalloc', 'obsdmalloc.c', [(INIT_PV, '')],
+     'static:static_xmalloc_first_call', []),
     ('fork_in_malloc', 'obsdmalloc.c',
      [('\tif (obm_tget(obm_held) != 0 || obm_tget(obm_initialising))\n'
        '\t\twrterror(NULL, "fork() called while malloc was active (from "\n'
@@ -230,10 +237,7 @@ MUTANTS = [
 			check_delayed(pool, p, "double free");''', '')],
      'runner:libc_double_free,double_free_immediate', []),
     ('reallocarray', 'obsdmalloc.c',
-     [('''	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
-	    nmemb > 0 && SIZE_MAX / nmemb < size) {
-		if (mopts.malloc_xmalloc)''', '''	if (0) {
-		if (mopts.malloc_xmalloc)''')],
+     [(NO_OVERFLOW + INIT_RA, '\tif (0) {\n' + INIT_RA)],
      'runner:reallocarray', []),
     ('memalign_round', 'obsdmalloc.c',
      [('\twhile (al < alignment) {', '\tal = alignment;\n\twhile (al < alignment) {')],
@@ -1704,6 +1708,10 @@ NORMAL = {
                                  READS_REASON),
     'conf_read_failure_no_S': ('probe', lambda: reads_every_file(),
                                READS_REASON),
+    'first_call_reallocarray': ('notest', None,
+        'the library is set up before the test program\'s first code runs'),
+    'first_call_pvalloc': ('notest', None,
+        'the library is set up before the test program\'s first code runs'),
     'setid_not_seen': ('probe', lambda: no_set_id_program(), SETID_REASON),
     'setid_options_used': ('probe', lambda: no_set_id_program(), SETID_REASON),
     'setid_options_passed_on': ('probe', lambda: no_set_id_program(),
