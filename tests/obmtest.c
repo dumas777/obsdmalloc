@@ -6055,6 +6055,9 @@ t_static_randmap_fallback(void)
  * inaccessible before the page's record is made; when that failed, the page
  * went to the cache, which writes junk to it.  One child for each number of
  * mappings that may still succeed, so that each step fails in one of them.
+ * The last child has mappings, but its table of pages cannot grow: since OBM
+ * FIX #58 that makes malloc() fail only once the table is three quarters
+ * full, which the others reach with 4K pages, but not with larger ones.
  * The allocator is set up first: without memory for that it aborts, as it
  * should.  In gcc's fully static program on DragonFly, which cannot register
  * the fork handlers early, nothing else has called malloc by now.
@@ -6067,11 +6070,11 @@ t_static_malloc0_nomem(void)
 	pid_t pid;
 
 	free(malloc(1));
-	for (n = 0; n < 24; n++) {
+	for (n = 0; n <= 24; n++) {
 		pid = fork();
 		CHECK(pid >= 0);
 		if (pid == 0) {
-			obm_test_nomem(n, 0);
+			obm_test_nomem(n < 24 ? n : -1, n < 24 ? 0 : 8);
 			for (i = 0; malloc(0) != NULL; i++)
 				CHECK(i < 10000000);
 			CHECK(errno == ENOMEM);
@@ -6083,8 +6086,9 @@ t_static_malloc0_nomem(void)
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
 		if (WIFSIGNALED(status))
-			fprintf(stderr, "%ld mappings, then none: malloc(0) "
-			    "died of signal %d\n", n, WTERMSIG(status));
+			fprintf(stderr, "%ld mappings, then %s: malloc(0) "
+			    "died of signal %d\n", n, n < 24 ? "none" :
+			    "more, but no larger table", WTERMSIG(status));
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 			bad++;
 	}
