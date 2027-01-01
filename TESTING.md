@@ -65,7 +65,9 @@ No test is expected to fail on any supported system. These are normal:
 LD_PRELOAD=$PWD/tests/libobm_test.so ./tests/obmtest -t few_pools
 ```
 
-For a `static_*` test: `OBM_TEST_STATIC=1 ./tests/obmtest_static -t <name>`. If it still runs out of time, report it.
+For a `static_*` test: `OBM_TEST_STATIC=1 ./tests/obmtest_static -t <name>`. If it still runs out of time, raise `TIMEOUT_SECS` and `TIMEOUT_SECS_OPTS` in `tests/obmtest.c` and run it again: a slow test then passes. If it does not, report it.
+
+Known to need more than its 240 seconds even alone: `fork_threads` with every option on (`OBM_TEST_OPTIONS=SU`) on a Raspberry Pi 4 with 64 KiB pages. It took about 330 seconds there and passed. These options give every freed page back to the system and fill every new one twice, and a page is 16 times as large as usual.
 
 With 64 KiB pages, `guard_after_reuse_GUJ` needs 1.2 GB of memory. Several runs at once on a small machine can fail it, with signal 14 or 9.
 
@@ -141,8 +143,10 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |
 | Linux aarch64 with 16 KiB pages, `make msan` | `MemorySanitizer can not mmap the shadow memory`: it needs 48-bit addresses, with clang 24 as well. The only ways around it are a kernel built with `CONFIG_ARM64_VA_BITS_48` (not tried), or a system with other pages. |
+| Linux aarch64 with 64 KiB pages and gcc 14, `make tsan` | `unexpected memory mapping`: with pages that large, address randomisation puts programs where gcc 14's ThreadSanitizer does not expect them. Turn it off: `setarch -R make tsan CC=gcc`. gcc 15 (Ubuntu 26.04) and clang 19 need nothing. |
 | Linux aarch64 with 39-bit addresses (Raspberry Pi 4), `make fuzz` and `make fuzz-libfuzzer` | `CHECK failed` in `sanitizer_allocator_primary64.h`: AddressSanitizer needs a larger address space. Use `make fuzz SAN="-fsanitize=undefined -fno-sanitize-recover=all"`, and `make tsan`. |
 | Any system with gcc, `make msan` | gcc has no MemorySanitizer. Use clang. |
+| riscv64, `make msan` | clang has no MemorySanitizer for this processor (19 and 23 tried): it stops with "unsupported architecture". |
 | A sandbox or debugger without `ptrace` | LeakSanitizer cannot start: set `ASAN_OPTIONS=detect_leaks=0`. |
 | FreeBSD arm64 with gcc | Ports gcc has no sanitizers there (`cannot find -lasan`). Use clang. |
 | FreeBSD with gcc | gcc's ASan refuses address randomisation. After the build: `elfctl -e +noaslr tests/fuzz_ops_san`, then `make fuzz` again. Ports gcc has no ThreadSanitizer. |
@@ -194,18 +198,25 @@ The library is still that of `0a493ce`. New are 15 tests in the main suite, two 
 | Linux x86_64, Alpine 3.25 (musl) | 311 tests | 27 / 0, three of them only with more groups mapped into the user namespace than usual |
 | Linux aarch64, Debian sid (glibc) and Alpine 3.25 (musl), 4 KiB pages, a Chromebook | 312 and 311 tests | 24 / 3 in containers whose user has one group only, where `suid_setgid` is skipped. Run outside them, it passed and caught the other three |
 | Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 16 KiB pages | 312 and 311 tests | 27 / 0 (glibc), 24 / 3 (musl, in a chroot whose user has one group only) |
+| Linux aarch64, Debian 13 (glibc) and Alpine 3.25 (musl), 64 KiB pages, a virtual machine on a Raspberry Pi 4 | 312 and 311 tests, with the tests' time limits raised: `fork_threads` with every option on takes about 330 seconds there, see above | 27 / 0 on both |
+| Linux riscv64, Debian 13 (glibc) and Alpine 3.25 (musl) | 312 and 311 tests | 27 / 0 on both, three of them only with more groups mapped, as on x86_64 |
 | FreeBSD 15.2 amd64 | 305 tests | 22 / 5: no file that opens but cannot be read, and a user in one group only. `suid_setgid` passed when run as root (clang) |
 | FreeBSD 15.2 arm64 | 305 tests | 22 / 5, the same five; `suid_setgid` was skipped |
 | NetBSD 11.1 amd64 | 303 tests | 27 / 0 |
 | NetBSD 11.1 aarch64 (big-endian) | 303 tests | 27 / 0 |
+| OpenIndiana 2026.10 | 303 tests | 21 / 6: the five of FreeBSD, and its C library runs no fork handlers for a `fork()` in a signal handler. `suid_setgid` passed with a copy given to another group by root (gcc and clang) |
+| Solaris 11.4 | 307 tests | 21 / 6: the same six as on OpenIndiana. `suid_setgid` was skipped: its user is in one group only |
+| Debian GNU/Hurd | 304 tests | 22 / 5: the five of FreeBSD |
 
-They have not run on other systems yet, so the numbers of tests and mutants below are the older ones.
+Not run yet with them: Fedora, MidnightBSD, DragonFly, OmniOS, ppc64 and Darwin. The numbers of tests and mutants below are the older ones.
+
+On Linux x86_64 (glibc and musl) and FreeBSD 15.2 the complete `make test` passed once more at `b014530`, after the changes to the Makefile described next.
 
 On aarch64 with 4 KiB pages all 303 mutants ran again as well: 292 caught and 11 that cannot show there with glibc (clang), 289 and 14 with musl (gcc), none missed. `make mutate-test` passed with both.
 
-The same day, a mistake in how `make fuzz` and `make fuzz-nomem` were built was fixed: `_FORTIFY_SOURCE` was meant to be off in them and was on. With it, clang's AddressSanitizer leaves small `memset()` and `memcpy()` calls of a fixed size unchecked: 12 of the 55 such calls in the library, counted in the build for x86_64 Linux. So earlier runs with clang's AddressSanitizer on glibc and FreeBSD did not check those 12, the long ones most likely included (measured with clang 19 on Debian 13 and clang 21 on FreeBSD 15.2). gcc's did, clang's with musl did, and so did `make fuzz-libfuzzer`, which was built correctly. With the fix, both targets passed in short runs (2 to 3 seconds for each option set and number of threads) with gcc and clang on Linux (glibc and musl) and FreeBSD 15.2. On aarch64 with 4 KiB pages `make fuzz` passed with its 14 option sets and six more, 30 seconds for each and for 1 and 4 threads, and `make fuzz-nomem` with seven of the 14 (gcc and clang with glibc, clang with musl). Both also passed on three more systems for aarch64, with the same option sets unless noted: Linux with 16 KiB pages (the same runs and compilers, `make fuzz-nomem` with glibc only; also `make fuzz-libfuzzer`, and `make tsan` with clang 24 and glibc), FreeBSD 15.2 (clang, 15 seconds for each, `make fuzz-nomem` with six option sets) and NetBSD 11.1 (big-endian; gcc, `make fuzz` only, 15 seconds).
+The same day, a mistake in how `make fuzz` and `make fuzz-nomem` were built was fixed: `_FORTIFY_SOURCE` was meant to be off in them and was on. With it, clang's AddressSanitizer leaves small `memset()` and `memcpy()` calls of a fixed size unchecked: 12 of the 55 such calls in the library, counted in the build for x86_64 Linux. So earlier runs with clang's AddressSanitizer on glibc and FreeBSD did not check those 12, the long ones most likely included (measured with clang 19 on Debian 13 and clang 21 on FreeBSD 15.2). gcc's did, clang's with musl did, and so did `make fuzz-libfuzzer`, which was built correctly. With the fix, both targets passed in short runs (2 to 3 seconds for each option set and number of threads) with gcc and clang on Linux (glibc and musl) and FreeBSD 15.2. On aarch64 with 4 KiB pages `make fuzz` passed with its 14 option sets and six more, 30 seconds for each and for 1 and 4 threads, and `make fuzz-nomem` with seven of the 14 (gcc and clang with glibc, clang with musl). Both also passed on three more systems for aarch64, with the same option sets unless noted: Linux with 16 KiB pages (the same runs and compilers, `make fuzz-nomem` with glibc only; also `make fuzz-libfuzzer`, and `make tsan` with clang 24 and glibc), FreeBSD 15.2 (clang, 15 seconds for each, `make fuzz-nomem` with six option sets) and NetBSD 11.1 (big-endian; gcc, `make fuzz` only, 15 seconds). With 8 seconds for each of the 14 option sets, both passed on riscv64 Linux (gcc and clang with glibc, clang with musl) and once more on FreeBSD 15.2 amd64 (gcc and clang).
 
-`make msan` is new that day. It passed with all its option sets, 4 seconds for each and for 1 and 4 threads, on Linux x86_64 (glibc with clang 19, musl with clang 23), FreeBSD 15.2 and NetBSD 11.1 amd64 (clang 21). `tests/fuzz_long.sh` runs it too since then, and so far only runs of a minute were made with it, on the same systems. On aarch64 with 4 KiB pages (Debian sid and Alpine 3.25, clang 23) it passed with 20 option sets, 30 seconds for each and for 1 and 4 threads; with an old fix taken out of the library on purpose, it found that bug with glibc and with musl. On FreeBSD 15.2 arm64 (clang 21) it passed with the same 20, 15 seconds for each. It cannot run with 16 KiB pages (see the table under `make fuzz`). MemorySanitizer has not run on other processors yet, nor for hours.
+`make msan` is new that day. It passed with all its option sets, 4 seconds for each and for 1 and 4 threads, on Linux x86_64 (glibc with clang 19, musl with clang 23), FreeBSD 15.2 and NetBSD 11.1 amd64 (clang 21). `tests/fuzz_long.sh` runs it too since then, and so far only runs of a minute were made with it, on the same systems. On aarch64 with 4 KiB pages (Debian sid and Alpine 3.25, clang 23) it passed with 20 option sets, 30 seconds for each and for 1 and 4 threads; with an old fix taken out of the library on purpose, it found that bug with glibc and with musl. On FreeBSD 15.2 arm64 (clang 21) it passed with the same 20, 15 seconds for each. It cannot run with 16 KiB pages, and clang has none for riscv64 (see the table under `make fuzz`). MemorySanitizer has not run on other processors yet, nor for hours.
 
 ### 2026-12-30: with all fixes of the review
 
