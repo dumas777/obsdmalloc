@@ -32,7 +32,7 @@ What `make test`, `make mutate` and `make fuzz` print, and which odd-looking res
 No test is expected to fail on any supported system. These are normal:
 
 - **Compiler warnings from the test programs**, above all from gcc (overflows, huge sizes, `realloc()` of odd pointers, ignored results). The tests misuse malloc on purpose.
-- **Whole runs skipped:** no static C library (Solaris, illumos, or a missing package); no `-ftrivial-auto-var-init` (gcc before 12); no `arc4random` in the C library (musl).
+- **Whole runs skipped:** no static C library (Solaris, illumos, or a missing package), or one that always brings its own `malloc` along (NetBSD); static programs that do not run (GNU/Hurd with clang); no `-ftrivial-auto-var-init` (gcc before 12); no `arc4random` in the C library (musl).
 - **`skipped (static suite only)`** and **`skipped (assumes no X)`**: the test runs in another of the suite's builds, or checks a default that this run's options change. Most of these lines are only in the `tests/log-*.txt` files.
 - **`skipped (32-bit ls)`** and the like: illumos ships some programs as 32-bit, and a 64-bit library cannot be loaded into them.
 - **`run without it skipped`** (address randomisation): the system cannot turn it off for a single program, or a sandbox forbids it.
@@ -216,7 +216,9 @@ The library is still that of `0a493ce`. New are 15 tests in the main suite, two 
 
 Not run yet with them: FreeBSD on ppc64 and Darwin. The numbers of tests and mutants below are the older ones.
 
-**The failure on DragonFly** was a mistake in the library, now fixed (OBM 77 in [SECURITY.md](SECURITY.md)): the option `X` was ignored when `reallocarray()` or `pvalloc()` was a program's very first call. That brought one more test and two more mutants, 305 in all. With the fix, gcc and clang each: the complete `make test` passed on Linux x86_64 (glibc and musl) and FreeBSD 15.2 amd64; on DragonFly the preloaded, the static and the fully static program passed, and on OmniOS the tests concerned. The mutants around the change were all caught on these systems, and on Linux x86_64 all 305 ran again: 300 caught and 5 that cannot show there with glibc, 291 and 14 with musl, none missed; `make mutate-test` passed (gcc). The other systems in the table ran the library without it.
+**The failure on DragonFly** was a mistake in the library, now fixed (OBM 77 in [SECURITY.md](SECURITY.md)): the option `X` was ignored when `reallocarray()` or `pvalloc()` was a program's very first call. That brought one more test and two more mutants, 305 in all. With the fix, gcc and clang each: the complete `make test` passed on Linux x86_64 (glibc and musl), FreeBSD 15.2 amd64, NetBSD 11.1 amd64 and a Raspberry Pi 4 (Debian 13, 4 KiB pages); on DragonFly the preloaded, the static and the fully static program passed, and on OmniOS the tests concerned. The mutants around the change were all caught on these systems, and on Linux x86_64 all 305 ran again: 300 caught and 5 that cannot show there with glibc, 291 and 14 with musl, none missed; `make mutate-test` passed (gcc). The other systems in the table ran the library without it.
+
+The run on NetBSD showed that `make test` called the fully static run skipped whenever its program could not be built, even for a mistake of ours. Now it looks for the reason with small programs that do not use obsdmalloc, and fails if the system is not it. With that change `make test` passed on Linux x86_64 (glibc, gcc and clang), and the changed part on NetBSD.
 
 On Linux x86_64 (glibc and musl) and FreeBSD 15.2 the complete `make test` passed once more at `b014530`, after the changes to the Makefile described next.
 

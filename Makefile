@@ -628,12 +628,16 @@ test: all $(TESTS) $(TEST_SOS)
 	    echo "--- address randomisation cannot be turned off here: run" \
 	        "without it skipped"; \
 	fi; \
-	if $(MAKE) tests/obmtest_fullstatic >/dev/null 2>&1; then \
+	if $(MAKE) tests/obmtest_fullstatic >tests/log-static-build.txt 2>&1; \
+	then \
 	    echo "--- fully static program (-static)"; \
 	    run fullstatic env OBM_TEST_STATIC=1 ./tests/obmtest_fullstatic; \
+	elif why=$$(sh tests/why_no_static.sh "$(CC) $(CFLAGS) $(LDFLAGS)" \
+	    "$(TEST_LIBS)"); then \
+	    echo "--- $$why: fully static run skipped"; \
 	else \
-	    echo "--- no static C library, or its static programs do not run" \
-	        "(GNU/Hurd with clang): fully static run skipped"; \
+	    rc=1; cat tests/log-static-build.txt; \
+	    echo "*** tests/obmtest_fullstatic could not be built"; \
 	fi; \
 	if $(MAKE) tests/libobm_pattern.so >/dev/null 2>&1; then \
 	    echo "--- again, uninitialised locals filled with a pattern"; \
@@ -714,6 +718,7 @@ test: all $(TESTS) $(TEST_SOS)
 	sh tests/check_install.sh "$(MAKE)" libobsdmalloc.so.$(SOVERSION) || rc=1; \
 	sh tests/check_spawn_libs.sh $$lib ./tests/spawn_test \
 	    ./tests/spawn_control tests/spawnlib.so || rc=1; \
+	sh tests/check_no_static.sh tests/static-tmp || rc=1; \
 	sh tests/check_san_run.sh tests/san-tmp || rc=1; \
 	sh tests/check_fuzz_long.sh tests/long-tmp || rc=1; \
 	echo; \
