@@ -133,6 +133,23 @@ class Verdicts(unittest.TestCase):
             self.assertIn('core dumps are off', out)
             self.assertEqual(rc2, 1, out2)
 
+    def test_lost_memory_stays(self):
+        """The fuzzer whose mapping calls fail is not run where that would
+        fill the machine, and is run everywhere else."""
+        ran = []
+        old, old_prefix = mutate.lost_memory_stays, mutate.prefix
+        mutate.prefix = lambda *a: ran.append(a) or True
+        try:
+            mutate.lost_memory_stays = lambda: True
+            self.normal('fuzz_nomem_munmap fuzz_nomem_open')
+            self.assertEqual(ran, [])
+            mutate.lost_memory_stays = lambda: False
+            rc, out = verdicts('fuzz_nomem_munmap fuzz_nomem_open')
+        finally:
+            mutate.lost_memory_stays, mutate.prefix = old, old_prefix
+        self.assertEqual((rc, len(ran)), (0, 2), out)
+        self.assertNotIn('normal here', out)
+
     def test_unexplained_survivor_fails(self):
         """A test that notices nothing: still a failure."""
         m = [(n, p, e, 'runner:message_format', x)

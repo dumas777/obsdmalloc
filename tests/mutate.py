@@ -24,6 +24,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 
 REPO = os.getcwd()
 OUT = os.path.join(REPO, 'tests', 'mutants')
@@ -105,7 +106,8 @@ STACK_RANGE = (
 #        "prefix"         the mutant built with -DOBM_PREFIX, linked with
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
-#                         calls fail now and then
+#                         calls fail now and then.  Not run where lost
+#                         pages keep their memory (lost_memory_stays())
 #        "suid"           tests/suid.c linked with the mutant objects, run
 #                         as a set-ID program by tests/check_suid.sh
 # calloc() and the like: a size that overflows
@@ -1516,6 +1518,8 @@ NODUMP_WITNESS = [('\t\tobm_nodump_again(lost & 1);\n', '\t\tabort();\n')]
 NODUMP_REASON = ('fork children inherit what stays out of core dumps here, or '
                  'nothing can be kept out')
 
+LOST_REASON = ('not run: madvise() gives no memory back here, and what the '
+               'fuzzer loses on purpose would fill the machine')
 NORMAL = {
     'atfork': ('unreached',
         [('\tif (pthread_atfork(obm_atfork_prepare, NULL, ',
@@ -1531,6 +1535,10 @@ NORMAL = {
     'malloc0_lost_keeps_memory': ('notest', None,
         'madvise() gives no memory back here, or the system does not show '
         'it'),
+    'fuzz_nomem_munmap': ('probe', lambda: lost_memory_stays(),
+                          LOST_REASON),
+    'fuzz_nomem_open': ('probe', lambda: lost_memory_stays(),
+                          LOST_REASON),
     'pool_rng_nopid': ('notest', None,
         'the system has no fork call that skips the C library\'s fork '
         'handlers'),
@@ -2222,6 +2230,25 @@ def skipped_here(test, static):
     return None
 
 
+LOST_LOCK = threading.Lock()
+LOST = []
+
+
+def lost_memory_stays():
+    """Do pages that could not be unmapped keep their memory here, whatever
+    the library does?  The fuzzer whose mapping calls fail then runs the
+    machine out of memory and swap in seconds: on GNU/Hurd with 4 GB it died
+    of SIGBUS, which counts as caught, or the whole system went down.
+    static_munmap_fails_memory measures it; fuzz_long.sh asks it too."""
+    with LOST_LOCK:			# mutate_test.py has threads
+        if not LOST:
+            exe = static_program('lost', '-obmtest', [], build(
+                'lost', 'obsdmalloc.c', [], ['-DOBM_TEST_HOOKS']))
+            LOST.append(skipped_here('static_munmap_fails_memory', exe)
+                        is not None)
+        return LOST[0]
+
+
 def normal_here(mutant):
     """Why no test can catch this mutant on this system, or None."""
     why = NORMAL.get(mutant[0], [])
@@ -2394,6 +2421,8 @@ def check(name, path, edits, how, extra):
     if how == 'prefix':
         return prefix(name, path, edits)
     if how.startswith('nomem:'):
+        if lost_memory_stays():
+            return False		# not run: see NORMAL
         return prefix(name, path, edits, how[6:])
     if how.startswith('static'):
         extra = list(extra) + ['-DOBM_TEST_HOOKS']

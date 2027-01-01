@@ -21,7 +21,7 @@ What `make test`, `make mutate` and `make fuzz` print, and which odd-looking res
 - `make mutate` needs Python 3. If it has no plain `python3` name: `make mutate PYTHON=python3.12`.
 - `make test` takes about 5 minutes on a PC, and up to half an hour on small boards and virtual machines.
 - When you change compilers, run `make clean` first. Otherwise the old compiler's programs are tested again.
-- If obsdmalloc is already installed for every program (a line in `/etc/ld.so.preload`), that copy is loaded into the tests too: `env_options_failclosed` then fails, and gcc's AddressSanitizer may not start. On Linux this hides it from one command, without root (you appear to be root there, so `conf_unreadable_warns` is skipped):
+- If obsdmalloc is already installed for every program (a line in `/etc/ld.so.preload`), that copy is loaded into the tests too: `env_options_failclosed` then fails, and gcc's AddressSanitizer and ThreadSanitizer do not start (clang's do). On Linux this hides it from one command, without root (you appear to be root there, so `conf_unreadable_warns` is skipped):
 
   ```sh
   unshare -r -m sh -c 'mount --bind /dev/null /etc/ld.so.preload && exec make gnu-test'
@@ -53,7 +53,7 @@ No test is expected to fail on any supported system. These are normal:
   - `(the library's fork handler runs first here)` and `(pthread_create() allocates here ...)`: the child is in order before the test could disturb it (FreeBSD, NetBSD).
   - `(a child made past the C library's fork() breaks here with the system's malloc too)`: illumos. Such a child crashes in the C library there, which the control program `tests/fork_handler_control` measures without obsdmalloc.
   - `(this kernel cannot clear memory in fork children ...)`: DragonFly BSD, Solaris, GNU/Hurd and Darwin.
-- **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it.
+- **`static_munmap_fails_memory` and `static_malloc0_lost_memory` skipped**: `madvise()` gives no memory back there, or the system does not show it. Do not run `make fuzz-nomem` on such a system (GNU/Hurd): see [make mutate](#make-mutate).
 - **`check_spawn_libs ok (known system bug)`**: FreeBSD 15.1's `posix_spawn()` overflows its own stack in programs with many libraries ([PR 295991](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295991)). FreeBSD 15.2 has the fix, and the check prints a plain `ok` there.
 - **On GNU/Hurd**, the console may show `no more room in ...`. Some tests ask for more memory than there is, on purpose.
 
@@ -95,7 +95,9 @@ These are the ones seen so far. Yours may differ with the kernel version and set
 | Solaris 11.4 | the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `recursion`, `generator_nodump_not_again`, the three set-ID mutants, nearly all early-fork mutants |
 | illumos | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `recursion` (sometimes caught), the three set-ID mutants, the nine core dump mutants, some early-fork mutants |
 | Darwin (PureDarwin 26.5 arm64) | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, the three set-ID mutants, the nine core dump mutants, nearly all early-fork mutants, `fork_takes_init_lock`, `pool_rng_nopid`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `atfork`, `fork_holds_locks`, `fork_wait_unbounded` |
-| GNU/Hurd | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory`, `malloc0_lost_keeps_memory`, the nine core dump mutants, nearly all early-fork mutants |
+| GNU/Hurd | `conceal_madvise`, `options_page_dumped`, the nine sealing mutants, `seal_old_headers`, `wipe_on_fork_off`, `pagesize_exit`, `randmap_above_cap`, `randmap_stack_in_range`, `randmap_stack_growth`, `munmap_failure_keeps_memory`, `malloc0_lost_keeps_memory`, `fuzz_nomem_munmap`, `fuzz_nomem_open`, the nine core dump mutants, nearly all early-fork mutants |
+
+`fuzz_nomem_munmap` and `fuzz_nomem_open` are not run at all where `madvise()` gives no memory back, which `static_munmap_fails_memory` measures. Their fuzzer makes `munmap()` fail on purpose, and the library then hands the lost pages back with `madvise()`. Linux takes them: the fuzzer needs about 150 MB. GNU/Hurd keeps them: the same 30 seconds used up 4 GB and the swap space, and nearly 10 GB of 12. The fuzzer then died of `SIGBUS`, which would count as caught, or the whole system went down. In `make mutate-test` that failed as `nomem:U` (seen 2027-01-01).
 
 The nine sealing mutants are `generator_unsealed`, `seal_options_off`, `seal_block_off`, `seal_reservoir_off`, `seal_inside_off`, `seal_caches_off`, `seal_library_off`, `seal_library_data_gap` and `seal_library_all`.
 
@@ -139,6 +141,7 @@ make fuzz FUZZ_OPTS="m Cm Fm Gm Jm JJm Sm Rm Um CFGJm '<<<<<<m' '>>>>m' '++++m' 
 |---|---|
 | Debian, Ubuntu with clang | Install `libclang-rt-<version>-dev`. |
 | Alpine with clang | Install `compiler-rt`. |
+| Linux with gcc and obsdmalloc in `/etc/ld.so.preload` | Hide it: see [Before you start](#before-you-start), with `exec make tsan CC=gcc` (or `make fuzz`) in that command. A program of your own built with `-fsanitize=thread` starts if the sanitizer's library comes first: `LD_PRELOAD=libtsan.so.2 ./program`, or link it with `-static-libtsan`. |
 | Linux with musl, gcc | gcc's sanitizers are missing on most architectures. On x86_64 its ThreadSanitizer does not start. Use clang. |
 | Linux with musl, `make fuzz-libfuzzer` | A 56-byte leak report comes from libFuzzer itself: set `ASAN_OPTIONS=detect_leaks=0`. |
 | Linux aarch64 with 16 KiB pages, `make tsan` | `unsupported VMA range`, `Found 47`: many of these kernels (Debian's and the Raspberry Pi 5's, for example) give programs 47-bit addresses, which ThreadSanitizer supports only since clang 24. Run `make tsan CC=clang-24`. |

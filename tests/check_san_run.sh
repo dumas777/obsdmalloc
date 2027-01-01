@@ -21,6 +21,12 @@ for k in works dies; do
 	chmod 755 "$tmp/cc-$k"
 done
 
+# not this machine's: an installed obsdmalloc changes what is said
+unset LD_PRELOAD
+SAN_RUN_PRELOAD=$tmp/preload
+export SAN_RUN_PRELOAD
+: > "$SAN_RUN_PRELOAD"
+
 # want <name> <status> <text> <compiler> <command>: check one verdict
 want() {
 	out=$(SAN_RUN_TMP="$tmp" sh tests/san_run.sh run "$4" -fsan \
@@ -36,6 +42,10 @@ want finding 1 '^FAILED' "$tmp/cc-works" 'exit 77'
 want killed 3 'out of memory' "$tmp/cc-works" 'kill -9 $$'
 want no_start 2 'does not work on this machine' "$tmp/cc-dies" 'exit 1'
 want no_build 2 'does not work on this machine' false 'exit 1'
+want not_preloaded 2 'a program without obsdmalloc' "$tmp/cc-dies" 'exit 1'
+echo /usr/local/lib/libobsdmalloc.so > "$SAN_RUN_PRELOAD"
+want preloaded 2 'obsdmalloc loaded into' "$tmp/cc-dies" 'exit 1'
+want preloaded_finding 1 '^FAILED' "$tmp/cc-works" 'exit 77'
 
 # UBSan prints an error and goes on unless it is told not to, and the run
 # then passes: make fuzz-libfuzzer was built that way until 2026-12-30.
@@ -68,7 +78,7 @@ if [ -z "$builds" ] || [ -n "$fortified" ]; then
 	    "${fortified:-(no build found in the Makefile)}"
 fi
 
-rm -f "$tmp/cc-works" "$tmp/cc-dies"
+rm -f "$tmp/cc-works" "$tmp/cc-dies" "$tmp/preload"
 rmdir "$tmp" 2>/dev/null
 [ $bad -eq 0 ] && r=ok || r=FAIL
 printf '%-24s %s\n' check_san_run $r

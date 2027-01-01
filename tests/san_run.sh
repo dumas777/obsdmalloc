@@ -31,7 +31,30 @@ control() {
 	[ -z "$why" ]
 }
 
+# An installed obsdmalloc is in every program, the one without it included.
+# gcc's ThreadSanitizer cannot start then: it is still looking up the C
+# library's functions when that needs memory, and the pthread calls malloc()
+# makes end in its stand-ins, which have no function to call yet.
+# (SAN_RUN_PRELOAD: another file, for tests/check_san_run.sh.)
+preloaded() {
+	case "$LD_PRELOAD $(cat "${SAN_RUN_PRELOAD:-/etc/ld.so.preload}" \
+	    2>/dev/null)" in
+	*obsdmalloc*) return 0 ;;
+	esac
+	return 1
+}
+
 broken() {
+	if preloaded; then
+		cat <<END
+*** The sanitizer does not work on this machine with obsdmalloc loaded into
+    every program (/etc/ld.so.preload or LD_PRELOAD).  Nothing was tested.
+    (Compiler: $cc)
+    Hide that copy from this command and run it again: TESTING.md, "Before
+    you start", says how.  If it fails then too, the reason is another one.
+END
+		return
+	fi
 	cat <<END
 *** The sanitizer does not work on this machine: $why.
     This says nothing about obsdmalloc; nothing was tested.  (Compiler: $cc)
