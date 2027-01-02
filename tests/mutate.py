@@ -173,7 +173,9 @@ MUTANTS = [
      'runner:usable_size_moved_interior', []),
     ('realloc_huge', 'obsdmalloc.c',
      [('\tif (newsz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {',
-       '\tif (0) {')], 'runner:realloc_huge', []),
+       '\tif (0) {')],
+     # linked in: Darwin's libmalloc refuses such a size before the library
+     'static:realloc_huge', []),
     ('aligned_huge', 'obsdmalloc.c',
      [('\tif (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {\n'
        '\t\terrno = ENOMEM;\n\t\treturn NULL;\n\t}\n\n'

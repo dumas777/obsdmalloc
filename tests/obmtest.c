@@ -10056,27 +10056,41 @@ static void x_memalign(void) { stale_sink = memalign(64, too_big); }
 static void x_valloc(void) { stale_sink = valloc(too_big); }
 static void x_pvalloc(void) { stale_sink = pvalloc(too_big); }
 
+/*
+ * asks_first: Darwin's libmalloc, through which a program's calls come unless
+ * the library is linked in, refuses a size within two pages of SIZE_MAX itself.
+ * The library never hears of it, so these ask for a little less there.
+ */
 static void
 t_xmalloc_every_way(void)
 {
 	static const struct {
 		const char *name;
 		void (*f)(void);
+		int asks_first;
 	} ways[] = {
-		{ "malloc", x_malloc }, { "malloc_conceal", x_conceal },
-		{ "calloc", x_calloc }, { "calloc_conceal", x_calloc_conceal },
-		{ "realloc", x_realloc }, { "reallocarray", x_reallocarray },
-		{ "recallocarray", x_recallocarray },
-		{ "aligned_alloc", x_aligned_alloc },
-		{ "posix_memalign", x_posix_memalign },
-		{ "memalign", x_memalign }, { "valloc", x_valloc },
-		{ "pvalloc", x_pvalloc },
+		{ "malloc", x_malloc, 1 }, { "malloc_conceal", x_conceal, 0 },
+		{ "calloc", x_calloc, 0 },
+		{ "calloc_conceal", x_calloc_conceal, 0 },
+		{ "realloc", x_realloc, 1 },
+		{ "reallocarray", x_reallocarray, 0 },
+		{ "recallocarray", x_recallocarray, 0 },
+		{ "aligned_alloc", x_aligned_alloc, 0 },
+		{ "posix_memalign", x_posix_memalign, 1 },
+		{ "memalign", x_memalign, 0 }, { "valloc", x_valloc, 1 },
+		{ "pvalloc", x_pvalloc, 0 },
 	};
+	const size_t biggest = too_big;
 	char out[512];
 	size_t i;
 	int st, failures = 0;
 
 	for (i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		too_big = biggest;
+#ifdef __APPLE__
+		if (ways[i].asks_first && getenv("OBM_TEST_STATIC") == NULL)
+			too_big = SIZE_MAX - 2 * (size_t)sysconf(_SC_PAGESIZE);
+#endif
 		st = in_child(ways[i].f, out, sizeof(out));
 		if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT ||
 		    strstr(out, "out of memory") == NULL) {
@@ -10085,6 +10099,7 @@ t_xmalloc_every_way(void)
 			failures++;
 		}
 	}
+	too_big = biggest;
 	CHECK(failures == 0);
 }
 
