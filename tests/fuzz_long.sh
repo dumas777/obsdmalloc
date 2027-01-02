@@ -267,6 +267,10 @@ one() {
 			export MSAN_OPTIONS ;;
 		tsan-*) TSAN_OPTIONS=report_thread_leaks=0 # NetBSD
 			export TSAN_OPTIONS ;;
+		nomem-*) # or it could use up the swap space: capped() in
+			# mutate.py says why
+			[ "$(uname -s)" != SunOS ] || ulimit -v 2000000 ||
+				exit ;;
 		esac
 		cd "$OUT" || exit
 		if [ -n "$lib" ]; then

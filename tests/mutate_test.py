@@ -12,6 +12,7 @@ import io
 import os
 import subprocess
 import sys
+import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.getcwd(), 'tests'))
@@ -149,6 +150,21 @@ class Verdicts(unittest.TestCase):
             mutate.lost_memory_stays, mutate.prefix = old, old_prefix
         self.assertEqual((rc, len(ran)), (0, 2), out)
         self.assertNotIn('normal here', out)
+
+    def test_capped(self):
+        """The limit is there where the fuzzer could use up the swap space,
+        the command still gets its arguments, and nothing changes elsewhere."""
+        show = ['sh', '-c', 'echo "$1 $(ulimit -v)"', 'sh', 'a b']
+        uname = mutate.os.uname
+        try:
+            mutate.os.uname = lambda: types.SimpleNamespace(sysname='SunOS')
+            out = subprocess.check_output(mutate.capped(show),
+                                          universal_newlines=True)
+            self.assertEqual(out, 'a b %d\n' % mutate.CAP_KB)
+            mutate.os.uname = lambda: types.SimpleNamespace(sysname='Linux')
+            self.assertEqual(mutate.capped(show), show)
+        finally:
+            mutate.os.uname = uname
 
     def test_unexplained_survivor_fails(self):
         """A test that notices nothing: still a failure."""

@@ -107,7 +107,8 @@ STACK_RANGE = (
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
 #                         calls fail now and then.  Not run where lost
-#                         pages keep their memory (lost_memory_stays())
+#                         pages keep their memory (lost_memory_stays());
+#                         with a limit where they keep swap (capped())
 #        "suid"           tests/suid.c linked with the mutant objects, run
 #                         as a set-ID program by tests/check_suid.sh
 # calloc() and the like: a size that overflows
@@ -2399,8 +2400,24 @@ def prefix(name, path, edits, nomem=None):
                                    'tests/fuzz_ops.c'] +
        objs + ['-lpthread'])
     crash = os.path.join(OUT, name + '-crash.bin')
-    return run([exe, '-j', '2', '-t', '30' if inc else '2', '-o', crash],
+    cmd = [exe, '-j', '2', '-t', '30' if inc else '2', '-o', crash]
+    return run(capped(cmd) if inc else cmd,
                {'OBSDMALLOC_OPTIONS': nomem or ''}) != 0
+
+
+CAP_KB = 2000000
+
+
+def capped(cmd):
+    """The command, with a limit on its address space on Solaris and illumos.
+    They take the memory of pages that could not be unmapped back, but keep
+    swap space reserved for them.  With 8 GB of memory and 2 GB of swap the
+    fuzzer used up all of it in 30 seconds: no process could start, and
+    Solaris hung.  With the limit its own calls fail instead, as they may.
+    fuzz_long.sh does the same."""
+    if os.uname().sysname != 'SunOS':
+        return cmd
+    return ['sh', '-c', 'ulimit -v %d && exec "$@"' % CAP_KB, 'sh'] + cmd
 
 
 def static_program(name, tag, flags, objs):
