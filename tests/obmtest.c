@@ -5152,7 +5152,7 @@ static struct secret_area {
 	const char *what;
 	uintptr_t at;
 	size_t len;
-	int min;		/* look at 32 bytes if so many are not 0 */
+	int min;		/* look at 32 bytes if so many count */
 } secret_areas[SECRET_AREAS];
 static int secrets_fd = -1;
 
@@ -5177,7 +5177,11 @@ fill_secrets(void)
 			_exit(1);
 }
 
-/* 32 bytes of what fill_secrets() wrote; how many are not 0 */
+/*
+ * 32 bytes of what fill_secrets() wrote; how many are neither 0 nor 0xff.
+ * Those two do not count, or the test may look for the map of free chunks,
+ * often 26 bytes 0xff and 6 zeros: Solaris' libc has the same in its code.
+ */
 static int
 secret_part(unsigned char *part, off_t at)
 {
@@ -5185,7 +5189,7 @@ secret_part(unsigned char *part, off_t at)
 
 	CHECK(pread(secrets_fd, part, 32, at) == 32);
 	for (j = 0; j < 32; j++)
-		k += part[j] != 0;
+		k += part[j] != 0 && part[j] != 0xff;
 	return k;
 }
 
