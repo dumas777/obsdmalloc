@@ -31,6 +31,9 @@ for k in pass find killed nomem hang stop; do
 	standin $k msan-clang 'case $MSAN_OPTIONS in *abort_on_error=1*) sleep 1 ;;
 		*) echo "MSAN_OPTIONS: $MSAN_OPTIONS"; exit 1 ;; esac'
 done
+# a limit that the build found necessary
+standin pass nomem-gcc "ulimit -v >> '$tmp/pass/ran-limit'; sleep 1"
+echo 1000000 > "$tmp/pass/bin/nomem-gcc.limit"
 standin find nomem-gcc "$crash"
 standin find asan-gcc 'exec sleep 300'		# must be stopped
 standin killed asan-gcc 'kill -9 $$'
@@ -114,6 +117,8 @@ for f in asan-gcc msan-clang tsan-clang libfuzzer-clang; do
 done
 grep -q '^[^ ]*m -' "$tmp/pass/ran-trap-clang" && no "trap-clang ran with m"
 grep -q '^CGM ' "$tmp/pass/ran-trap-clang" || no "the user's options never ran"
+[ "$(sort -u "$tmp/pass/ran-limit")" = 1000000 ] ||
+    no "nomem-gcc ran with the limit $(sort -u "$tmp/pass/ran-limit")"
 # what is needed to repeat a failure
 cat "$tmp"/find/out/crash-*.bin 2>/dev/null | grep -q input ||
     no "find: the input is lost"

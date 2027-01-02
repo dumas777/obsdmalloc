@@ -106,9 +106,9 @@ STACK_RANGE = (
 #        "prefix"         the mutant built with -DOBM_PREFIX, linked with
 #                         tests/fuzz_ops.c as tests/fuzz_ops_prefix is
 #        "nomem:options"  the same as tests/fuzz_ops_nomem, 30 s: mapping
-#                         calls fail now and then.  Not run where lost
-#                         pages keep their memory (lost_memory_stays());
-#                         with a limit where they keep swap (capped())
+#                         calls fail now and then.  With a limit where lost
+#                         pages keep their memory or swap (capped()); not
+#                         run if they do and no limit works (fills_machine())
 #        "suid"           tests/suid.c linked with the mutant objects, run
 #                         as a set-ID program by tests/check_suid.sh
 # calloc() and the like: a size that overflows
@@ -1521,8 +1521,9 @@ NODUMP_WITNESS = [('\t\tobm_nodump_again(lost & 1);\n', '\t\tabort();\n')]
 NODUMP_REASON = ('fork children inherit what stays out of core dumps here, or '
                  'nothing can be kept out')
 
-LOST_REASON = ('not run: madvise() gives no memory back here, and what the '
-               'fuzzer loses on purpose would fill the machine')
+LOST_REASON = ('not run: madvise() gives no memory back here, and "ulimit -v" '
+               'does not work, so what the fuzzer loses on purpose would '
+               'fill the machine')
 NORMAL = {
     'atfork': ('unreached',
         [('\tif (pthread_atfork(obm_atfork_prepare, NULL, ',
@@ -1538,9 +1539,9 @@ NORMAL = {
     'malloc0_lost_keeps_memory': ('notest', None,
         'madvise() gives no memory back here, or the system does not show '
         'it'),
-    'fuzz_nomem_munmap': ('probe', lambda: lost_memory_stays(),
+    'fuzz_nomem_munmap': ('probe', lambda: fills_machine(),
                           LOST_REASON),
-    'fuzz_nomem_open': ('probe', lambda: lost_memory_stays(),
+    'fuzz_nomem_open': ('probe', lambda: fills_machine(),
                           LOST_REASON),
     'pool_rng_nopid': ('notest', None,
         'the system has no fork call that skips the C library\'s fork '
@@ -2252,6 +2253,19 @@ def lost_memory_stays():
         return LOST[0]
 
 
+def limit_works():
+    """Does "ulimit -v" keep a program from mapping more here?"""
+    exe = os.path.join(OUT, 'vm_limit')
+    sh(CC + ['-o', exe, 'tests/vm_limit.c'])
+    return run([exe]) == 1 and run(limited([exe], LOST_KB)) == 0
+
+
+def fills_machine():
+    """Would the fuzzer whose mapping calls fail run the machine out of
+    memory, with nothing to stop it?  Then it is not run."""
+    return lost_memory_stays() and not limit_works()
+
+
 def normal_here(mutant):
     """Why no test can catch this mutant on this system, or None."""
     why = NORMAL.get(mutant[0], [])
@@ -2405,19 +2419,27 @@ def prefix(name, path, edits, nomem=None):
                {'OBSDMALLOC_OPTIONS': nomem or ''}) != 0
 
 
-CAP_KB = 2000000
+SWAP_KB = 2000000
+LOST_KB = 1000000	# tests/vm_limit.c asks for more than this
+
+
+def limited(cmd, kb):
+    return ['sh', '-c', 'ulimit -v %d && exec "$@"' % kb, 'sh'] + cmd
 
 
 def capped(cmd):
-    """The command, with a limit on its address space on Solaris and illumos.
-    They take the memory of pages that could not be unmapped back, but keep
-    swap space reserved for them.  With 8 GB of memory and 2 GB of swap the
-    fuzzer used up all of it in 30 seconds: no process could start, and
-    Solaris hung.  With the limit its own calls fail instead, as they may.
-    fuzz_long.sh does the same."""
-    if os.uname().sysname != 'SunOS':
-        return cmd
-    return ['sh', '-c', 'ulimit -v %d && exec "$@"' % CAP_KB, 'sh'] + cmd
+    """The command, with a limit on its address space where it could use up
+    the machine's memory or swap.  Then its own calls fail instead, as they
+    may.  fuzz_long.sh does the same.
+    Solaris and illumos take the memory of pages that could not be unmapped
+    back, but keep swap space reserved for them.  With 8 GB of memory and 2
+    GB of swap the fuzzer used up all of it in 30 seconds: no process could
+    start, and Solaris hung.
+    Where the memory itself stays (GNU/Hurd) the limit is lower: with
+    SWAP_KB, less than 400 MB of 4 GB were left, with LOST_KB 2 GB."""
+    if os.uname().sysname == 'SunOS':
+        return limited(cmd, SWAP_KB)
+    return limited(cmd, LOST_KB) if lost_memory_stays() else cmd
 
 
 def static_program(name, tag, flags, objs):
@@ -2440,7 +2462,7 @@ def check(name, path, edits, how, extra):
     if how == 'prefix':
         return prefix(name, path, edits)
     if how.startswith('nomem:'):
-        if lost_memory_stays():
+        if fills_machine():
             return False		# not run: see NORMAL
         return prefix(name, path, edits, how[6:])
     if how.startswith('static'):

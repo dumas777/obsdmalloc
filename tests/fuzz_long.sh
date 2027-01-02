@@ -84,6 +84,12 @@ works() { # compiler flags
 	return 1
 }
 
+# Does "ulimit -v" keep a program from mapping more here?
+limit_works() {
+	$cc -o vm_limit.out tests/vm_limit.c && ! ./vm_limit.out &&
+	    (ulimit -v 1000000 && ./vm_limit.out)
+}
+
 # build <name> <what make builds> [make's arguments]: into $BIN
 build() {
 	name=$1 file=$2
@@ -132,12 +138,17 @@ build_all() {
 	post=:
 	build trap-$c tests/fuzz_ops_san SAN="$UB"
 	# where madvise() gives no memory back, this one would fill the machine
+	# without a limit: capped() in mutate.py
 	if $MK tests/obmtest_static CC="$cc" && OBM_TEST_STATIC=1 \
 	    ./tests/obmtest_static -t static_munmap_fails_memory |
 	    grep 'memory  *ok'; then
 		build nomem-$c tests/fuzz_ops_nomem_san SAN="$UB"
+	elif limit_works; then
+		build nomem-$c tests/fuzz_ops_nomem_san SAN="$UB" &&
+		    echo 1000000 > "$BIN/nomem-$c.limit"
 	else echo "nomem-$c: madvise() gives no memory back here, or does" \
-	    "not show it" >> "$OUT/left-out"; fi
+	    "not show it, and ulimit -v does not work" \
+	    >> "$OUT/left-out"; fi
 	if [ "$(uname)" = Darwin ]; then
 		echo "real-$c: not on Darwin" >> "$OUT/left-out"
 	else
@@ -156,7 +167,7 @@ if [ -z "$FUZZ_LONG_BIN" ]; then
 fi
 progs=
 for f in "$BIN"/*; do
-	case $f in *.so | *'*') ;; *) progs="$progs ${f##*/}" ;; esac
+	case $f in *.so | *.limit | *'*') ;; *) progs="$progs ${f##*/}" ;; esac
 done
 [ -n "$progs" ] || { say "nothing could be built, see $OUT"; exit 2; }
 
@@ -267,10 +278,12 @@ one() {
 			export MSAN_OPTIONS ;;
 		tsan-*) TSAN_OPTIONS=report_thread_leaks=0 # NetBSD
 			export TSAN_OPTIONS ;;
-		nomem-*) # or it could use up the swap space: capped() in
-			# mutate.py says why
-			[ "$(uname -s)" != SunOS ] || ulimit -v 2000000 ||
-				exit ;;
+		nomem-*) # or it could use up the memory or the swap space:
+			# capped() in mutate.py says why
+			kb=
+			[ "$(uname -s)" != SunOS ] || kb=2000000
+			[ -f "$BIN/$prog.limit" ] && kb=$(cat "$BIN/$prog.limit")
+			[ -z "$kb" ] || ulimit -v $kb || exit ;;
 		esac
 		cd "$OUT" || exit
 		if [ -n "$lib" ]; then

@@ -134,37 +134,62 @@ class Verdicts(unittest.TestCase):
             self.assertIn('core dumps are off', out)
             self.assertEqual(rc2, 1, out2)
 
-    def test_lost_memory_stays(self):
+    def test_fills_machine(self):
         """The fuzzer whose mapping calls fail is not run where that would
         fill the machine, and is run everywhere else."""
         ran = []
-        old, old_prefix = mutate.lost_memory_stays, mutate.prefix
+        old = mutate.lost_memory_stays, mutate.limit_works, mutate.prefix
         mutate.prefix = lambda *a: ran.append(a) or True
         try:
             mutate.lost_memory_stays = lambda: True
+            mutate.limit_works = lambda: False
             self.normal('fuzz_nomem_munmap fuzz_nomem_open')
             self.assertEqual(ran, [])
-            mutate.lost_memory_stays = lambda: False
-            rc, out = verdicts('fuzz_nomem_munmap fuzz_nomem_open')
+            for stays, works in (True, True), (False, False):
+                mutate.lost_memory_stays = lambda: stays
+                mutate.limit_works = lambda: works
+                rc, out = verdicts('fuzz_nomem_munmap fuzz_nomem_open')
+                self.assertEqual((rc, len(ran)), (0, 2), out)
+                self.assertNotIn('normal here', out)
+                del ran[:]
         finally:
-            mutate.lost_memory_stays, mutate.prefix = old, old_prefix
-        self.assertEqual((rc, len(ran)), (0, 2), out)
-        self.assertNotIn('normal here', out)
+            mutate.lost_memory_stays, mutate.limit_works, mutate.prefix = old
+
+    def test_limit_works(self):
+        """It is asked with a program that wants more than the limit: one
+        that always gets it, or never, is no proof."""
+        os.makedirs(mutate.OUT, exist_ok=True)
+        if os.uname().sysname == 'Linux':
+            self.assertTrue(mutate.limit_works())
+        old = mutate.run
+        try:
+            for free, limited in (1, 0), (1, 1), (0, 0), (0, 1):
+                mutate.run = lambda c: limited if 'ulimit' in str(c) else free
+                self.assertEqual(mutate.limit_works(),
+                                 (free, limited) == (1, 0))
+        finally:
+            mutate.run = old
 
     def test_capped(self):
-        """The limit is there where the fuzzer could use up the swap space,
-        the command still gets its arguments, and nothing changes elsewhere."""
+        """The limit is there where the fuzzer could use up the memory or
+        the swap space, the command still gets its arguments, and nothing
+        changes elsewhere."""
         show = ['sh', '-c', 'echo "$1 $(ulimit -v)"', 'sh', 'a b']
-        uname = mutate.os.uname
+        uname, old = mutate.os.uname, mutate.lost_memory_stays
         try:
-            mutate.os.uname = lambda: types.SimpleNamespace(sysname='SunOS')
-            out = subprocess.check_output(mutate.capped(show),
-                                          universal_newlines=True)
-            self.assertEqual(out, 'a b %d\n' % mutate.CAP_KB)
-            mutate.os.uname = lambda: types.SimpleNamespace(sysname='Linux')
-            self.assertEqual(mutate.capped(show), show)
+            for name, stays, kb in (('SunOS', False, mutate.SWAP_KB),
+                                    ('GNU', True, mutate.LOST_KB),
+                                    ('Linux', False, None)):
+                mutate.os.uname = lambda: types.SimpleNamespace(sysname=name)
+                mutate.lost_memory_stays = lambda: stays
+                cmd = mutate.capped(show)
+                if kb is None:
+                    self.assertEqual(cmd, show)
+                else:
+                    self.assertEqual(subprocess.check_output(
+                        cmd, universal_newlines=True), 'a b %d\n' % kb)
         finally:
-            mutate.os.uname = uname
+            mutate.os.uname, mutate.lost_memory_stays = uname, old
 
     def test_unexplained_survivor_fails(self):
         """A test that notices nothing: still a failure."""
